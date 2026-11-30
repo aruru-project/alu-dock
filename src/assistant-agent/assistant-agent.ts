@@ -1073,8 +1073,6 @@ class AssistantAgent implements WorkerAgent {
     if (event.type === "message_end") {
       this.arrivals.delete(event.message);
       this.keep(event.message);
-      // Outside a reply nothing else adds it to what the model is given next.
-      if (this.running === undefined && this.contextReady) this.agent.state.messages = [...this.agent.state.messages, event.message];
     }
     const projected = projectAgentSessionEvents(event as never, this.publishedFiles).map((item) => {
       if (item.type !== "agent_start") return item;
