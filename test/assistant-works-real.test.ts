@@ -30,8 +30,9 @@ test("the assistant hands work to a child Work, answers her owner while it works
   assert.ok(given(asked).includes("叫醒你的：主人的消息"), "Each reply starts with what woke her");
   asked.tools({ id: "spawn", name: "dock_spawn", arguments: { name: "读 README", task: "读当前目录的 README.md，用两三句话告诉我它写了什么。", model: { provider: "implementer", id: "fixture" } } });
   const childStarted = await implementer.request(0);
-  // The child Work sees only its task; her owner's words go with it as he said them.
-  assert.ok(given(childStarted).includes("读当前目录的 README.md") && given(childStarted).includes("> 帮我看看这个目录的 README 写了什么。"), "The task carries the owner's own words");
+  // Card #684: the child Work gets the task as she wrote it. Her owner's words used to be appended for it
+  // to check against, and a child stopped when his last words were only a nudge to get going.
+  assert.ok(given(childStarted).includes("读当前目录的 README.md") && !given(childStarted).includes("帮我看看这个目录的 README 写了什么"), "The task carries only what she wrote");
   (await coordinator.request(1)).text("派了个 Work 去读，等它回话。");
   await settled(client, alu.id);
   const child = (await client.list()).find((work) => work.parentId === alu.id);
@@ -285,8 +286,10 @@ test("stopping the assistant while her child Work is stopping still waits for th
   await assert.rejects(stranded);
 });
 
-test("the owner's steer and follow-up during a reply each renew the Work wake budget", { timeout: 90_000 }, async context => {
-  const team = await startNativeTeam(context, ["coordinator", "implementer"], { prefix: "alu-owner-wake-", assistant: true });
+// Card #684: Works used to start at most twelve of her replies in a row; after that what they sent
+// waited for her owner to speak, and a long job he was not watching stalled.
+test("a child Work's progress reports keep waking her while her owner says nothing", { timeout: 90_000 }, async context => {
+  const team = await startNativeTeam(context, ["coordinator", "implementer"], { prefix: "alu-work-wakes-", assistant: true });
   const client = await team.startHost();
   const assistant = await team.assistantWork();
   const { coordinator, implementer } = team.providers;
@@ -296,19 +299,11 @@ test("the owner's steer and follow-up during a reply each renew the Work wake bu
   (await coordinator.request(0)).tools({ id: "spawn", name: "dock_spawn", arguments: { name: "汇报进度", task: "持续报告进度。", model: { provider: "implementer", id: "fixture" } } });
   (await coordinator.request(1)).text("派好了。");
   await settled(client, assistant.id);
-  let reply = 2;
-  for (let report = 1; report <= 25; report++) {
-    (await implementer.request(report - 1)).tools({ id: `progress-${report}`, name: "dock_send", arguments: { done: report === 25, message: `第 ${report} 份进度` } });
-    const working = await coordinator.request(reply++);
-    if (report === 12 || report === 24) {
-      const mode = report === 12 ? "steer" : "followUp";
-      const words = `回复中主人的 ${mode} 插话`;
-      await client.prompt(assistant.id, words, mode, `owner-${mode}`);
-      working.text("进度收到。");
-      const inserted = await coordinator.request(reply++);
-      assert.ok(given(inserted).includes(words));
-      inserted.text("主人的消息也收到了。");
-    } else working.text("收到。");
+  for (let report = 1; report <= 15; report++) {
+    (await implementer.request(report - 1)).tools({ id: `progress-${report}`, name: "dock_send", arguments: { done: report === 15, message: `第 ${report} 份进度` } });
+    const woken = await coordinator.request(report + 1);
+    assert.ok(given(woken).includes(`第 ${report} 份进度`), `Report ${report} starts a reply of hers`);
+    woken.text("收到。");
     await settled(client, assistant.id);
   }
 });

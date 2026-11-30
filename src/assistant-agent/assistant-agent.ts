@@ -1,4 +1,3 @@
-import { randomUUID } from "node:crypto";
 import { lstatSync, realpathSync } from "node:fs";
 import { lstat } from "node:fs/promises";
 import { join, relative, resolve } from "node:path";
@@ -44,7 +43,7 @@ import { ASSISTANT_CLIENT_IDENTITY } from "../core/assistant-identity.js";
 import { MAX_TEXT_CHARS } from "../core/instance-dto.js";
 import { MAX_MESSAGE } from "../control/protocol.js";
 import { compareCommandDtos, compareToolDtos, type CommandDto, type DiagnosticDto, type ResourceDto } from "../core/config-projection.js";
-import { isDockMessageText, MAX_DOCK_TOOL_MESSAGE_CHARS, type DockToolsRequest, type WorkMessage } from "../core/dock-tools.js";
+import { isDockMessageText, type WorkMessage } from "../core/dock-tools.js";
 import type { ObservationNotification } from "../core/instance-observation.js";
 import { projectJsonObject, type JsonObject } from "../core/json-value.js";
 import { localMinute } from "../core/local-time.js";
@@ -80,7 +79,6 @@ import { AssistantOpening } from "./opening.js";
 import { SessionRecorder, type AssistantCallPort } from "./recorder.js";
 import { MAX_REMINDER_CHARS, Reminders, reminderTime, type Reminder } from "./reminders.js";
 import { DOCK_NOTE_TYPE, firstLine, renderStatus, STATUS_NOTE_TYPE } from "./status.js";
-import { MAX_WORK_WAKES, WakeBudget, type WakeSource } from "./wake.js";
 import { WORKS_STATE_TYPE, WorkDesk } from "./works.js";
 
 /** What the Host gives her Worker to start with. */
@@ -199,13 +197,9 @@ class AssistantAgent implements WorkerAgent {
   private readonly queue: QueuedInput[] = [];
   /** Work messages and reminders waiting for the loop, never drafts the owner can take back. */
   private readonly arrivals = new Set<AgentMessage>();
-  private readonly wake = new WakeBudget();
-  private toldWakesSpent = false;
   private readonly desk: WorkDesk;
   private readonly reminders: Reminders;
   private readonly savedState = new Map<string, string>();
-  /** What her owner said in the reply in progress, as he said it; handed on with the work she gives out. */
-  private ownerWords: string[] = [];
   /** Whether the model's context was built from the conversation yet; until then the session alone holds it. */
   private contextReady = false;
   private readonly handoff: Handoff;
@@ -593,11 +587,9 @@ class AssistantAgent implements WorkerAgent {
       preflight({ success: false });
       throw new AgentQueueRejectedBeforeEffectError();
     }
-    const fromWork = isDockMessageText(message);
     if (context?.type === "defer_to_host") {
       if (delivery === "prompt") throw new Error("Host-deferred input requires queued delivery");
       preflight({ success: true, inputKind: "prompt", delivery, custody: "host" });
-      if (!fromWork) this.admit("owner");
       return null;
     }
     let content: Array<TextContent | ImageContent>;
@@ -619,24 +611,13 @@ class AssistantAgent implements WorkerAgent {
       ...(images === undefined ? {} : { images }), ...(attachments === undefined ? {} : { attachments }),
     });
     preflight({ success: true, inputKind: "prompt", delivery: actual, custody: "runtime" });
-    // A Host-queued owner's message already reset the count when it was accepted, not when replayed.
-    if (!fromWork && !handedOver) this.admit("owner");
     if (actual !== "prompt") {
-      if (!fromWork) this.ownerWords.push(message);
       this.queue.push({ operationId, delivery: actual, text: modelText });
       if (actual === "steer") this.agent.steer(userMessage); else this.agent.followUp(userMessage);
       this.publishQueue();
       return null;
     }
-    if (fromWork && !this.admit("work")) {
-      // It joins the conversation without a reply: the Host shows the message as taken without a run.
-      this.observe({ type: "message_start", message: userMessage });
-      this.observe({ type: "message_end", message: userMessage });
-      this.publish(this.checkpoint());
-      return null;
-    }
-    if (!fromWork) this.ownerWords = [message];
-    await this.reply(operationId, [userMessage], fromWork ? "别的 Work 发来的消息" : "主人的消息");
+    await this.reply(operationId, [userMessage], isDockMessageText(message) ? "别的 Work 发来的消息" : "主人的消息");
     return null;
   }
 
@@ -650,49 +631,30 @@ class AssistantAgent implements WorkerAgent {
     const wokenBy = message.type === "child_stopped" ? `子 Work${name}没交结果就停下了`
       : message.from.relation === "parent" ? `父 Work${name}的消息`
         : `子 Work${name}${message.done ? "交来的结果" : "的消息"}`;
-    this.arrive("work", workMessageEntry(message, this.desk.owes(message.from.id), this.workReceipts.id(message)), wokenBy, message.from.relation === "child" ? message.from.id : undefined);
+    this.arrive(workMessageEntry(message, this.desk.owes(message.from.id), this.workReceipts.id(message)), wokenBy);
   }
 
   private watchFired(notification: ObservationNotification): void {
     this.desk.watched(notification);
-    this.arrive("work", watchNoticeEntry(notification), `你盯着的 Work「${firstLine(notification.target.name ?? notification.target.id, 60)}」有了动静`);
+    this.arrive(watchNoticeEntry(notification), `你盯着的 Work「${firstLine(notification.target.name ?? notification.target.id, 60)}」有了动静`);
   }
 
   private reminderDue(reminder: Reminder, lateMs: number): void {
     const late = lateMs >= 60_000 ? `（晚了 ${Math.round(lateMs / 60_000)} 分钟）` : "";
     const content = `[提醒 · 你定在 ${localMinute(new Date(reminder.at))}${late}]\n${reminder.text}`;
-    this.arrive("reminder", { customType: REMINDER_NOTE_TYPE, content, display: true, details: { id: reminder.id, at: reminder.at } }, `你定的提醒（#${reminder.id}）`);
+    this.arrive({ customType: REMINDER_NOTE_TYPE, content, display: true, details: { id: reminder.id, at: reminder.at } }, `你定的提醒（#${reminder.id}）`);
   }
 
   /**
    * Something that is not her owner speaking reached her. While she replies it joins the reply at
-   * its next step; while she is idle it starts a reply, unless Works have already started as many
-   * in a row as they may, and then it waits in the conversation for her owner.
+   * its next step; while she is idle it starts a reply. Without a model it waits in the conversation.
    */
-  private arrive(source: WakeSource, entry: { customType: string; content: string; display: boolean; details?: unknown }, wokenBy: string, childId?: string): void {
+  private arrive(entry: { customType: string; content: string; display: boolean; details?: unknown }, wokenBy: string): void {
     const message = customMessage(entry.customType, entry.content, entry.display, entry.details);
     if (this.running !== undefined) { this.arrivals.add(message); this.agent.steer(message); return; }
-    if (this.model !== undefined && this.admit(source, childId)) { void this.reply(undefined, [message], wokenBy); return; }
+    if (this.model !== undefined) { void this.reply(undefined, [message], wokenBy); return; }
     this.observe({ type: "message_start", message });
     this.observe({ type: "message_end", message });
-  }
-
-  /** Whether this may start a reply; says so once when Works have used up the replies they may start. */
-  private admit(source: WakeSource, childId?: string): boolean {
-    if (this.wake.admit(source)) {
-      if (source === "owner") this.toldWakesSpent = false;
-      return true;
-    }
-    if (!this.toldWakesSpent) {
-      this.toldWakesSpent = true;
-      this.tell(`助手已经连续 ${MAX_WORK_WAKES} 次被别的 Work 的消息叫醒。之后它们的消息她照样收到，但先不回应，等你跟她说话。`, "warning");
-      // A child Work that waits for her answer is told why none comes.
-      if (childId !== undefined) void this.desk.invoke({
-        type: "send", operationId: randomUUID(), target: childId,
-        message: `[Dock 自动通知] 助手已经连续 ${MAX_WORK_WAKES} 次被 Work 的消息叫醒，现在不再自动回应 Work 的消息，要等主人跟她说话。你的消息已经送到，她之后会看到。`,
-      }).catch(() => {});
-    }
-    return false;
   }
 
   // ---- Her tools beyond memory ------------------------------------------------------------------
@@ -732,7 +694,7 @@ class AssistantAgent implements WorkerAgent {
       images: model.input.includes("image"),
     });
     const runtime: DockToolRuntime = {
-      invoke: (request) => this.desk.invoke(this.withOwnerWords(request)),
+      invoke: (request) => this.desk.invoke(request),
       thinkingLevel: () => this.thinkingLevel,
       modelFacts: () => ({
         ...(this.model === undefined ? {} : { current: describe(this.model) }),
@@ -747,17 +709,6 @@ class AssistantAgent implements WorkerAgent {
           return { content: [{ type: "text", text }], details };
         },
       })) as unknown as AgentTool[];
-  }
-
-  /**
-   * A child Work sees only its task. What her owner said in this reply goes with it as he said it,
-   * so a retelling that drifted can be checked against his words.
-   */
-  private withOwnerWords(request: DockToolsRequest): DockToolsRequest {
-    if (request.type !== "spawn" || this.ownerWords.length === 0) return request;
-    const quoted = this.ownerWords.flatMap((words) => words.split(/\r?\n/u)).map((line) => `> ${line}`).join("\n");
-    const task = `${request.task}\n\n---\n下面是主人这一轮的原话，由 Dock 原样附上，供你核对上面的任务有没有走样；两者对不上时，先问清楚再做。\n${quoted}`;
-    return task.length > MAX_DOCK_TOOL_MESSAGE_CHARS ? request : { ...request, task };
   }
 
   // ---- What is kept with her conversation besides what was said -------------------------------
@@ -880,7 +831,6 @@ class AssistantAgent implements WorkerAgent {
       this.running = undefined;
       this.runOperationId = undefined;
       this.stopRequested = false;
-      this.ownerWords = [];
       for (const event of this.projector.project({
         type: "agent_settled",
         ...(settledOperationId === undefined ? {} : { operationId: settledOperationId }),
@@ -1123,8 +1073,6 @@ class AssistantAgent implements WorkerAgent {
     if (event.type === "message_end") {
       this.arrivals.delete(event.message);
       this.keep(event.message);
-      // Outside a reply nothing else adds it to what the model is given next.
-      if (this.running === undefined && this.contextReady) this.agent.state.messages = [...this.agent.state.messages, event.message];
     }
     const projected = projectAgentSessionEvents(event as never, this.publishedFiles).map((item) => {
       if (item.type !== "agent_start") return item;

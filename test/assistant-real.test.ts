@@ -125,7 +125,7 @@ test("failed refreshes use the last opening and warn once until a read succeeds"
 
 // Card #667: what a Pi Work lets its owner do while it replies stays with her own Agent: a message sent
 // meanwhile waits and joins the reply at its next step, can be taken back, and Stop ends the reply.
-test("while she replies a message waits its turn, can be taken back or joins at her next step, and Stop ends the reply", { timeout: 60_000 }, async (context) => {
+test("while she replies a message waits its turn, can be taken back, joins at her next step or after her answer, and Stop ends the reply", { timeout: 60_000 }, async (context) => {
   const team = await startNativeTeam(context, ["coordinator", "second"], { prefix: "alu-assistant-queue-", assistant: true });
   const { coordinator, second } = team.providers;
   const client = await team.startHost();
@@ -163,15 +163,27 @@ test("while she replies a message waits its turn, can be taken back or joins at 
   (await second.request(1)).text("没有团子。");
   await settled(client, alu.id);
 
+  // A message sent to wait for the end of her reply comes to her after her answer.
+  await client.prompt(alu.id, "先问一句", "auto", "alu-before-follow-up");
+  const answering = await second.request(2);
+  const later = await client.prompt(alu.id, "说完再看这句", "followUp", "alu-follow-up");
+  assert.deepEqual({ queued: later.receipt.queued, delivery: later.receipt.delivery }, { queued: true, delivery: "followUp" });
+  answering.text("先回答这一句。");
+  const followed = await second.request(3);
+  const at = (text: string) => (followed.body.messages ?? []).findIndex((message) => JSON.stringify(message.content).includes(text));
+  assert.ok(at("先回答这一句。") >= 0 && at("先回答这一句。") < at("说完再看这句"), "The waiting message follows her answer");
+  followed.text("看到了。");
+  await settled(client, alu.id);
+
   // Stop ends a reply that waits for the model; she takes the next message.
   await client.prompt(alu.id, "讲个很长的故事", "auto", "alu-long");
-  await second.request(2);
+  await second.request(4);
   await client.abort(alu.id, "alu-stop");
   await waitFor(async () => (await client.status(alu.id)).lastRun === "aborted", "Stop did not end her reply");
 
   // A retry also uses the model and thinking selected since the failed request began.
   await client.prompt(alu.id, "换了模型还在吗？", "auto", "alu-after-model");
-  (await second.request(3)).fail(503, "overloaded");
+  (await second.request(5)).fail(503, "overloaded");
   await client.setModel(alu.id, "coordinator", "fixture", "alu-retry-model");
   await client.setThinking(alu.id, "medium", "alu-retry-thinking");
   const retried = await coordinator.request(1);

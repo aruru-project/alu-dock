@@ -6,23 +6,6 @@ import { SessionManager } from "@earendil-works/pi-coding-agent";
 import { handoffLimits, prepareHandoff } from "../src/assistant-agent/handoff.js";
 import { Reminders, reminderTime, type Reminder } from "../src/assistant-agent/reminders.js";
 import { renderStatus } from "../src/assistant-agent/status.js";
-import { WakeBudget } from "../src/assistant-agent/wake.js";
-
-// Incident this guards against (the Minecraft companion this design follows): its two lines kept
-// waking each other with nobody else involved. Works may start twelve of her replies in a row.
-test("other Works may start twelve replies; reminders wake her without resetting the count, and her owner resets it", () => {
-  const budget = new WakeBudget();
-  for (let reply = 1; reply <= 12; reply += 1) assert.equal(budget.admit("work"), true, `Reply ${reply} starts`);
-  assert.equal(budget.admit("work"), false);
-  assert.equal(budget.admit("owner"), true);
-  assert.equal(budget.admit("work"), true);
-  for (let reply = 2; reply <= 12; reply += 1) budget.admit("work");
-  assert.equal(budget.admit("work"), false);
-  assert.equal(budget.admit("reminder"), true);
-  assert.equal(budget.admit("work"), false);
-  assert.equal(budget.admit("owner"), true);
-  assert.equal(budget.admit("work"), true);
-});
 
 test("a reminder is handed over once when it comes due, and one that came due while she was not running says how late it is", async () => {
   const now = Date.parse("2026-11-13T10:00:00.000Z");
