@@ -67,11 +67,12 @@ import { projectPiModelList } from "../pi/pi-model-list.js";
 import { resolvePiStartingModel } from "../pi/pi-starting-model.js";
 import { TransientFileRegistry } from "../pi/transient-file-registry.js";
 import { dockAttachmentTools } from "../worker/dock-attachment-tools.js";
-import { topLevelDockTools, type DockToolRuntime } from "../worker/dock-tool-definitions.js";
+import type { DockToolRuntime } from "../worker/dock-tool-definitions.js";
 import { WorkMessageReceipts } from "../pi/work-message-receipts.js";
 import type { WorkRecovery } from "../core/work-progress.js";
 import { DOCK_TOOLS_COMMAND, DOCK_TOOLS_STATUS_KEY, isDockToolsAction, watchNoticeEntry, workMessageEntry, type DescribedModel } from "../worker/dock-tools-client.js";
 import type { WorkerAgent, WorkerHost } from "../worker/worker-shell.js";
+import { herDockTools } from "./dock-tool-text.js";
 import { HANDOFF_STATUS_KEY, Handoff, rewriteWithoutPrompt, type HandoffRecord } from "./handoff.js";
 import { memoryTools } from "./memory-tools.js";
 import { AssistantToolExtensions, type AssistantBuiltinExtensions } from "./tool-extensions.js";
@@ -701,7 +702,7 @@ class AssistantAgent implements WorkerAgent {
         describe: (ref) => { const model = this.models.getModel(ref.provider, ref.id); return model ? describe(model) : undefined; },
       }),
     };
-    return topLevelDockTools({ delegation: "assistant", conversationCopy: false, waitInTurn: false, usageGuide: false })
+    return herDockTools()
       .map((tool) => ({
         name: tool.name, label: tool.label, description: tool.description, parameters: tool.parameters,
         execute: async (_id: string, params: unknown, signal?: AbortSignal) => {

@@ -11,6 +11,13 @@ import { waitFor } from "./support/plan-goal-provider.js";
 const settled = (client: DockClient, id: string) => waitFor(async () => (await client.status(id)).execution === "idle", "The Work did not finish its turn");
 const systemMessages = (body: { messages?: Array<{ role: string; content?: unknown }> }) => body.messages?.filter((message) => message.role === "system" || message.role === "developer") ?? [];
 const systemPrompt = (body: { messages?: Array<{ role: string; content?: unknown }> }) => JSON.stringify(systemMessages(body));
+/** What a model request says about one offered tool: its description and those of its arguments. */
+function toolText(tools: unknown, name: string): string {
+  type Offered = { function: { name: string; description?: string; parameters?: { properties?: Record<string, { description?: string }> } } };
+  const tool = (tools as Offered[] | undefined)?.find((item) => item.function.name === name)?.function;
+  assert.ok(tool, `${name} is offered`);
+  return [tool.description, ...Object.values(tool.parameters?.properties ?? {}).map((property) => property.description)].filter(Boolean).join("\n");
+}
 
 // Cards #295 and #667: a Work opened as the assistant runs her own Agent. It knows her persona and the
 // owner's notes, its conversation becomes hers and she can find it again; a Work not opened as her
@@ -41,12 +48,18 @@ test("a Work opened as the assistant is her: it loads her persona and notes, ans
   // Card #667: she is not a coding Work. The project's rules belong to the Works that work there.
   assert.ok(!prompt.includes("PROJECT SYSTEM TEXT") && !prompt.includes("PROJECT RULES TEXT") && !prompt.includes("You are an expert coding assistant"), "Nothing of the project or of Pi's coding prompt is loaded for her");
   assert.ok(asked.toolNames.includes("assistant_search") && asked.toolNames.includes("dock_spawn"));
+  // Her Dock tools are explained in her own words: no conversation of hers is copied to a child Work,
+  // and no usage guide is named for her to read. A Pi Work's keep theirs.
+  const herDockText = asked.toolNames.filter((name) => name.startsWith("dock_")).map((name) => toolText(asked.body.tools, name)).join("\n");
+  assert.ok(toolText(asked.body.tools, "dock_spawn").includes("It sees only the task you write"), "Her dock_spawn tells her what a child Work sees");
+  assert.ok(!/withContext|copy context|Usage guide/u.test(herDockText), `Her Dock tools describe no conversation copy and no usage guide: ${herDockText}`);
   asked.text("团子呀，这都忘了？");
   await settled(client, alu.id);
   assert.deepEqual((await client.history(alu.id)).entries.filter((entry) => entry.visibility === "conversation").map((entry) => entry.source), ["user", "assistant"]);
 
   await client.prompt(plain.id, "随便聊聊天气（不该记住）", "auto", "plain-ask");
   const plainAsked = await coordinator.request(1);
+  assert.ok(/withContext[\s\S]*Usage guide/u.test(toolText(plainAsked.body.tools, "dock_spawn")), "A Pi Work's dock_spawn still offers a conversation copy and names its usage guide");
   // Card #295: a Work not opened as her neither reads nor writes her memory.
   assert.ok(!systemPrompt(plainAsked.body).includes("团子"), "A Work not opened as the assistant knows nothing of her");
   assert.ok(systemPrompt(plainAsked.body).includes("PROJECT SYSTEM TEXT"), "A Work not opened as her still uses the project's SYSTEM.md");
