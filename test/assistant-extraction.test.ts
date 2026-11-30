@@ -38,6 +38,17 @@ async function setUp(context: TestContext, complete: ExtractionModel["complete"]
   return { store, memories, timeline, extraction, say };
 }
 
+/**
+ * A clock that runs an hour on at every look, so every wait before another try is over at once. It
+ * starts now: the store notes by the real clock when words were recorded, and they are read only once
+ * that time has passed on this one. A fixed start fell further behind every day until no test could
+ * wait for it.
+ */
+function hourly(): () => number {
+  let clock = Date.now();
+  return () => (clock += 3_600_000);
+}
+
 /** The part of a prompt holding the words read this time. */
 function readThisTime(prompt: ModelPrompt): string {
   return prompt.prompt.slice(prompt.prompt.indexOf("## 这次要读的对话"));
@@ -97,12 +108,10 @@ test("the background looks up an old memory instead of being handed them all, an
 });
 
 test("a part the model could not make sense of is noted and read again once another model is chosen", { timeout: 30_000 }, async (context) => {
-  // The clock runs an hour on at every look, so the retries after an unreadable answer come at once.
-  let clock = Date.parse("2026-11-10T00:00:00.000Z");
   const { say, extraction, memories } = await setUp(context, async (model) => model.id === "weak"
     ? "我看不太懂你要什么。"
     : JSON.stringify({ changes: [{ do: "add", topic: "owner", text: "主人对芒果过敏。", resident: true, from: [1] }], timeline: LINE }),
-  { now: () => (clock += 3_600_000) });
+  { now: hourly() });
   say("fruit", [{ entryId: "u1", at: "2026-11-09T13:30:00.000Z", kind: "user", text: "我对芒果过敏，吃了会起疹子。" }]);
   extraction.setModel({ provider: "memory", id: "weak" });
   extraction.start();
@@ -161,8 +170,6 @@ test("starting over sets aside what the background made, keeps what the owner an
 // same must hold when the other conversation failed once too, as in a short outage (independent
 // review of the fix: the conversation that always fails then took every later try).
 test("a conversation the model service keeps refusing does not hold the others up, and is set aside for another model to read", { timeout: 30_000 }, async (context) => {
-  // The clock runs an hour on at every look, so every wait before another try is over at once.
-  let clock = Date.parse("2026-11-10T00:00:00.000Z");
   const asked: string[] = [];
   // A short outage at the start: the first try at each conversation fails, and the model answers nothing.
   let outage = 4;
@@ -174,7 +181,7 @@ test("a conversation the model service keeps refusing does not hold the others u
     const first = asked.at(-1) === "first";
     if (first && model.id === "strict") throw new ExtractionModelError("The provider refused this request.");
     return JSON.stringify({ changes: [{ do: "add", topic: "preferences", text: first ? "主人爱喝咖啡。" : "主人喜欢喝乌龙茶。", resident: false, from: [1] }], timeline: LINE });
-  }, { now: () => (clock += 3_600_000) });
+  }, { now: hourly() });
   say("first", [{ entryId: "a1", at: "2026-11-01T02:00:00.000Z", kind: "user", text: "我每天早上都要喝咖啡。" }]);
   say("second", [{ entryId: "b1", at: "2026-11-02T02:00:00.000Z", kind: "user", text: "我喜欢喝乌龙茶。" }]);
   extraction.setModel({ provider: "memory", id: "strict" });
@@ -228,7 +235,6 @@ test("starting over does not bring back what the owner set aside or had her forg
 // until the owner chose another model.
 test("no conversation is set aside while the model service answers nothing, or while none can be read at all", { timeout: 30_000 }, async (context) => {
   for (const trouble of ["the service goes down", "no reading works"] as const) {
-    let clock = Date.parse("2026-11-10T00:00:00.000Z");
     let down = false;
     let failed = 0;
     const { say, extraction, memories } = await setUp(context, async (_model, prompt) => {
@@ -244,7 +250,7 @@ test("no conversation is set aside while the model service answers nothing, or w
       // The other conversation is read, and then the service goes down.
       down = true;
       return JSON.stringify({ changes: [{ do: "add", topic: "preferences", text: "主人喜欢喝乌龙茶。", resident: false, from: [1] }], timeline: LINE });
-    }, { now: () => (clock += 3_600_000) });
+    }, { now: hourly() });
     say("first", [{ entryId: "a1", at: "2026-11-01T02:00:00.000Z", kind: "user", text: "我每天早上都要喝咖啡。" }]);
     say("second", [{ entryId: "b1", at: "2026-11-02T02:00:00.000Z", kind: "user", text: "我喜欢喝乌龙茶。" }]);
     extraction.setModel({ provider: "memory", id: "fixture" });
