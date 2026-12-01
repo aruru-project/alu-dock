@@ -124,7 +124,10 @@ onUnmounted(() => document.removeEventListener('pointerdown', handleDocumentPoin
       <span>{{ displayLabel }}</span>
       <ChevronDown :size="15" aria-hidden="true" />
     </button>
-    <div v-if="open" :id="menuId" ref="menu" class="alu-select-menu" role="listbox" :aria-label="label">
+    <!-- Several pages put the select inside a <label>. Clicks in the menu cancel the label's
+         default action: the menu is already gone when the click finishes, and older WebViews
+         (Chromium before 2026-01, WebKit before 2026-08) would click the trigger and reopen it (#685). -->
+    <div v-if="open" :id="menuId" ref="menu" class="alu-select-menu" role="listbox" :aria-label="label" @click.prevent>
       <button
         v-for="(option, index) in options"
         :key="`${option.value}:${index}`"
