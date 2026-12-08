@@ -226,6 +226,7 @@ impl ConversationObservation {
             host_epoch.to_owned(),
         );
         tokio::spawn(async move {
+            let mut retried = false;
             loop {
                 if service.content.owns(&key, owner) {
                     match client
@@ -244,6 +245,13 @@ impl ConversationObservation {
                                 service
                                     .content
                                     .wake_body_reader(&key, &token, client.clone());
+                            }
+                            // A wanted Read refused as older than an event received
+                            // meanwhile is read once more right away. Refused again,
+                            // the Work is producing events, and its end reads again.
+                            if !retried && service.content.reread_wanted(&key, owner) {
+                                retried = true;
+                                checkpoints.lock().unwrap().again = true;
                             }
                         }
                         Err(error) if failure_state(&error) == "unavailable" => {
@@ -2186,6 +2194,133 @@ mod tests {
             3,
             "an accepted Read ends the request"
         );
+        service.pause("work");
+        peer.abort();
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+    // An event received while the wanted Read was on its way makes that Read
+    // older than the view; it is refused, and read once more right away.
+    #[tokio::test]
+    async fn a_wanted_read_refused_as_older_is_read_once_more() {
+        let directory = std::env::temp_dir().join(format!("stale-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&directory).unwrap();
+        let endpoint = directory.join("dock.sock");
+        let listener = tokio::net::UnixListener::bind(&endpoint).unwrap();
+        let reads = Arc::new(AtomicUsize::new(0));
+        let follows = Arc::new(AtomicUsize::new(0));
+        let emit = Arc::new(tokio::sync::Notify::new());
+        let emitted = Arc::new(tokio::sync::Notify::new());
+        let (r, f, em, ed) = (
+            reads.clone(),
+            follows.clone(),
+            emit.clone(),
+            emitted.clone(),
+        );
+        let record = |n: u64| json!({"recordId":format!("r{n}"),"entryId":format!("h{n}"),"kind":"message","source":"user","visibility":"visible","content":[]});
+        let peer = tokio::spawn(async move {
+            loop {
+                let (socket, _) = listener.accept().await.unwrap();
+                let mut socket = tokio::io::BufReader::new(socket);
+                let (r, f, em, ed) = (r.clone(), f.clone(), em.clone(), ed.clone());
+                tokio::spawn(async move {
+                    let hello: Value = read_json_line(&mut socket, 1048576).await.unwrap();
+                    if !legacy_peer(&mut socket, &hello).await {
+                        return;
+                    }
+                    write_json_line(&mut socket,&json!({"kind":"hello_ack","version":2,"requestId":hello["requestId"],"catalogSchemaVersion":1,"host":{"hostEpoch":"epoch"},"capabilities":hello["requiredCapabilities"],"limits":{"maxLineBytes":1048576}})).await.unwrap();
+                    let request: Value = read_json_line(&mut socket, 1048576).await.unwrap();
+                    if request["type"] == "instance.read" {
+                        let index = r.fetch_add(1, Ordering::SeqCst);
+                        let mut result = read();
+                        result["recentHistory"] = json!([record(0)]);
+                        if index > 0 {
+                            let sequence = if index == 1 {
+                                // Read at 30; an event at 31 reaches the view first.
+                                em.notify_one();
+                                ed.notified().await;
+                                tokio::time::sleep(Duration::from_millis(50)).await;
+                                30
+                            } else {
+                                31
+                            };
+                            result["instance"]["eventCursor"] = cursor(sequence, 1);
+                            result["page"]["latest"] = cursor(sequence, 1);
+                            result["recentHistory"] = json!([record(0), record(5)]);
+                        }
+                        write_json_line(&mut socket,&json!({"kind":"response","version":2,"requestId":request["requestId"],"hostEpoch":"epoch","ok":true,"result":result})).await.unwrap();
+                    } else {
+                        let since = request["params"]["since"].clone();
+                        write_json_line(&mut socket,&json!({"kind":"response","version":2,"requestId":request["requestId"],"hostEpoch":"epoch","ok":true,"result":{"page":{"events":[],"earliest":since,"latest":since,"truncated":false,"epochChanged":false,"generationChanged":false}}})).await.unwrap();
+                        if f.fetch_add(1, Ordering::SeqCst) > 0 {
+                            em.notified().await;
+                            write_json_line(&mut socket,&json!({"kind":"event","version":2,"requestId":request["requestId"],"hostEpoch":"epoch","event":{"scope":"instance","instanceId":"work","runtimeGeneration":1,"sequence":31,"occurredAt":"now","type":"extension.status_changed","data":{"key":"phase","text":"still"}}})).await.unwrap();
+                            ed.notify_one();
+                        }
+                        std::future::pending::<()>().await;
+                    }
+                });
+            }
+        });
+        let client = DockClient::new(
+            ConnectionRouter::local(
+                &IdentityStore::new(directory.join("identity")),
+                LocalDockEndpoint::configured(endpoint.to_str().unwrap()).unwrap(),
+                "stale".into(),
+            )
+            .unwrap(),
+        );
+        let service = ConversationObservation::default();
+        let _first = service
+            .bind(
+                "work".into(),
+                client.clone(),
+                "work".into(),
+                "epoch".into(),
+                false,
+            )
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while reads.load(Ordering::SeqCst) < 1 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        service.pause("work");
+        let owner = service.content.claim("work");
+        let mut gap: crate::InstanceReadResult = serde_json::from_value(read()).unwrap();
+        gap.page.latest = serde_json::from_value(cursor(20, 1)).unwrap();
+        gap.instance.event_cursor = gap.page.latest.clone();
+        gap.history_truncated = true;
+        gap.recent_history = vec![serde_json::from_value(record(5)).unwrap()];
+        service
+            .content
+            .commit("work", owner, SessionUpdate::Read(gap))
+            .unwrap();
+        let (token, pending, _) = service.content.coverage_request("work").unwrap();
+        service
+            .content
+            .abandon_coverage("work", &token, pending.cut.revision)
+            .unwrap();
+        let mut back = service
+            .bind("work".into(), client, "work".into(), "epoch".into(), false)
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                if back.next_batch().await.unwrap().iter().any(|commit| {
+                    matches!(&commit.update, SessionUpdate::Content {
+                        update: crate::ContentUpdate::RecordChunk { entry_id, complete: true, .. },
+                        ..
+                    } if entry_id == "h5")
+                }) {
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("the missed history reaches the view after the refused Read");
+        assert_eq!(reads.load(Ordering::SeqCst), 3);
         service.pause("work");
         peer.abort();
         std::fs::remove_dir_all(directory).unwrap();
