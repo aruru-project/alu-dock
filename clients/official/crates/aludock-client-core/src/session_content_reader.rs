@@ -808,9 +808,9 @@ impl SessionContent {
                 // a tool group: the Host then pages from before the group's call,
                 // leaving out what lies between. Such a page proves nothing; the
                 // held records and raw tail stay until a newer read.
-                if page.entries.last().is_some_and(|last| {
-                    record_parent(first).as_deref() != Some(last.entry_id.as_str())
-                }) {
+                // An empty last page reaches the beginning only if nothing precedes `first`.
+                let parent = record_parent(first);
+                if parent.as_deref() != page.entries.last().map(|last| last.entry_id.as_str()) {
                     self.abandon_coverage(key, &token, revision);
                     return Ok(());
                 }
@@ -1136,6 +1136,12 @@ mod tests {
     // a changed Session and drop Queue images taken back into the editor.
     #[tokio::test]
     async fn a_page_that_does_not_reach_the_records_after_it_changes_nothing() {
+        // The call sits mid-history (a page before it remains), or opens the
+        // history (the Host answers with an empty last page).
+        page_skipping_a_grown_group(100, Some((50, 99))).await;
+        page_skipping_a_grown_group(0, None).await;
+    }
+    async fn page_skipping_a_grown_group(call_at: usize, page: Option<(usize, usize)>) {
         let root = std::env::temp_dir().join(format!(
             "skip-{}",
             &uuid::Uuid::new_v4().simple().to_string()[..12]
@@ -1150,8 +1156,11 @@ mod tests {
             write_json_line(&mut stream, &json!({"kind":"hello_ack","catalogSchemaVersion":1,"version":2,"requestId":hello["requestId"],"host":{"hostId":"host","hostEpoch":"epoch","name":"Test","protocolVersion":2},"capabilities":hello["requiredCapabilities"],"limits":{"maxLineBytes":16777216}})).await.unwrap();
             let request: Value = read_json_line(&mut stream, 1_048_576).await.unwrap();
             assert_eq!(request["params"]["beforeEntryId"], "h300");
-            // h500 answered the call at h100: the group h100..h500 now holds h300.
-            write_json_line(&mut stream, &json!({"kind":"response","hostEpoch":"epoch","version":2,"requestId":request["requestId"],"ok":true,"result":{"instance":target(30),"historyRevision":3,"entries":(50..=99).map(record).collect::<Vec<_>>(),"hasEarlier":true,"nextBeforeEntryId":"h50"}})).await.unwrap();
+            // h500 answered the call: the group from the call to h500 now holds h300.
+            let entries: Vec<_> = page.map_or(Vec::new(), |(first, last)| {
+                (first..=last).map(record).collect()
+            });
+            write_json_line(&mut stream, &json!({"kind":"response","hostEpoch":"epoch","version":2,"requestId":request["requestId"],"ok":true,"result":{"instance":target(30),"historyRevision":3,"entries":entries,"hasEarlier":page.is_some(),"nextBeforeEntryId":page.map(|(first, _)| format!("h{first}"))}})).await.unwrap();
         });
         let store = IdentityStore::new(root.join("identity"));
         let client = DockClient::new(
@@ -1165,7 +1174,7 @@ mod tests {
         let content = SessionContent::in_directory(root.join("cache")).unwrap();
         let owner = content.claim("work");
         let mut held = read(10, 0, 150, false);
-        held.recent_history[100] = tool_record(100, "call-slow", false);
+        held.recent_history[call_at] = tool_record(call_at, "call-slow", false);
         content
             .commit("work", owner, SessionUpdate::Read(held))
             .unwrap();
