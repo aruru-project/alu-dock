@@ -52,8 +52,9 @@ const { appendShellQuote } = useInputStore()
       <button v-if="selected" class="ui-dialog-btn" @click="loadSelectedConversation(selected.id)">重新载入</button>
     </div>
 
+    <!-- Earlier records may exist even when none of the latest ones show a row. -->
     <ConversationView
-      v-else-if="conversation.length"
+      v-else-if="conversation.length || historyTruncated"
       :items="conversation"
       :switching="conversationSwitching"
       :streaming-parts="streamingPartIds"

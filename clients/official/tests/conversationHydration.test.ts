@@ -147,12 +147,22 @@ try {
     view.applyContent({ kind: 'checkpoint_end' })
     const shown = () => view.items.value.filter((item: { kind: string }) => item.kind === 'user').map((item: { text: string }) => item.text)
     assert.deepEqual(shown(), ['message 0', 'message 1', 'message 2', 'message 3'])
+    const failed = { loading: false, error: '这部分内容暂时无法读取，请重试。' }
+    view.applyContent({ kind: 'entry_state', entryId: 'e0', ...failed })
     view.applyContent({ kind: 'window', firstEntryId: 'e2' }); paint()
     assert.deepEqual(shown(), ['message 2', 'message 3'])
+    assert.equal(view.historyError.value, null, 'a released record takes its failure with it')
     chunks(view, message(0))
     assert.deepEqual(shown(), ['message 2', 'message 3'], 'a body for a released record does not come back at the end')
     chunks(view, message(1), 'e2')
     assert.deepEqual(shown(), ['message 1', 'message 2', 'message 3'], 'an earlier record asked for again goes back before the first one shown')
+    // A checkpoint that moves the view to newer records also drops the old ones' marks.
+    view.applyContent({ kind: 'entry_state', entryId: 'e1', loading: true })
+    view.applyContent({ kind: 'checkpoint_begin', bootstrap: initial([]) })
+    chunks(view, message(3))
+    view.applyContent({ kind: 'checkpoint_end' })
+    assert.deepEqual(shown(), ['message 3'])
+    assert.equal(view.historyHydrating.value, false, 'no loading mark is left for a record that left the view')
     view.dispose()
   })
   await test('current read-to-start facts survive seed End instead of reverting to the old read window', () => {

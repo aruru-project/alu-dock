@@ -230,9 +230,14 @@ impl ConversationObservation {
                     Ok(read) => match self.accept_read(&key, owner, read).await {
                         Ok(Admission::Continue) => {
                             read_required = false;
-                            if let Some(token) = self.content.owned_content_token(&key, owner) {
-                                self.content.wake_body_reader(&key, &token, client.clone());
-                            }
+                            let (content, key, client) =
+                                (self.content.clone(), key.clone(), client.clone());
+                            tokio::spawn(async move {
+                                let _ = content.reconcile_checkpoint(&key, &client).await;
+                                if let Some(token) = content.owned_content_token(&key, owner) {
+                                    content.wake_body_reader(&key, &token, client);
+                                }
+                            });
                         }
                         Ok(Admission::ReadRequired) => {
                             read_required = true;
@@ -347,6 +352,10 @@ impl ConversationObservation {
                                             {
                                                 let _ =
                                                     service.accept_read(&key, owner, read).await;
+                                                let _ = service
+                                                    .content
+                                                    .reconcile_checkpoint(&key, &client)
+                                                    .await;
                                                 if let Some(token) =
                                                     service.content.owned_content_token(&key, owner)
                                                 {

@@ -2727,6 +2727,14 @@ try {
   // Host read. Keep this at the actual App/store/IPC entrance, not a second reader.
   uploadApp.selectWork('other'); await settle()
   assert.equal(calls.findLast(call => call.command === 'start_conversation_follow').args.refresh, true)
+  assert.equal(calls.findLast(call => call.command === 'start_conversation_follow').args.latest, true, 'entering another Work starts at its latest records')
+  // The Host has not answered yet; leaving and returning to the window is the
+  // same visit, so it must not narrow what the reader may already have loaded.
+  const followsBeforeRefocus = calls.filter(call => call.command === 'start_conversation_follow').length
+  globalThis.__appBoundary.focusChanged({ payload: false }); await settle()
+  globalThis.__appBoundary.focusChanged({ payload: true }); await settle()
+  assert.equal(calls.filter(call => call.command === 'start_conversation_follow').length, followsBeforeRefocus + 1)
+  assert.equal(calls.findLast(call => call.command === 'start_conversation_follow').args.latest, false)
   const otherBootstrap = { ...bootstrap, instance: otherWork, cursor: { ...cursor, instanceId: 'other' }, records: [] }
   observation({ kind: 'snapshot', bootstrap: otherBootstrap, contentToken: 'native-content', canLoadEarlier: true, state: 'connected' })
   const cacheRow = (id, value) => ({ ...bootstrap.records[0], recordId: id, entryId: id, content: [{ type: 'text', text: value }] })

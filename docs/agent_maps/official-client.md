@@ -102,7 +102,7 @@ App / 区域组件 → 按领域划分的 Pinia store → typed bridge
 - 图片保存传 `{handle, name}`，不 fetch URL 到 JS，不把 Uint8Array 再传回 Rust。core 流式复制并复核本地长度/SHA；Tauri 复用原 dialog、staging、atomic commit/Android URI copy。保存任务持有自己的临时文件直到完成；取消/错误只清自己的临时文件，不能删原件。Dialog/URI 的平台差异仍在 Tauri。
 - `ConversationObservation` 的 owner 显式选择 [instance records](control.md#readfollow-与-extension-ui-操作)，完整接收初始内容与独立 live 事件；初始 ready 之前不提交，换 owner 丢弃未完成记录。每个 owner 固定协商结果，仅首次数据前明确缺能力才使用原 V2，旧 public read/follow 默认不变。
 - 正文与会话增量保留在原生内存，仍由 `SessionContent` 唯一持有。当前成员、checkpoint、Segment 和实际 binding 共享不可变正文引用，旧版本最后一个引用释放后回收；不再创建逐条正文文件或磁盘 journal。Host 返回历史后即可按原有分批接口显示，不以前置写盘/权限/摘要回读作为首屏条件。
-- 正文在本次原生生命周期内保留，支持 F5 和切 Work，不承诺重启持久化。保留不等于显示：页面只持有原生指定的一段记录，切入 Work 时是最新约 200 条；停在最新处、页面超过 400 条时交还较早的，往上加载时先从原生取回，不读 Host。每轮回复只补新增记录，和保留的记录接不上时从最新一页开始显示，不回读中间缺口。依据和数字见 [Conversation ownership](../../clients/official/CONVERSATION_ARCHITECTURE.md#retained-is-not-displayed)。媒体可信文件仍保留；正常退出释放 RunCache，下次启动仅清无活动 lease 的私有残留，不动用户原文件、主动保存的文件或 Host 附件。不承诺异常退出后的永久内容恢复。
+- 正文在本次原生生命周期内保留，支持 F5 和切 Work，不承诺重启持久化。保留不等于显示：页面只持有原生指定的一段记录，切入 Work 时是最新约 200 条；停在最新处、页面超过 400 条时交还较早的，往上加载时先从原生取回，不读 Host。每轮回复只补新增记录：最新一页接得上就当场接上，接不上只往回补到本地最新的那条，不再回到最早一条核对；只有证明换了分支才按换 Session 处理（它会清掉编辑器里从 Queue 取回的图片）。同一次进入 Work 只缩一次窗，失焦、重连不再缩。依据和数字见 [Conversation ownership](../../clients/official/CONVERSATION_ARCHITECTURE.md#retained-is-not-displayed)。媒体可信文件仍保留；正常退出释放 RunCache，下次启动仅清无活动 lease 的私有残留，不动用户原文件、主动保存的文件或 Host 附件。不承诺异常退出后的永久内容恢复。
 
 ## 阅读位置是本客户端的显示意图
 

@@ -670,6 +670,10 @@ impl SessionContent {
             if retry_earlier {
                 service.load_earlier(&key, &token, &client).await?;
             }
+            if service.content_token(&key).as_deref() != Some(token.as_str()) {
+                return Ok(());
+            }
+            service.reconcile_checkpoint(&key, &client).await?;
             Ok(())
         })
         .await
@@ -729,6 +733,84 @@ impl SessionContent {
         .await;
         if let Err(error) = &result {
             if !self.content_failure(key, token, ReadFailure::Earlier, error)? {
+                return Ok(());
+            }
+        }
+        result
+    }
+    /// A read carrying more new records than the held ones meet is read back
+    /// from the Host until it reaches the newest held record, so the reading
+    /// grows with what is new, not with what is held. Until then the held
+    /// records and the raw tail stay displayed.
+    pub async fn reconcile_checkpoint(&self, key: &str, client: &DockClient) -> Result<()> {
+        let Some(token) = self.begin_coverage(key) else {
+            return Ok(());
+        };
+        let (service, key, client) = (self.clone(), key.to_owned(), client.clone());
+        tokio::spawn(async move {
+            loop {
+                let result = service.reconcile_candidate(&key, &client, &token).await;
+                if !service.end_coverage(&key, &token, result.is_ok()) {
+                    return result;
+                }
+            }
+        })
+        .await
+        .map_err(|error| {
+            ClientError::Protocol(format!("content coverage task interrupted: {error}"))
+        })?
+    }
+    async fn reconcile_candidate(
+        &self,
+        key: &str,
+        client: &DockClient,
+        expected_token: &str,
+    ) -> Result<()> {
+        let Some((token, pending, held)) = self.coverage_request(key) else {
+            return Ok(());
+        };
+        if token != expected_token {
+            return Ok(());
+        }
+        let revision = pending.cut.revision;
+        let result = async {
+            let target = &pending.cut.read.instance;
+            let mut records = pending.records;
+            let mut has_earlier = true;
+            while has_earlier && !records.iter().any(|record| held.contains(&record.entry_id)) {
+                let Some(first) = records.first() else {
+                    return Err(ClientError::Protocol(
+                        "truncated checkpoint has no history anchor".into(),
+                    ));
+                };
+                let (page, epoch) = client
+                    .session_history(&target.id, Some(&first.entry_id), HISTORY_PAGE_TARGET)
+                    .await?;
+                if !same_target(&page.instance, target, &epoch) {
+                    return Err(ClientError::Protocol(
+                        "checkpoint target changed during coverage read".into(),
+                    ));
+                }
+                if page.entries.is_empty() && page.has_earlier {
+                    return Err(ClientError::Protocol(
+                        "history did not advance its anchored interval".into(),
+                    ));
+                }
+                let mut prefix = cache_records(page.entries, false).await?;
+                prefix.extend(records);
+                records = prefix;
+                has_earlier = page.has_earlier;
+            }
+            if let Some(accepted) =
+                self.finish_coverage(key, &token, revision, records, has_earlier)?
+            {
+                self.wake_body_reader(key, &accepted, client.clone());
+            }
+            Ok(())
+        }
+        .await;
+        if let Err(error) = &result {
+            if !self.content_failure(key, &token, ReadFailure::Coverage(revision), error)? {
                 return Ok(());
             }
         }
@@ -796,7 +878,11 @@ fn restore_body_metadata(preview: &[crate::ContentBlock], content: &mut [crate::
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
-    use crate::{ContentUpdate, HistoryRecord, SessionUpdate};
+    use crate::tls::{read_json_line, write_json_line};
+    use crate::{
+        ConnectionRouter, ContentUpdate, HistoryRecord, IdentityStore, LocalDockEndpoint,
+        SessionUpdate,
+    };
     use serde_json::{Value, json};
     use std::time::Duration;
 
@@ -950,32 +1036,131 @@ mod tests {
         drop((display, rebound, content));
         std::fs::remove_dir_all(root).unwrap();
     }
-    // A read meeting no held record would first have to read the whole gap back
-    // from the Host. The display only shows the latest window, so it starts there.
+    /// A record that calls the tool `call`, or carries its result.
+    fn tool_record(n: usize, call: &str, result: bool) -> HistoryRecord {
+        let mut record = record(n);
+        record.source = if result { "tool" } else { "assistant" }.into();
+        record.content = vec![serde_json::from_value(if result {
+            json!({"type":"tool_result","toolCallId":call,"toolName":"read","text":"","isError":false})
+        } else {
+            json!({"type":"tool_call","toolCallId":call,"toolName":"read","args":{}})
+        })
+        .unwrap()];
+        record
+    }
+    // A run that adds more records than the Host's latest page used to replace
+    // the held ones as if the Session had changed, dropping both the retained
+    // history and images taken back from the Queue. It is read back only until
+    // it meets the newest held record; the history stays, nothing is replaced.
     #[tokio::test]
-    async fn a_read_meeting_no_held_record_shows_its_latest_window_without_the_gap() {
-        let (root, content) = temp_content("content-gap");
+    async fn a_read_beyond_the_held_records_reads_back_only_to_the_newest_of_them() {
+        // Keep the Unix socket below SUN_LEN with an isolated, longer TMPDIR.
+        let root = std::env::temp_dir().join(format!(
+            "gap-{}",
+            &uuid::Uuid::new_v4().simple().to_string()[..12]
+        ));
+        std::fs::create_dir(&root).unwrap();
+        let socket = root.join("s");
+        let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+        let peer = tokio::spawn(async move {
+            for (anchor, first, last) in
+                [("h300", 250, 299), ("h250", 200, 249), ("h200", 150, 199)]
+            {
+                let (stream, _) = listener.accept().await.unwrap();
+                let mut stream = tokio::io::BufReader::new(stream);
+                let hello: Value = read_json_line(&mut stream, 1_048_576).await.unwrap();
+                write_json_line(&mut stream, &json!({"kind":"hello_ack","catalogSchemaVersion":1,"version":2,"requestId":hello["requestId"],"host":{"hostId":"host","hostEpoch":"epoch","name":"Test","protocolVersion":2},"capabilities":hello["requiredCapabilities"],"limits":{"maxLineBytes":16777216}})).await.unwrap();
+                let request: Value = read_json_line(&mut stream, 1_048_576).await.unwrap();
+                assert_eq!(request["params"]["beforeEntryId"], anchor);
+                write_json_line(&mut stream, &json!({"kind":"response","hostEpoch":"epoch","version":2,"requestId":request["requestId"],"ok":true,"result":{"instance":target(30),"historyRevision":2,"entries":(first..=last).map(record).collect::<Vec<_>>(),"hasEarlier":true,"nextBeforeEntryId":format!("h{first}")}})).await.unwrap();
+            }
+        });
+        let store = IdentityStore::new(root.join("identity"));
+        let client = DockClient::new(
+            ConnectionRouter::local(
+                &store,
+                LocalDockEndpoint::configured(socket.to_str().unwrap()).unwrap(),
+                "gap-test".into(),
+            )
+            .unwrap(),
+        );
+        let content = SessionContent::in_directory(root.join("cache")).unwrap();
         let owner = content.claim("work");
         content
             .commit("work", owner, SessionUpdate::Read(read(10, 0, 150, false)))
             .unwrap();
+        let token = content.content_token("work").unwrap();
         let mut display = content.bind("work").unwrap();
         delivered(&mut display, 151, 0).await;
-        let mut latest = read(30, 1000, 1299, true);
-        // A tool's results stay with the call that made them.
-        for n in [100, 101] {
-            latest.recent_history[n].source = "tool".into();
+        content
+            .commit("work", owner, SessionUpdate::Read(read(30, 300, 499, true)))
+            .unwrap();
+        content.reconcile_checkpoint("work", &client).await.unwrap();
+        peer.await.unwrap();
+        assert!(
+            display.take_replacement().is_none(),
+            "the Session did not change"
+        );
+        assert_eq!(content.content_token("work").unwrap(), token);
+        // 349 new records: the display moves to the latest window, handed whole.
+        assert_eq!(next_checkpoint(&mut display).await, (None, names(300..500)));
+        assert!(content.reveal_earlier("work", &token).unwrap());
+        assert_eq!(
+            earlier(&mut display).await,
+            (Some("h300".into()), names(100..300)),
+            "both the read-back records and the earlier held ones stay here"
+        );
+        drop((display, content));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+    // An older Host's single-frame read may fit no history at all.
+    #[tokio::test]
+    async fn a_read_carrying_no_records_keeps_the_held_ones() {
+        let (root, content) = temp_content("content-empty-read");
+        let owner = content.claim("work");
+        content
+            .commit("work", owner, SessionUpdate::Read(read(10, 0, 150, false)))
+            .unwrap();
+        content.commit("work", owner, live(11)).unwrap();
+        content
+            .commit("work", owner, SessionUpdate::Read(read(11, 1, 0, true)))
+            .unwrap();
+        let mut rebound = content.bind("work").unwrap();
+        assert_eq!(delivered(&mut rebound, 151, 1).await, (names(0..151), 1));
+        drop((rebound, content));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+    // A display never starts between a tool call and its result, even with other
+    // records in between; when its start moves, the whole window is handed over
+    // so the page holds exactly what native thinks it holds.
+    #[tokio::test]
+    async fn a_window_keeps_a_tool_call_with_its_results() {
+        let (root, content) = temp_content("content-tool-window");
+        let owner = content.claim("work");
+        let mut first = read(10, 0, 299, false);
+        first.recent_history[99] = tool_record(99, "call-x", false);
+        first.recent_history[101] = tool_record(101, "call-x", true);
+        content
+            .commit("work", owner, SessionUpdate::Read(first))
+            .unwrap();
+        let display = content.bind("work").unwrap();
+        let mut display = display;
+        assert_eq!(delivered(&mut display, 201, 0).await.0, names(99..300));
+        // A long tool group crosses where the next window would start.
+        let mut long = read(20, 250, 550, true);
+        long.recent_history[0] = tool_record(250, "call-g", false);
+        for n in 251..=550 {
+            long.recent_history[n - 250] = tool_record(n, "call-g", true);
         }
         content
-            .commit("work", owner, SessionUpdate::Read(latest))
+            .commit("work", owner, SessionUpdate::Read(long))
             .unwrap();
-        let replacement = display
-            .take_replacement()
-            .expect("records without the gap replace the held ones");
-        assert!(replacement.can_load_earlier);
-        let (ids, _) = delivered(&mut display, 201, 0).await;
-        assert_eq!(ids, names(1099..1300));
-        drop((display, content));
+        assert_eq!(next_checkpoint(&mut display).await, (None, names(250..551)));
+        let token = content.content_token("work").unwrap();
+        content.release_display("work", &token).unwrap();
+        let mut rebound = content.bind("work").unwrap();
+        assert_eq!(delivered(&mut rebound, 301, 0).await.0, names(250..551));
+        drop((display, rebound, content));
         std::fs::remove_dir_all(root).unwrap();
     }
     // Typing slowed with every record ever shown. The display gives back what a

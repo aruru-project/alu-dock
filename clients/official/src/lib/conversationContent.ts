@@ -115,6 +115,25 @@ export function useConversationContent(options: ConversationContentOptions) {
     positions ??= new Map(toRaw(current.records).map((record, index) => [record.entryId, index]))
     return positions.get(entryId)
   }
+  // Earlier records arrive as a run placed before the same record; the run goes in at once.
+  let earlierRun: { before: string; records: ConversationRecord[] } | null = null
+  function placeEarlierRun(current: ConversationBootstrap) {
+    const run = earlierRun
+    earlierRun = null
+    const at = run ? positionOf(current, run.before) : undefined
+    if (!run || at === undefined) return
+    current.records.splice(at, 0, ...run.records)
+    positions = null
+  }
+  /** Records that left the view take their loading and failure marks with them. */
+  function keepReadingStatesOf(held: ReadonlySet<string>) {
+    if ([...hydrationActiveEntries.value].some(id => !held.has(id))) {
+      hydrationActiveEntries.value = new Set([...hydrationActiveEntries.value].filter(id => held.has(id)))
+    }
+    if (Object.keys(hydrationErrors.value).some(id => !held.has(id))) {
+      hydrationErrors.value = Object.fromEntries(Object.entries(hydrationErrors.value).filter(([id]) => held.has(id)))
+    }
+  }
   function acceptReadCut(sequence: number, latest?: ConversationBootstrap) {
     freshRead = false
     foldCut = Math.max(foldCut, sequence)
@@ -136,6 +155,7 @@ export function useConversationContent(options: ConversationContentOptions) {
   function rebuildProjection(current: ConversationBootstrap) {
     if (liveState !== current) initializeLive(current)
     else drainEvents(current)
+    placeEarlierRun(current)
     historyItems = projectHistory(current)
     historyDirty = false
     publishedStructure = ''
@@ -191,6 +211,7 @@ export function useConversationContent(options: ConversationContentOptions) {
       const historyChanged = historyDirty
       if (historyDirty) {
         historyDirty = false
+        placeEarlierRun(current)
         historyItems = projectHistory(current)
         publishedStructure = ''
       }
@@ -275,18 +296,13 @@ export function useConversationContent(options: ConversationContentOptions) {
       return
     }
     if (!current) return
+    if (earlierRun && !(change.kind === 'record_chunk' && change.beforeEntryId === earlierRun.before)) placeEarlierRun(current)
     if (change.kind === 'window') {
       const start = positionOf(current, change.firstEntryId)
       if (!start) return
-      const released = new Set(current.records.splice(0, start).map(record => record.entryId))
+      current.records.splice(0, start)
       positions = null
-      // Their reading state left with them; it must not hold up or flag the records still shown.
-      if ([...hydrationActiveEntries.value].some(id => released.has(id))) {
-        hydrationActiveEntries.value = new Set([...hydrationActiveEntries.value].filter(id => !released.has(id)))
-      }
-      if (Object.keys(hydrationErrors.value).some(id => released.has(id))) {
-        hydrationErrors.value = Object.fromEntries(Object.entries(hydrationErrors.value).filter(([id]) => !released.has(id)))
-      }
+      keepReadingStatesOf(new Set(toRaw(current.records).map(record => record.entryId)))
       if (!checkpoint || !preserveHandoff) {
         historyDirty = true
         requestProjectionFrame()
@@ -332,6 +348,7 @@ export function useConversationContent(options: ConversationContentOptions) {
         .sort((a, b) => order.get(a.entryId)! - order.get(b.entryId)!)
       current.records.splice(0, current.records.length, ...members)
       positions = null
+      keepReadingStatesOf(new Set(order.keys()))
       current.historyRevision = checkpoint.historyRevision
       checkpoint = null; checkpointOrder = null; replaying = false
       recordText = ''
@@ -358,10 +375,9 @@ export function useConversationContent(options: ConversationContentOptions) {
       current.records[index] = record
     } else {
       // Outside a checkpoint a new record is an earlier one placed before a record this view holds.
-      const before = change.beforeEntryId ? positionOf(current, change.beforeEntryId) : undefined
-      if (before === undefined) return
-      current.records.splice(before, 0, record)
-      positions = null
+      const before = change.beforeEntryId
+      if (!before || (earlierRun?.before !== before && positionOf(current, before) === undefined)) return
+      ;(earlierRun ??= { before, records: [] }).records.push(record)
       prepending = true
     }
     if (!checkpoint || !preserveHandoff) {
@@ -379,7 +395,7 @@ export function useConversationContent(options: ConversationContentOptions) {
     hydrationActiveEntries.value = new Set()
     hydrationErrors.value = {}
     foldCut = bootstrap.cursor.sequence
-    freshRead = true; replaying = false; checkpointOrder = null; positions = null
+    freshRead = true; replaying = false; checkpointOrder = null; positions = null; earlierRun = null
     state.value = bootstrap
     if (!prepareView) rebuildProjection(state.value!)
     historyTruncated.value = bootstrap.historyTruncated
@@ -392,7 +408,7 @@ export function useConversationContent(options: ConversationContentOptions) {
     checkpoint = null
     recordText = ''
     state.value = null
-    checkpointOrder = null; replaying = false; freshRead = false; positions = null
+    checkpointOrder = null; replaying = false; freshRead = false; positions = null; earlierRun = null
     seeding.value = false
     hydrationActiveEntries.value = new Set()
     hydrationErrors.value = {}
