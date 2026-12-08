@@ -488,6 +488,8 @@ impl SessionContent {
                         }
                         return Ok(true);
                     }
+                    // This Read is the one more that was wanted, if any.
+                    entry.reread_pending = false;
                     let cut = ReadCut {
                         read: read.clone(),
                         offset: entry.segment.end(),
@@ -513,6 +515,7 @@ impl SessionContent {
                 }
                 next.content_token = uuid::Uuid::new_v4().to_string();
                 next.can_load_earlier = read.history_truncated;
+                entry.reread_pending = false;
                 incoming_records = Some(prepared);
                 read.recent_history.clear();
                 next.terminal = terminal_lifecycle(read.instance.lifecycle);
@@ -778,15 +781,15 @@ impl SessionContent {
     pub(crate) fn reread_requests(&self, key: &str) -> Option<watch::Receiver<u64>> {
         Some(self.0.lock().unwrap().entries.get(key)?.rereads.subscribe())
     }
-    /// The current observer takes a pending request for one more Read.
-    pub(crate) fn claim_reread(&self, key: &str, owner: u64) -> bool {
+    /// One more Read is wanted from the current observer. The request stays
+    /// until a Read carrying records is accepted from that observer.
+    pub(crate) fn reread_wanted(&self, key: &str, owner: u64) -> bool {
         self.0
             .lock()
             .unwrap()
             .entries
-            .get_mut(key)
-            .filter(|entry| entry.owner == owner)
-            .is_some_and(|entry| std::mem::take(&mut entry.reread_pending))
+            .get(key)
+            .is_some_and(|entry| entry.owner == owner && entry.reread_pending)
     }
     /// `records` reach back from the pending read to a held record, or to the
     /// beginning of the conversation (`has_earlier` false). Records held by

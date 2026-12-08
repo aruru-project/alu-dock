@@ -286,10 +286,10 @@ impl ConversationObservation {
                 host_epoch.clone(),
             );
             AbortOnDrop(tokio::spawn(async move {
-                // A request left while nobody observed (paused, in the background)
-                // is taken first.
+                // A request left while nobody observed (paused, in the background),
+                // or whose Read an earlier observer never got accepted, comes first.
                 loop {
-                    if service.content.claim_reread(&key, owner) {
+                    if service.content.reread_wanted(&key, owner) {
                         service.request_checkpoint(
                             &checkpoints,
                             &key,
@@ -2044,7 +2044,9 @@ mod tests {
     // late foreground reply must neither end Follow nor skip a missing read.
     // Android back in the foreground or Windows after an away period resumes
     // without reading. A read back that gave up while nobody observed still
-    // gets its one more Read; without one, resuming reads nothing extra.
+    // gets its one more Read, until a Read with the history is accepted, also
+    // when the app left again before the first one returned. Without such a
+    // request, resuming reads nothing extra.
     #[tokio::test]
     async fn a_request_to_read_again_left_while_paused_is_taken_on_resume() {
         let directory = std::env::temp_dir().join(format!("resume-{}", uuid::Uuid::new_v4()));
@@ -2052,12 +2054,14 @@ mod tests {
         let endpoint = directory.join("dock.sock");
         let listener = tokio::net::UnixListener::bind(&endpoint).unwrap();
         let reads = Arc::new(AtomicUsize::new(0));
-        let r = reads.clone();
+        let release = Arc::new(tokio::sync::Notify::new());
+        let (r, rl) = (reads.clone(), release.clone());
+        let record = |n: u64| json!({"recordId":format!("r{n}"),"entryId":format!("h{n}"),"kind":"message","source":"user","visibility":"visible","content":[]});
         let peer = tokio::spawn(async move {
             loop {
                 let (socket, _) = listener.accept().await.unwrap();
                 let mut socket = tokio::io::BufReader::new(socket);
-                let r = r.clone();
+                let (r, rl) = (r.clone(), rl.clone());
                 tokio::spawn(async move {
                     let hello: Value = read_json_line(&mut socket, 1048576).await.unwrap();
                     if !legacy_peer(&mut socket, &hello).await {
@@ -2066,9 +2070,18 @@ mod tests {
                     write_json_line(&mut socket,&json!({"kind":"hello_ack","version":2,"requestId":hello["requestId"],"catalogSchemaVersion":1,"host":{"hostEpoch":"epoch"},"capabilities":hello["requiredCapabilities"],"limits":{"maxLineBytes":1048576}})).await.unwrap();
                     let request: Value = read_json_line(&mut socket, 1048576).await.unwrap();
                     if request["type"] == "instance.read" {
-                        r.fetch_add(1, Ordering::SeqCst);
+                        let index = r.fetch_add(1, Ordering::SeqCst);
                         let mut result = read();
-                        result["recentHistory"] = json!([{"recordId":"r0","entryId":"h0","kind":"message","source":"user","visibility":"visible","content":[]}]);
+                        result["recentHistory"] = json!([record(0)]);
+                        if index > 0 {
+                            if index == 1 {
+                                rl.notified().await;
+                            }
+                            // The history now holds h5, read whole.
+                            result["instance"]["eventCursor"] = cursor(30, 1);
+                            result["page"]["latest"] = cursor(30, 1);
+                            result["recentHistory"] = json!([record(0), record(5)]);
+                        }
                         write_json_line(&mut socket,&json!({"kind":"response","version":2,"requestId":request["requestId"],"hostEpoch":"epoch","ok":true,"result":result})).await.unwrap();
                     } else {
                         let since = request["params"]["since"].clone();
@@ -2089,6 +2102,17 @@ mod tests {
             )
         };
         let service = ConversationObservation::default();
+        let resume = || {
+            service
+                .bind(
+                    "work".into(),
+                    client(),
+                    "work".into(),
+                    "epoch".into(),
+                    false,
+                )
+                .unwrap()
+        };
         let reads_reach = |count| {
             let reads = reads.clone();
             async move {
@@ -2100,27 +2124,11 @@ mod tests {
                 .await
             }
         };
-        let _binding = service
-            .bind(
-                "work".into(),
-                client(),
-                "work".into(),
-                "epoch".into(),
-                false,
-            )
-            .unwrap();
+        let _first = resume();
         reads_reach(1).await.unwrap();
         tokio::time::sleep(Duration::from_millis(100)).await;
         service.pause("work");
-        let _binding = service
-            .bind(
-                "work".into(),
-                client(),
-                "work".into(),
-                "epoch".into(),
-                false,
-            )
-            .unwrap();
+        let _resumed = resume();
         tokio::time::sleep(Duration::from_millis(200)).await;
         assert_eq!(
             reads.load(Ordering::SeqCst),
@@ -2134,7 +2142,7 @@ mod tests {
         gap.page.latest = serde_json::from_value(cursor(20, 1)).unwrap();
         gap.instance.event_cursor = gap.page.latest.clone();
         gap.history_truncated = true;
-        gap.recent_history = vec![serde_json::from_value(json!({"recordId":"r5","entryId":"h5","kind":"message","source":"user","visibility":"visible","content":[]})).unwrap()];
+        gap.recent_history = vec![serde_json::from_value(record(5)).unwrap()];
         service
             .content
             .commit("work", owner, SessionUpdate::Read(gap))
@@ -2144,18 +2152,40 @@ mod tests {
             .content
             .abandon_coverage("work", &token, pending.cut.revision)
             .unwrap();
-        let _binding = service
-            .bind(
-                "work".into(),
-                client(),
-                "work".into(),
-                "epoch".into(),
-                false,
-            )
-            .unwrap();
+        let _back = resume();
         reads_reach(2)
             .await
             .expect("the request left while paused is read on resume");
+        // Into the background again before that Read returns: it no longer counts.
+        service.pause("work");
+        release.notify_one();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let mut again = resume();
+        reads_reach(3)
+            .await
+            .expect("a request whose Read was never accepted stays");
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if again.next_batch().await.unwrap().iter().any(|commit| {
+                    matches!(&commit.update, SessionUpdate::Content {
+                        update: crate::ContentUpdate::RecordChunk { entry_id, complete: true, .. },
+                        ..
+                    } if entry_id == "h5")
+                }) {
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("the history missed while away reaches the view");
+        service.pause("work");
+        let _settled = resume();
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(
+            reads.load(Ordering::SeqCst),
+            3,
+            "an accepted Read ends the request"
+        );
         service.pause("work");
         peer.abort();
         std::fs::remove_dir_all(directory).unwrap();

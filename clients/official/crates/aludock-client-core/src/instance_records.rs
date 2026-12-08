@@ -56,10 +56,14 @@ impl InstanceDeliveryContext {
         !self.legacy() && !self.operator_questions.load(Ordering::Acquire)
     }
     /// The Host serving this Work predates shared questions: keep the observation, leave
-    /// questions to the operator connection.
+    /// questions to the operator connection. Every request refused for asking for them
+    /// retries without them, also when a concurrent request already made that choice;
+    /// a retry no longer asks, so it is not refused for this again.
     pub(crate) fn shared_questions_fallback(&self, error: &ClientError) -> bool {
-        error.missing_capability(&[crate::capabilities::EXTENSION_UI_SHARED_INTERACTIONS_V1])
-            && !self.operator_questions.swap(true, Ordering::AcqRel)
+        error.missing_capability(&[crate::capabilities::EXTENSION_UI_SHARED_INTERACTIONS_V1]) && {
+            self.operator_questions.store(true, Ordering::Release);
+            true
+        }
     }
 }
 
@@ -252,6 +256,36 @@ impl InstanceRecords {
 mod tests {
     use super::*;
     use tokio::io::AsyncWriteExt;
+
+    // On resume a Read and the Follow may meet an older Host at once; both
+    // continue the way this observation chose, and records already begun are
+    // never given up.
+    #[test]
+    fn concurrent_requests_refused_by_an_older_host_all_fall_back() {
+        let missing = |capability: &str| ClientError::Host {
+            code: "capability_missing".into(),
+            message: "older Host".into(),
+            retryable: false,
+            details: Some(json!({ "missing": [capability] })),
+        };
+        let context = InstanceDeliveryContext::default();
+        assert!(context.fallback(&missing(CAPABILITY)));
+        assert!(
+            context.fallback(&missing(CAPABILITY)),
+            "the second refused request too"
+        );
+        let started = InstanceDeliveryContext::default();
+        started.began();
+        assert!(!started.fallback(&missing(CAPABILITY)));
+        let questions = InstanceDeliveryContext::default();
+        let shared = missing(crate::capabilities::EXTENSION_UI_SHARED_INTERACTIONS_V1);
+        assert!(questions.shared_questions_fallback(&shared));
+        assert!(
+            questions.shared_questions_fallback(&shared),
+            "the second refused request too"
+        );
+        assert!(!questions.shared_questions());
+    }
 
     // #325: the native observer must not inherit a whole-record/RPC deadline,
     // and a stalled half-frame must fail without returning partial content.
