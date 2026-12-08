@@ -154,6 +154,8 @@ struct Entry {
     /// reads back only until it meets the newest of them.
     pending: Option<PendingRead>,
     coverage_running: bool,
+    /// A pending read could not be joined; observation reads once more.
+    reread: bool,
     signal: watch::Sender<Signal>,
     segment: Arc<Segment>,
 }
@@ -333,6 +335,7 @@ impl SessionContent {
                 reads: Default::default(),
                 pending: None,
                 coverage_running: false,
+                reread: false,
                 signal: watch::channel(Signal::default()).0,
                 segment,
             }
@@ -477,6 +480,9 @@ impl SessionContent {
                     // no longer the latest fact about this Session.
                     if read.history_truncated && prepared.is_empty() {
                         entry.pending = None;
+                        if entry.read_errors.remove(&ReadArea::Coverage).is_some() {
+                            publish_read_state(entry)?;
+                        }
                         return Ok(true);
                     }
                     let cut = ReadCut {
@@ -746,8 +752,8 @@ impl SessionContent {
         ))
     }
     /// The pending read could not be connected to the held records; they and
-    /// the raw tail stay until a newer read.
-    pub(crate) fn abandon_coverage(&self, key: &str, token: &str, revision: u64) {
+    /// the raw tail stay, and observation reads once more.
+    pub(crate) fn abandon_coverage(&self, key: &str, token: &str, revision: u64) -> Result<()> {
         let mut inner = self.0.lock().unwrap();
         if let Some(entry) = inner.entries.get_mut(key).filter(|entry| {
             entry.snapshot.content_token == token
@@ -757,7 +763,20 @@ impl SessionContent {
                     .is_some_and(|pending| pending.cut.revision == revision)
         }) {
             entry.pending = None;
+            entry.reread = true;
+            if entry.read_errors.remove(&ReadArea::Coverage).is_some() {
+                publish_read_state(entry)?;
+            }
         }
+        Ok(())
+    }
+    pub(crate) fn take_reread(&self, key: &str) -> bool {
+        self.0
+            .lock()
+            .unwrap()
+            .entries
+            .get_mut(key)
+            .is_some_and(|entry| std::mem::take(&mut entry.reread))
     }
     /// `records` reach back from the pending read to a held record, or to the
     /// beginning of the conversation (`has_earlier` false). Records held by
@@ -1291,6 +1310,7 @@ fn install_records(entry: &mut Entry, next: &SessionSnapshot, records: Option<Ve
     entry.read_errors.clear();
     entry.pending = None;
     entry.coverage_running = false;
+    entry.reread = false;
     entry.earlier_loading = false;
 }
 fn checkpoint_at(
@@ -1494,49 +1514,48 @@ fn latest_window_start(records: &[RecordVersion]) -> usize {
 }
 /// A display showing `records[start..end]` never starts between a tool call and
 /// its results, however many records separate them: the Host pages keep such a
-/// group whole, and apart the page would show a result without its call. A
-/// result whose call is not in this history stands alone, as it does on the page.
+/// group whole, and apart the page would show a result without its call. As
+/// on the Host and the page, a result belongs to the nearest earlier call with
+/// its ID (IDs may repeat across turns); one without such a call stands alone.
 /// Each record is looked at once; tool IDs were read when its version was made.
 fn display_boundary(records: &[RecordVersion], start: usize, end: usize) -> usize {
     use std::collections::HashSet;
-    fn include<'a>(
-        record: &'a RecordVersion,
-        calls: &mut HashSet<&'a str>,
-        unmatched: &mut HashSet<&'a str>,
-    ) {
-        for call in &record.tools.calls {
-            calls.insert(call);
-            unmatched.remove(call.as_str());
-        }
-        for result in &record.tools.results {
-            if !calls.contains(result.as_str()) {
-                unmatched.insert(result);
+    /// Results in `records`, in order, that no earlier call among them answers.
+    fn unanswered<'a>(records: &'a [RecordVersion], unmatched: &mut HashSet<&'a str>) {
+        let mut calls = HashSet::new();
+        for record in records {
+            for result in &record.tools.results {
+                if !calls.contains(result.as_str()) {
+                    unmatched.insert(result.as_str());
+                }
             }
+            calls.extend(record.tools.calls.iter().map(String::as_str));
         }
     }
     let end = end.min(records.len());
     let mut start = start.min(end);
-    let (mut calls, mut unmatched) = (HashSet::new(), HashSet::new());
-    for record in &records[start..end] {
-        include(record, &mut calls, &mut unmatched);
-    }
-    // Walking back, a record holding a missing call becomes the start; the
-    // records it brings in may miss still earlier calls.
+    let mut unmatched = HashSet::new();
+    unanswered(&records[start..end], &mut unmatched);
+    // Walking back, the first call met for a waiting result is its owner; the
+    // records it brings in may wait for still earlier calls.
     for index in (0..start).rev() {
         if unmatched.is_empty() {
             break;
         }
-        if records[index]
+        let record = &records[index];
+        if !record
             .tools
             .calls
             .iter()
             .any(|call| unmatched.contains(call.as_str()))
         {
-            for record in &records[index..start] {
-                include(record, &mut calls, &mut unmatched);
-            }
-            start = index;
+            continue;
         }
+        for call in &record.tools.calls {
+            unmatched.remove(call.as_str());
+        }
+        unanswered(&records[index..start], &mut unmatched);
+        start = index;
     }
     start
 }

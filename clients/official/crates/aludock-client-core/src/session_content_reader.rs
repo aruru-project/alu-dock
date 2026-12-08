@@ -804,14 +804,21 @@ impl SessionContent {
                         "history did not advance its anchored interval".into(),
                     ));
                 }
-                // Records appended meanwhile can turn the anchor into a member of
-                // a tool group: the Host then pages from before the group's call,
-                // leaving out what lies between. Such a page proves nothing; the
-                // held records and raw tail stay until a newer read.
-                // An empty last page reaches the beginning only if nothing precedes `first`.
-                let parent = record_parent(first);
-                if parent.as_deref() != page.entries.last().map(|last| last.entry_id.as_str()) {
-                    self.abandon_coverage(key, &token, revision);
+                // A page joins the records after it when the history did not change
+                // since the read, or when it ends at the parent of the record after
+                // it. Records appended meanwhile can turn the anchor into a member
+                // of a tool group: the Host then pages from before that group's
+                // call, leaving out what lies between. A page not proven to join
+                // proves nothing: the held records and raw tail stay, and
+                // observation reads once more.
+                let joined = page.history_revision == pending.cut.read.history_revision
+                    || record_parent(first).is_some_and(|parent| {
+                        page.entries
+                            .last()
+                            .is_some_and(|last| last.entry_id == parent)
+                    });
+                if !joined {
+                    self.abandon_coverage(key, &token, revision)?;
                     return Ok(());
                 }
                 let mut prefix = cache_records(page.entries, false).await?;
@@ -1072,6 +1079,19 @@ mod tests {
     // it meets the newest held record; the history stays, nothing is replaced.
     #[tokio::test]
     async fn a_read_beyond_the_held_records_reads_back_only_to_the_newest_of_them() {
+        // Pages join through parents while the history grows, or through an
+        // unchanged history revision, which needs no parent IDs (optional in V2).
+        read_back_to_held(true, 2).await;
+        read_back_to_held(false, 1).await;
+    }
+    async fn read_back_to_held(parents: bool, page_revision: u64) {
+        let record = move |n| {
+            let mut record = record(n);
+            if !parents {
+                record.parent_id = None;
+            }
+            record
+        };
         // Keep the Unix socket below SUN_LEN with an isolated, longer TMPDIR.
         let root = std::env::temp_dir().join(format!(
             "gap-{}",
@@ -1090,7 +1110,7 @@ mod tests {
                 write_json_line(&mut stream, &json!({"kind":"hello_ack","catalogSchemaVersion":1,"version":2,"requestId":hello["requestId"],"host":{"hostId":"host","hostEpoch":"epoch","name":"Test","protocolVersion":2},"capabilities":hello["requiredCapabilities"],"limits":{"maxLineBytes":16777216}})).await.unwrap();
                 let request: Value = read_json_line(&mut stream, 1_048_576).await.unwrap();
                 assert_eq!(request["params"]["beforeEntryId"], anchor);
-                write_json_line(&mut stream, &json!({"kind":"response","hostEpoch":"epoch","version":2,"requestId":request["requestId"],"ok":true,"result":{"instance":target(30),"historyRevision":2,"entries":(first..=last).map(record).collect::<Vec<_>>(),"hasEarlier":true,"nextBeforeEntryId":format!("h{first}")}})).await.unwrap();
+                write_json_line(&mut stream, &json!({"kind":"response","hostEpoch":"epoch","version":2,"requestId":request["requestId"],"ok":true,"result":{"instance":target(30),"historyRevision":page_revision,"entries":(first..=last).map(record).collect::<Vec<_>>(),"hasEarlier":true,"nextBeforeEntryId":format!("h{first}")}})).await.unwrap();
             }
         });
         let store = IdentityStore::new(root.join("identity"));
@@ -1110,8 +1130,12 @@ mod tests {
         let token = content.content_token("work").unwrap();
         let mut display = content.bind("work").unwrap();
         delivered(&mut display, 151, 0).await;
+        let mut latest = read(30, 300, 499, true);
+        for entry in &mut latest.recent_history {
+            *entry = record(entry.entry_id[1..].parse().unwrap());
+        }
         content
-            .commit("work", owner, SessionUpdate::Read(read(30, 300, 499, true)))
+            .commit("work", owner, SessionUpdate::Read(latest))
             .unwrap();
         content.reconcile_checkpoint("work", &client).await.unwrap();
         peer.await.unwrap();
@@ -1191,10 +1215,8 @@ mod tests {
             "the Session did not change"
         );
         assert_eq!(content.content_token("work").unwrap(), token);
-        assert!(
-            content.coverage_request("work").is_none(),
-            "a newer read tries again"
-        );
+        assert!(content.coverage_request("work").is_none());
+        assert!(content.take_reread("work"), "observation reads once more");
         let mut rebound = content.bind("work").unwrap();
         assert_eq!(delivered(&mut rebound, 151, 0).await.0, names(0..151));
         drop((display, rebound, content));
@@ -1264,6 +1286,24 @@ mod tests {
         let mut rebound = content.bind("work").unwrap();
         assert_eq!(delivered(&mut rebound, 301, 0).await.0, names(250..551));
         drop((display, rebound, content));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+    // Tool IDs may repeat across turns; a result belongs to the nearest earlier
+    // call, as on the Host and the page, not to a later call with its ID.
+    #[tokio::test]
+    async fn a_result_keeps_its_own_call_when_a_later_call_reuses_the_id() {
+        let (root, content) = temp_content("content-reused-id");
+        let owner = content.claim("work");
+        let mut first = read(10, 0, 299, false);
+        first.recent_history[60] = tool_record(60, "x", false);
+        first.recent_history[110] = tool_record(110, "x", true);
+        first.recent_history[150] = tool_record(150, "x", false);
+        content
+            .commit("work", owner, SessionUpdate::Read(first))
+            .unwrap();
+        let mut display = content.bind("work").unwrap();
+        assert_eq!(delivered(&mut display, 240, 0).await.0, names(60..300));
+        drop((display, content));
         std::fs::remove_dir_all(root).unwrap();
     }
     // A tool may return after hundreds of records; its result must not stand
