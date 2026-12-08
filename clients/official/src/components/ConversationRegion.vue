@@ -34,7 +34,7 @@ const { appendShellQuote } = useInputStore()
     </div>
     <div v-if="readingError" class="alu-preview-notice" role="status">{{ readingError }}</div>
     <div v-if="conversationSwitching && selected" class="alu-conversation-switching" role="status">正在打开 {{ selected.displayName }}…</div>
-    <div v-if="observationStatus === 'follow_failed' && conversation.length && selected?.lifecycle === 'active'" class="alu-follow-failed" role="alert">
+    <div v-if="observationStatus === 'follow_failed' && (conversation.length || historyTruncated) && selected?.lifecycle === 'active'" class="alu-follow-failed" role="alert">
       <span>没有收到这个 Work 的最新更新，下面可能不是最新内容。{{ conversationError }}</span>
       <button type="button" @click="loadSelectedConversation(selected.id)">重新连接</button>
     </div>
@@ -46,7 +46,8 @@ const { appendShellQuote } = useInputStore()
       <div class="alu-welcome-text">{{ conversationState ? '正在读取对话…' : `正在连接 ${selected.displayName}…` }}</div>
     </div>
 
-    <div v-else-if="conversationError && !conversation.length" class="alu-welcome alu-welcome-error">
+    <!-- Offline, earlier records held on this device still open from here. -->
+    <div v-else-if="conversationError && !conversation.length && !historyTruncated" class="alu-welcome alu-welcome-error">
       <img :src="dockIconUrl" alt="Alu Dock" />
       <div class="alu-welcome-text">对话暂时没有载入。当前 Work 继续运行。</div>
       <button v-if="selected" class="ui-dialog-btn" @click="loadSelectedConversation(selected.id)">重新载入</button>

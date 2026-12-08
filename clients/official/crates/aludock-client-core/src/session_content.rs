@@ -473,7 +473,10 @@ impl SessionContent {
                     // An older Host may fit no history into a single-frame read.
                     // That proves nothing about the records held here or their
                     // raw tail, so both stay until a read that carries records.
+                    // It also supersedes an older pending read, whose cut is
+                    // no longer the latest fact about this Session.
                     if read.history_truncated && prepared.is_empty() {
+                        entry.pending = None;
                         return Ok(true);
                     }
                     let cut = ReadCut {
@@ -742,6 +745,20 @@ impl SessionContent {
                 .collect(),
         ))
     }
+    /// The pending read could not be connected to the held records; they and
+    /// the raw tail stay until a newer read.
+    pub(crate) fn abandon_coverage(&self, key: &str, token: &str, revision: u64) {
+        let mut inner = self.0.lock().unwrap();
+        if let Some(entry) = inner.entries.get_mut(key).filter(|entry| {
+            entry.snapshot.content_token == token
+                && entry
+                    .pending
+                    .as_ref()
+                    .is_some_and(|pending| pending.cut.revision == revision)
+        }) {
+            entry.pending = None;
+        }
+    }
     /// `records` reach back from the pending read to a held record, or to the
     /// beginning of the conversation (`has_earlier` false). Records held by
     /// then, including an earlier page accepted meanwhile, are kept.
@@ -806,8 +823,11 @@ impl SessionContent {
         else {
             return Ok(());
         };
+        if displayed(entry).len() <= DISPLAY_RELEASE_AT {
+            return Ok(());
+        }
         let start = latest_window_start(&entry.records);
-        if displayed(entry).len() <= DISPLAY_RELEASE_AT || start <= entry.display_start {
+        if start <= entry.display_start {
             return Ok(());
         }
         let updates = vec![
@@ -1320,9 +1340,15 @@ fn continue_records(
     let Some((from, index)) = shared else {
         return Err(read);
     };
-    // Meeting the oldest held record, the read itself reaches further back.
+    // Meeting the oldest held record, the read is the whole membership; it says
+    // whether anything is older only when it reaches before that record.
     if index == 0 {
-        return Ok((read, truncated));
+        let has_earlier = if from > 0 {
+            truncated
+        } else {
+            held_has_earlier
+        };
+        return Ok((read, has_earlier));
     }
     let mut records = held[..index].to_vec();
     records.extend(read.into_iter().skip(from));
@@ -1411,6 +1437,15 @@ fn finish_checkpoint_entry(
             .iter()
             .map(|record| record_update(record, None)),
     );
+    // Records shown again (the window moved back) bring their reading state.
+    let sent: std::collections::HashSet<_> = records[send_from..]
+        .iter()
+        .map(|record| record.entry_id.as_str())
+        .collect();
+    updates.extend(entry.reads.states().into_iter().filter(|state| {
+        matches!(state, ContentUpdate::EntryState { entry_id, .. }
+            if sent.contains(entry_id.as_str()))
+    }));
     updates.push(ContentUpdate::CheckpointEnd);
     let remaining_error = [ReadArea::Earlier, ReadArea::Descriptors]
         .into_iter()
@@ -1445,9 +1480,10 @@ fn finish_checkpoint_entry(
 fn displayed(entry: &Entry) -> &[RecordVersion] {
     &entry.records[entry.display_start.min(entry.records.len())..]
 }
-/// Older records exist, held here or on the Host.
+/// Older records exist, held here or on the Host. The Host's are asked for
+/// before the oldest held record; without one there is nothing to offer.
 fn display_can_load_earlier(entry: &Entry) -> bool {
-    entry.display_start > 0 || entry.snapshot.can_load_earlier
+    entry.display_start > 0 || (entry.snapshot.can_load_earlier && !entry.records.is_empty())
 }
 fn latest_window_start(records: &[RecordVersion]) -> usize {
     display_boundary(
@@ -1460,73 +1496,49 @@ fn latest_window_start(records: &[RecordVersion]) -> usize {
 /// its results, however many records separate them: the Host pages keep such a
 /// group whole, and apart the page would show a result without its call. A
 /// result whose call is not in this history stands alone, as it does on the page.
-fn display_boundary(records: &[RecordVersion], mut start: usize, end: usize) -> usize {
-    let end = end.min(records.len());
-    'cut: loop {
-        let mut calls = std::collections::HashSet::new();
-        for record in &records[start.min(end)..end] {
-            let tools = record_tools(record);
-            calls.extend(tools.calls);
-            for result in tools.results {
-                if calls.contains(&result) {
-                    continue;
-                }
-                let owner = (0..start)
-                    .rev()
-                    .find(|&index| record_tools(&records[index]).calls.contains(&result));
-                if let Some(owner) = owner {
-                    start = owner;
-                    continue 'cut;
-                }
+/// Each record is looked at once; tool IDs were read when its version was made.
+fn display_boundary(records: &[RecordVersion], start: usize, end: usize) -> usize {
+    use std::collections::HashSet;
+    fn include<'a>(
+        record: &'a RecordVersion,
+        calls: &mut HashSet<&'a str>,
+        unmatched: &mut HashSet<&'a str>,
+    ) {
+        for call in &record.tools.calls {
+            calls.insert(call);
+            unmatched.remove(call.as_str());
+        }
+        for result in &record.tools.results {
+            if !calls.contains(result.as_str()) {
+                unmatched.insert(result);
             }
         }
-        return start;
     }
-}
-/// The tool calls a record makes and the results it carries, as the page groups them.
-struct RecordTools {
-    calls: Vec<String>,
-    results: Vec<String>,
-}
-fn record_tools(record: &RecordVersion) -> RecordTools {
-    #[derive(serde::Deserialize)]
-    #[serde(rename_all = "camelCase")]
-    struct Head {
-        source: Option<String>,
-        tool_call_id: Option<String>,
-        #[serde(default)]
-        content: Vec<Block>,
+    let end = end.min(records.len());
+    let mut start = start.min(end);
+    let (mut calls, mut unmatched) = (HashSet::new(), HashSet::new());
+    for record in &records[start..end] {
+        include(record, &mut calls, &mut unmatched);
     }
-    #[derive(serde::Deserialize)]
-    #[serde(rename_all = "camelCase")]
-    struct Block {
-        #[serde(rename = "type")]
-        kind: String,
-        tool_call_id: Option<String>,
-    }
-    let mut tools = RecordTools {
-        calls: Vec::new(),
-        results: Vec::new(),
-    };
-    let Ok(head) = serde_json::from_str::<Head>(&record.body) else {
-        return tools;
-    };
-    let tool_record = head.source.as_deref() == Some("tool");
-    if let Some(id) = head.tool_call_id {
-        if tool_record {
-            tools.results.push(id);
-        } else {
-            tools.calls.push(id);
+    // Walking back, a record holding a missing call becomes the start; the
+    // records it brings in may miss still earlier calls.
+    for index in (0..start).rev() {
+        if unmatched.is_empty() {
+            break;
+        }
+        if records[index]
+            .tools
+            .calls
+            .iter()
+            .any(|call| unmatched.contains(call.as_str()))
+        {
+            for record in &records[index..start] {
+                include(record, &mut calls, &mut unmatched);
+            }
+            start = index;
         }
     }
-    for block in head.content {
-        match (block.kind.as_str(), block.tool_call_id) {
-            ("tool_call", Some(id)) => tools.calls.push(id),
-            ("tool_result", Some(id)) => tools.results.push(id),
-            _ => {}
-        }
-    }
-    tools
+    start
 }
 
 fn read_error(entry: &Entry) -> Option<String> {
