@@ -670,10 +670,6 @@ impl SessionContent {
             if retry_earlier {
                 service.load_earlier(&key, &token, &client).await?;
             }
-            if service.content_token(&key).as_deref() != Some(token.as_str()) {
-                return Ok(());
-            }
-            service.reconcile_checkpoint(&key, &client).await?;
             Ok(())
         })
         .await
@@ -681,9 +677,14 @@ impl SessionContent {
             ClientError::Protocol(format!("content retry task interrupted: {error}"))
         })?
     }
-    /// The displayed lower boundary, not a descriptor page's cursor, chooses the
-    /// request. Concurrent clicks share the native in-flight state.
+    /// Records released by the display come back from here; only older ones are
+    /// read from the Host. The displayed lower boundary, not a descriptor page's
+    /// cursor, chooses that request. Concurrent clicks share the native in-flight state.
     pub async fn load_earlier(&self, key: &str, token: &str, client: &DockClient) -> Result<()> {
+        if self.reveal_earlier(key, token)? {
+            self.wake_body_reader(key, token, client.clone());
+            return Ok(());
+        }
         let Some((target, anchor)) = self.earlier_request(key, token)? else {
             return Ok(());
         };
@@ -728,105 +729,6 @@ impl SessionContent {
         .await;
         if let Err(error) = &result {
             if !self.content_failure(key, token, ReadFailure::Earlier, error)? {
-                return Ok(());
-            }
-        }
-        result
-    }
-    /// A Read's remote cut can advance Follow while its content coverage is
-    /// pending. Only an authoritative interval may retire the old raw prefix.
-    pub async fn reconcile_checkpoint(&self, key: &str, client: &DockClient) -> Result<()> {
-        let Some(token) = self.begin_coverage(key) else {
-            return Ok(());
-        };
-        let (service, key, client) = (self.clone(), key.to_owned(), client.clone());
-        tokio::spawn(async move {
-            loop {
-                let result = service.reconcile_candidate(&key, &client, &token).await;
-                if !service.end_coverage(&key, &token, result.is_ok()) {
-                    return result;
-                }
-            }
-        })
-        .await
-        .map_err(|error| {
-            ClientError::Protocol(format!("content coverage task interrupted: {error}"))
-        })?
-    }
-    async fn reconcile_candidate(
-        &self,
-        key: &str,
-        client: &DockClient,
-        expected_token: &str,
-    ) -> Result<()> {
-        let Some((token, pending, previous, previous_has_earlier)) = self.checkpoint_request(key)
-        else {
-            return Ok(());
-        };
-        if token != expected_token {
-            return Ok(());
-        }
-        let requested_revision = pending.revision;
-        let result = async {
-            let read = pending.read;
-            let target = &read.instance;
-            let mut records = pending.records;
-            let mut has_earlier = read.history_truncated;
-            // The oldest already seen member proves the whole retained range,
-            // including records previously present only in the raw tail. A
-            // missing old anchor is not a branch decision: scan the actual branch
-            // to its beginning and use that authoritative membership instead.
-            let oldest = previous.first().map(|record| record.entry_id.as_str());
-            loop {
-                if let Some(index) = records
-                    .iter()
-                    .position(|record| Some(record.entry_id.as_str()) == oldest)
-                {
-                    records.drain(..index);
-                    has_earlier = previous_has_earlier;
-                    break;
-                }
-                if !has_earlier {
-                    break;
-                }
-                let Some(first) = records.first() else {
-                    return Err(ClientError::Protocol(
-                        "truncated checkpoint has no history anchor".into(),
-                    ));
-                };
-                let (page, epoch) = client
-                    .session_history(&target.id, Some(&first.entry_id), HISTORY_PAGE_TARGET)
-                    .await?;
-                if !same_target(&page.instance, target, &epoch) {
-                    return Err(ClientError::Protocol(
-                        "checkpoint target changed during coverage read".into(),
-                    ));
-                }
-                if page.entries.is_empty() && page.has_earlier {
-                    return Err(ClientError::Protocol(
-                        "history did not advance its anchored interval".into(),
-                    ));
-                }
-                let mut prefix = cache_records(page.entries, false).await?;
-                prefix.extend(records);
-                records = prefix;
-                has_earlier = page.has_earlier;
-            }
-            if let Some(accepted) =
-                self.finish_checkpoint(key, &token, pending.revision, oldest, records, has_earlier)?
-            {
-                self.wake_body_reader(key, &accepted, client.clone());
-            }
-            Ok(())
-        }
-        .await;
-        if let Err(error) = &result {
-            if !self.content_failure(
-                key,
-                &token,
-                ReadFailure::Coverage(requested_revision),
-                error,
-            )? {
                 return Ok(());
             }
         }
@@ -894,11 +796,7 @@ fn restore_body_metadata(preview: &[crate::ContentBlock], content: &mut [crate::
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
-    use crate::tls::{read_json_line, write_json_line};
-    use crate::{
-        ConnectionRouter, ContentUpdate, HistoryRecord, IdentityStore, LocalDockEndpoint,
-        SessionUpdate,
-    };
+    use crate::{ContentUpdate, HistoryRecord, SessionUpdate};
     use serde_json::{Value, json};
     use std::time::Duration;
 
@@ -949,102 +847,184 @@ mod tests {
         }
         (ids, seen_events)
     }
-    // Phase-two regression: a new last-200 has no overlap with the old baseline,
-    // while 401 accepted raw records are the only copy visible to a rebuilt view.
-    #[tokio::test]
-    async fn unproven_checkpoint_keeps_raw_tail_and_proven_interval_rebinds_without_duplicates() {
-        // Keep the Unix socket below SUN_LEN with an isolated, longer TMPDIR.
-        let root = std::env::temp_dir().join(format!(
-            "gap-{}",
-            &uuid::Uuid::new_v4().simple().to_string()[..12]
-        ));
-        std::fs::create_dir(&root).unwrap();
-        let socket = root.join("s");
-        let listener = tokio::net::UnixListener::bind(&socket).unwrap();
-        let (reached, waiting) = tokio::sync::oneshot::channel();
-        let (release, released) = tokio::sync::oneshot::channel();
-        let peer = tokio::spawn(async move {
-            let mut reached = Some(reached);
-            let mut released = Some(released);
-            for (anchor, first, last) in [
-                ("h202", 152, 201),
-                ("h152", 102, 151),
-                ("h102", 52, 101),
-                ("h52", 2, 51),
-                ("h2", 0, 1),
-            ] {
-                let (stream, _) = listener.accept().await.unwrap();
-                let mut stream = tokio::io::BufReader::new(stream);
-                let hello: Value = read_json_line(&mut stream, 1_048_576).await.unwrap();
-                write_json_line(&mut stream, &json!({"kind":"hello_ack","catalogSchemaVersion":1,"version":2,"requestId":hello["requestId"],"host":{"hostId":"host","hostEpoch":"epoch","name":"Test","protocolVersion":2},"capabilities":hello["requiredCapabilities"],"limits":{"maxLineBytes":16777216}})).await.unwrap();
-                let request: Value = read_json_line(&mut stream, 1_048_576).await.unwrap();
-                assert_eq!(request["params"]["beforeEntryId"], anchor);
-                if let Some(reached) = reached.take() {
-                    reached.send(()).unwrap();
-                    released.take().unwrap().await.unwrap();
+    fn temp_content(name: &str) -> (std::path::PathBuf, SessionContent) {
+        let root = std::env::temp_dir().join(format!("{name}-{}", uuid::Uuid::new_v4()));
+        let content = SessionContent::in_directory(root.clone()).unwrap();
+        (root, content)
+    }
+    fn live(sequence: u64) -> SessionUpdate {
+        SessionUpdate::Event(serde_json::from_value(json!({"instanceId":"work","runtimeGeneration":1,"sequence":sequence,"scope":"instance","occurredAt":"now","type":"message.completed","data":{"messageId":format!("live-{sequence}"),"role":"assistant","content":[{"type":"text","text":"live"}]}})).unwrap())
+    }
+    /// The display's next checkpoint: the record it keeps through, and the records it receives.
+    async fn next_checkpoint(binding: &mut crate::SessionBinding) -> (Option<String>, Vec<String>) {
+        let (mut retained, mut ids, mut begun) = (None, Vec::new(), false);
+        loop {
+            for commit in tokio::time::timeout(Duration::from_secs(3), binding.next_batch())
+                .await
+                .unwrap()
+                .unwrap()
+            {
+                let SessionUpdate::Content { update, .. } = commit.update else {
+                    continue;
+                };
+                match update {
+                    ContentUpdate::CheckpointBegin {
+                        retained_through, ..
+                    } => (begun, retained) = (true, retained_through),
+                    ContentUpdate::RecordChunk {
+                        entry_id,
+                        complete: true,
+                        ..
+                    } if begun => ids.push(entry_id),
+                    ContentUpdate::CheckpointEnd if begun => return (retained, ids),
+                    _ => {}
                 }
-                write_json_line(&mut stream, &json!({"kind":"response","hostEpoch":"epoch","version":2,"requestId":request["requestId"],"ok":true,"result":{"instance":target(401),"historyRevision":2,"entries":(first..=last).map(record).collect::<Vec<_>>(),"hasEarlier":first!=0,"nextBeforeEntryId":if first==0 {None} else {Some(format!("h{first}"))}}})).await.unwrap();
             }
-        });
-        let store = IdentityStore::new(root.join("identity"));
-        let client = DockClient::new(
-            ConnectionRouter::local(
-                &store,
-                LocalDockEndpoint::configured(socket.to_str().unwrap()).unwrap(),
-                "gap-test".into(),
-            )
-            .unwrap(),
-        );
-        let content = SessionContent::in_directory(root.join("cache")).unwrap();
+        }
+    }
+    /// Content updates up to the next read state, which ends a reveal or a release.
+    async fn until_state(binding: &mut crate::SessionBinding) -> Vec<ContentUpdate> {
+        let mut updates = Vec::new();
+        loop {
+            for commit in tokio::time::timeout(Duration::from_secs(3), binding.next_batch())
+                .await
+                .unwrap()
+                .unwrap()
+            {
+                if let SessionUpdate::Content { update, .. } = commit.update {
+                    let state = matches!(update, ContentUpdate::State { .. });
+                    updates.push(update);
+                    if state {
+                        return updates;
+                    }
+                }
+            }
+        }
+    }
+    async fn earlier(binding: &mut crate::SessionBinding) -> (Option<String>, Vec<String>) {
+        let mut anchor = None;
+        let mut ids = Vec::new();
+        for update in until_state(binding).await {
+            if let ContentUpdate::RecordChunk {
+                entry_id,
+                complete: true,
+                before_entry_id,
+                ..
+            } = update
+            {
+                anchor = before_entry_id;
+                ids.push(entry_id);
+            }
+        }
+        (anchor, ids)
+    }
+    fn names(range: std::ops::Range<usize>) -> Vec<String> {
+        range.map(|n| format!("h{n}")).collect()
+    }
+    // A conversation followed for days re-read and re-sent all of its held
+    // history after every reply. The Host's latest page meets the held records;
+    // only the records newer than them reach the display.
+    #[tokio::test]
+    async fn a_settled_read_sends_the_display_only_records_newer_than_it_holds() {
+        let (root, content) = temp_content("content-continue");
         let owner = content.claim("work");
         content
-            .commit("work", owner, SessionUpdate::Read(read(0, 0, 0, false)))
+            .commit("work", owner, SessionUpdate::Read(read(10, 0, 150, false)))
             .unwrap();
-        for sequence in 1..=401 {
-            content.commit("work", owner, SessionUpdate::Event(serde_json::from_value(json!({"instanceId":"work","runtimeGeneration":1,"sequence":sequence,"scope":"instance","occurredAt":"now","type":"message.completed","data":{"messageId":format!("live-{sequence}"),"role":"user","content":[{"type":"text","text":format!("record-{sequence}")}]}})).unwrap())).unwrap();
+        let mut display = content.bind("work").unwrap();
+        assert_eq!(delivered(&mut display, 151, 0).await.0.len(), 151);
+        for sequence in 11..=20 {
+            content.commit("work", owner, live(sequence)).unwrap();
         }
         content
-            .commit(
-                "work",
-                owner,
-                SessionUpdate::Read(read(401, 202, 401, true)),
-            )
+            .commit("work", owner, SessionUpdate::Read(read(20, 100, 180, true)))
             .unwrap();
-        let service = content.clone();
-        let reconcile =
-            tokio::spawn(async move { service.reconcile_checkpoint("work", &client).await });
-        tokio::time::timeout(Duration::from_secs(3), waiting)
-            .await
-            .unwrap()
+        let (retained, ids) = next_checkpoint(&mut display).await;
+        assert_eq!(retained.as_deref(), Some("h150"));
+        assert_eq!(ids, names(151..181));
+        let mut rebound = content.bind("work").unwrap();
+        assert!(!rebound.snapshot.can_load_earlier);
+        let (ids, events) = delivered(&mut rebound, 181, 0).await;
+        assert_eq!(ids, names(0..181));
+        assert_eq!(events, 0, "the read retired the live replies it covers");
+        drop((display, rebound, content));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+    // A read meeting no held record would first have to read the whole gap back
+    // from the Host. The display only shows the latest window, so it starts there.
+    #[tokio::test]
+    async fn a_read_meeting_no_held_record_shows_its_latest_window_without_the_gap() {
+        let (root, content) = temp_content("content-gap");
+        let owner = content.claim("work");
+        content
+            .commit("work", owner, SessionUpdate::Read(read(10, 0, 150, false)))
             .unwrap();
-        let mut before = content.bind("work").unwrap();
-        assert_eq!(
-            delivered(&mut before, 1, 401).await,
-            (vec!["h0".into()], 401)
-        );
-        drop(before);
-        release.send(()).unwrap();
-        reconcile.await.unwrap().unwrap();
-        peer.await.unwrap();
-        let mut after = content.bind("work").unwrap();
-        let (ids, events) = delivered(&mut after, 402, 0).await;
-        assert_eq!(ids.len(), 402);
-        assert_eq!(ids.first().unwrap(), "h0");
-        assert_eq!(ids.last().unwrap(), "h401");
-        assert_eq!(events, 0);
-        while let Ok(batch) =
-            tokio::time::timeout(Duration::from_millis(50), after.next_batch()).await
-        {
-            assert!(
-                batch.unwrap().iter().all(|commit| !matches!(
-                    commit.update,
-                    SessionUpdate::Event(_) | SessionUpdate::ReplayEvent { .. }
-                )),
-                "covered raw records cannot reappear after the new seed"
-            );
+        let mut display = content.bind("work").unwrap();
+        delivered(&mut display, 151, 0).await;
+        let mut latest = read(30, 1000, 1299, true);
+        // A tool's results stay with the call that made them.
+        for n in [100, 101] {
+            latest.recent_history[n].source = "tool".into();
         }
-        drop(after);
-        drop(content);
+        content
+            .commit("work", owner, SessionUpdate::Read(latest))
+            .unwrap();
+        let replacement = display
+            .take_replacement()
+            .expect("records without the gap replace the held ones");
+        assert!(replacement.can_load_earlier);
+        let (ids, _) = delivered(&mut display, 201, 0).await;
+        assert_eq!(ids, names(1099..1300));
+        drop((display, content));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+    // Typing slowed with every record ever shown. The display gives back what a
+    // reader at the latest output does not need, and gets it again from here.
+    #[tokio::test]
+    async fn the_display_releases_older_records_and_gets_them_back_without_the_host() {
+        let (root, content) = temp_content("content-window");
+        let owner = content.claim("work");
+        content
+            .commit("work", owner, SessionUpdate::Read(read(10, 0, 150, false)))
+            .unwrap();
+        // 449 records arrive at once: the display moves to the latest window.
+        content
+            .commit("work", owner, SessionUpdate::Read(read(20, 100, 599, true)))
+            .unwrap();
+        let token = content.content_token("work").unwrap();
+        let mut display = content.bind("work").unwrap();
+        assert!(display.snapshot.can_load_earlier);
+        assert_eq!(delivered(&mut display, 200, 0).await.0, names(400..600));
+        assert!(content.reveal_earlier("work", &token).unwrap());
+        assert_eq!(
+            earlier(&mut display).await,
+            (Some("h400".into()), names(200..400))
+        );
+        // 400 records are still a window a reader can hold.
+        content.release_display("work", &token).unwrap();
+        assert!(content.reveal_earlier("work", &token).unwrap());
+        assert_eq!(
+            earlier(&mut display).await,
+            (Some("h200".into()), names(0..200))
+        );
+        assert!(
+            content.earlier_request("work", &token).unwrap().is_none(),
+            "the whole conversation is held, the Host has nothing older"
+        );
+        content.release_display("work", &token).unwrap();
+        let released = until_state(&mut display).await;
+        assert!(released.iter().any(|update| matches!(update,
+            ContentUpdate::Window { first_entry_id } if first_entry_id == "h400")));
+        assert!(released.iter().any(|update| matches!(
+            update,
+            ContentUpdate::State {
+                can_load_earlier: true,
+                ..
+            }
+        )));
+        let mut rebound = content.bind("work").unwrap();
+        assert_eq!(delivered(&mut rebound, 200, 0).await.0, names(400..600));
+        drop((display, rebound, content));
         std::fs::remove_dir_all(root).unwrap();
     }
     #[tokio::test]
@@ -1177,60 +1157,6 @@ mod tests {
         )];
         restore_body_metadata(&crowded, &mut full);
         assert!(matches!(&full[0], ToolResult { nested_calls: Some(kept), .. } if *kept == calls));
-    }
-    #[tokio::test]
-    async fn a_checkpoint_candidate_cannot_discard_an_earlier_page_accepted_during_coverage() {
-        let root =
-            std::env::temp_dir().join(format!("content-coverage-order-{}", uuid::Uuid::new_v4()));
-        let content = SessionContent::in_directory(root.clone()).unwrap();
-        let owner = content.claim("work");
-        content
-            .commit("work", owner, SessionUpdate::Read(read(10, 50, 100, true)))
-            .unwrap();
-        let token = content.content_token("work").unwrap();
-        content
-            .commit(
-                "work",
-                owner,
-                SessionUpdate::Read(read(500, 300, 400, true)),
-            )
-            .unwrap();
-        let (_, candidate, _, _) = content.checkpoint_request("work").unwrap();
-        let (_, anchor) = content.earlier_request("work", &token).unwrap().unwrap();
-        assert_eq!(anchor, "h50");
-        let earlier = (0..50)
-            .map(|n| RecordVersion::new(&record(n), false).unwrap())
-            .collect();
-        content
-            .finish_earlier("work", &token, &anchor, earlier, false)
-            .unwrap();
-        let interval = (50..=400)
-            .map(|n| RecordVersion::new(&record(n), false).unwrap())
-            .collect();
-        assert!(
-            content
-                .finish_checkpoint(
-                    "work",
-                    &token,
-                    candidate.revision,
-                    Some("h50"),
-                    interval,
-                    true
-                )
-                .unwrap()
-                .is_none()
-        );
-        let mut display = content.bind("work").unwrap();
-        let (ids, _) = delivered(&mut display, 101, 0).await;
-        assert_eq!(ids.first().unwrap(), "h0");
-        assert_eq!(ids.last().unwrap(), "h100");
-        assert!(
-            content.checkpoint_request("work").is_some(),
-            "the reader must re-prove the newer lower boundary, not silently drop it"
-        );
-        drop(display);
-        drop(content);
-        std::fs::remove_dir_all(root).unwrap();
     }
     #[test]
     fn body_record_roundtrip_keeps_existing_protocol_metadata_including_explicit_null() {

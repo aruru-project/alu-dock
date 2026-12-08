@@ -230,14 +230,9 @@ impl ConversationObservation {
                     Ok(read) => match self.accept_read(&key, owner, read).await {
                         Ok(Admission::Continue) => {
                             read_required = false;
-                            let (content, key, client) =
-                                (self.content.clone(), key.clone(), client.clone());
-                            tokio::spawn(async move {
-                                let _ = content.reconcile_checkpoint(&key, &client).await;
-                                if let Some(token) = content.owned_content_token(&key, owner) {
-                                    content.wake_body_reader(&key, &token, client);
-                                }
-                            });
+                            if let Some(token) = self.content.owned_content_token(&key, owner) {
+                                self.content.wake_body_reader(&key, &token, client.clone());
+                            }
                         }
                         Ok(Admission::ReadRequired) => {
                             read_required = true;
@@ -352,10 +347,13 @@ impl ConversationObservation {
                                             {
                                                 let _ =
                                                     service.accept_read(&key, owner, read).await;
-                                                let _ = service
-                                                    .content
-                                                    .reconcile_checkpoint(&key, &client)
-                                                    .await;
+                                                if let Some(token) =
+                                                    service.content.owned_content_token(&key, owner)
+                                                {
+                                                    service
+                                                        .content
+                                                        .wake_body_reader(&key, &token, client);
+                                                }
                                             }
                                             Err(error)
                                                 if failure_state(&error) == "unavailable" =>
@@ -1357,7 +1355,7 @@ mod tests {
                 SessionUpdate::Read(read)
                 | SessionUpdate::ObservationCut(read)
                 | SessionUpdate::Content {
-                    update: crate::ContentUpdate::CheckpointBegin { read },
+                    update: crate::ContentUpdate::CheckpointBegin { read, .. },
                     ..
                 } => read.instance.runtime_generation == 2,
                 SessionUpdate::Content { .. } => true,
@@ -1933,7 +1931,7 @@ mod tests {
                 SessionUpdate::Read(read)
                 | SessionUpdate::ObservationCut(read)
                 | SessionUpdate::Content {
-                    update: crate::ContentUpdate::CheckpointBegin { read },
+                    update: crate::ContentUpdate::CheckpointBegin { read, .. },
                     ..
                 } => read.instance.executor.pi_session_id == session_id,
                 SessionUpdate::Content { .. } => true,

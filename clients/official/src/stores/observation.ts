@@ -225,7 +225,7 @@ export const useObservationStore = defineStore('observation', () => {
     active.value = { ...context, instanceId, subscriptionId }
     loading.value = !facts.value; connected.value = false
     try {
-      await startConversationFollow(instanceId, subscriptionId, context, app.payload?.host.hostEpoch ?? '', refresh || refreshOnEntry)
+      await startConversationFollow(instanceId, subscriptionId, context, app.payload?.host.hostEpoch ?? '', refresh || refreshOnEntry, refreshOnEntry)
       return active.value?.subscriptionId === subscriptionId && app.contextMatches(context)
     } catch (cause) {
       if (active.value?.subscriptionId === subscriptionId && app.contextMatches(context)) followFailed(cause)

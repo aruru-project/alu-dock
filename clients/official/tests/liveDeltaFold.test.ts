@@ -117,8 +117,9 @@ try {
     content.applyConversationEvent(content.state.value, event(sequence, eventType, data), true)
   }
   const delta = (sequence: number, value: string, block = 'text') => send(sequence, 'message.delta', { messageId: 'm', block, delta: value })
+  const earlier = (text: string) => ({ recordId: 'earlier', entryId: 'earlier', kind: 'message', source: 'user', visibility: 'conversation', content: [{ type: 'text', text }] })
   const start = () => {
-    content.publish(bootstrap([]))
+    content.publish({ ...bootstrap([]), records: [earlier('Earlier preview')] })
     delta(1, 'Hello')
     delta(2, 'Think', 'thinking')
     flush()
@@ -149,10 +150,10 @@ try {
   assert.equal(text(), 'Hello world!?. together', 'text and tool output share the same presentation frame')
   assert.equal(content.items.value.find((item: { kind: string }) => item.kind === 'tool')?.detailOutputText, 'workdir')
   delta(12, ' hydrated')
-  content.applyContent({ kind: 'record_chunk', entryId: 'earlier', first: true, complete: true,
-    text: JSON.stringify({ recordId: 'earlier', entryId: 'earlier', kind: 'message', source: 'user', visibility: 'conversation', content: [{ type: 'text', text: 'Earlier' }] }) })
+  content.applyContent({ kind: 'record_chunk', entryId: 'earlier', first: true, complete: true, text: JSON.stringify(earlier('Earlier')) })
   flush()
   assert.equal(text(), 'Hello world!?. together hydrated', 'history updates consume pending live text exactly once')
+  assert.equal(text('user'), 'Earlier', 'the completed history body replaced its preview')
 
   delta(13, ' provisional')
   send(14, 'message.completed', { messageId: 'm', role: 'assistant', content: [{ type: 'text', text: '**Final**' }] })

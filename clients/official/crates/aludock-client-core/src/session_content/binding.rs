@@ -2,6 +2,7 @@
 //! journal. It owns no membership or remote-reading decisions.
 use super::{
     ContentUpdate, Entry, SessionCommit, SessionSnapshot, SessionUpdate, Signal, content_states,
+    display_can_load_earlier, displayed,
 };
 use crate::{
     Result,
@@ -64,8 +65,8 @@ impl SessionBinding {
         snapshot.state = entry.snapshot.state.clone();
         snapshot.message = entry.snapshot.message.clone();
         snapshot.content_token = entry.snapshot.content_token.clone();
-        snapshot.can_load_earlier = entry.snapshot.can_load_earlier;
-        let seed = record_seed(&snapshot, &entry.records, &content_states(entry));
+        snapshot.can_load_earlier = display_can_load_earlier(entry);
+        let seed = record_seed(&snapshot, displayed(entry), &content_states(entry));
         let seed_end = snapshot
             .read
             .as_ref()

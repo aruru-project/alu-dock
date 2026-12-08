@@ -178,8 +178,11 @@ pub fn project_session_update(update: crate::SessionUpdate) -> Result<Value> {
             serde_json::json!({"kind": "read", "bootstrap": project_conversation_read(read)?})
         }
         SessionUpdate::Content { token, update } => match update {
-            crate::ContentUpdate::CheckpointBegin { read } => {
-                serde_json::json!({"kind":"content", "token":token, "change":{"kind":"checkpoint_begin", "bootstrap":project_conversation_read(read)?}})
+            crate::ContentUpdate::CheckpointBegin {
+                read,
+                retained_through,
+            } => {
+                serde_json::json!({"kind":"content", "token":token, "change":{"kind":"checkpoint_begin", "bootstrap":project_conversation_read(read)?, "retainedThrough":retained_through}})
             }
             crate::ContentUpdate::MemoryRecord { .. } => {
                 return Err(ClientError::Protocol(

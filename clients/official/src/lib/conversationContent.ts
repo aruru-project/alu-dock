@@ -1,4 +1,4 @@
-import { computed, reactive, ref } from 'vue'
+import { computed, reactive, ref, toRaw } from 'vue'
 import { conversationEventChanged } from './liveReducer'
 import {
   createLiveConversationProjector,
@@ -22,8 +22,11 @@ interface ConversationContentOptions {
 
 export type ConversationContentChange =
   | { kind: 'record_chunk'; entryId: string; text: string; first: boolean; complete: boolean; beforeEntryId?: string }
-  | { kind: 'checkpoint_begin'; bootstrap: ConversationBootstrap; replay?: boolean }
+  /** The view keeps its records up to and including `retainedThrough` (none: no record), then receives the checkpoint's records. */
+  | { kind: 'checkpoint_begin'; bootstrap: ConversationBootstrap; replay?: boolean; retainedThrough?: string | null }
   | { kind: 'checkpoint_end' }
+  /** The view releases its records older than this one; native keeps them for when they are asked for again. */
+  | { kind: 'window'; firstEntryId: string }
   | { kind: 'entry_state'; entryId: string; loading: boolean; error?: string }
   | { kind: 'state'; canLoadEarlier: boolean; loading: boolean; error?: string }
 
@@ -50,7 +53,8 @@ export function useConversationContent(options: ConversationContentOptions) {
   let freshRead = false
   let replaying = false
   let checkpointOrder: Map<string, number> | null = null
-  let recordOrder = new Map<string, number>()
+  // Where each record of `state.records` sits; rebuilt after that order changes.
+  let positions: Map<string, number> | null = null
   let checkpoint: Pick<ConversationBootstrap, 'historyRevision'> | null = null
   let preserveHandoff = false
   const preparingView = ref(false)
@@ -104,16 +108,12 @@ export function useConversationContent(options: ConversationContentOptions) {
   }
 
   function projectHistory(current: ConversationBootstrap) {
-    return reactive(projectRecordGroups(current.records))
+    return reactive(projectRecordGroups(toRaw(current.records)))
   }
 
-  function rememberRecord(entryId: string, beforeEntryId?: string) {
-    if (checkpointOrder) { if (!checkpointOrder.has(entryId)) checkpointOrder.set(entryId, checkpointOrder.size); return }
-    if (recordOrder.has(entryId)) return
-    const ids = [...recordOrder.keys()]
-    const before = beforeEntryId ? ids.indexOf(beforeEntryId) : -1
-    ids.splice(before >= 0 ? before : ids.length, 0, entryId)
-    recordOrder = new Map(ids.map((id, index) => [id, index]))
+  function positionOf(current: ConversationBootstrap, entryId: string) {
+    positions ??= new Map(toRaw(current.records).map((record, index) => [record.entryId, index]))
+    return positions.get(entryId)
   }
   function acceptReadCut(sequence: number, latest?: ConversationBootstrap) {
     freshRead = false
@@ -275,6 +275,24 @@ export function useConversationContent(options: ConversationContentOptions) {
       return
     }
     if (!current) return
+    if (change.kind === 'window') {
+      const start = positionOf(current, change.firstEntryId)
+      if (!start) return
+      const released = new Set(current.records.splice(0, start).map(record => record.entryId))
+      positions = null
+      // Their reading state left with them; it must not hold up or flag the records still shown.
+      if ([...hydrationActiveEntries.value].some(id => released.has(id))) {
+        hydrationActiveEntries.value = new Set([...hydrationActiveEntries.value].filter(id => !released.has(id)))
+      }
+      if (Object.keys(hydrationErrors.value).some(id => released.has(id))) {
+        hydrationErrors.value = Object.fromEntries(Object.entries(hydrationErrors.value).filter(([id]) => !released.has(id)))
+      }
+      if (!checkpoint || !preserveHandoff) {
+        historyDirty = true
+        requestProjectionFrame()
+      }
+      return
+    }
     if (change.kind === 'checkpoint_begin') {
       const wasFresh = freshRead
       if (projectionFrame) window.cancelAnimationFrame(projectionFrame)
@@ -284,6 +302,12 @@ export function useConversationContent(options: ConversationContentOptions) {
       preserveHandoff = preparingView.value || (!wasFresh && items.value.length > 0)
       seeding.value = true
       checkpointOrder = new Map()
+      if (change.retainedThrough) {
+        for (const record of toRaw(current.records)) {
+          checkpointOrder.set(record.entryId, checkpointOrder.size)
+          if (record.entryId === change.retainedThrough) break
+        }
+      }
       const tail = replaying ? [] : current.activeEvents.filter(event => event.sequence > change.bootstrap.cursor.sequence)
       current.activeEvents = [...change.bootstrap.activeEvents, ...tail]
       foldCut = change.bootstrap.cursor.sequence
@@ -303,11 +327,11 @@ export function useConversationContent(options: ConversationContentOptions) {
       preparingView.value = false
       seeding.value = false
       if (!checkpoint || !checkpointOrder) return
-      for (let index = current.records.length - 1; index >= 0; index--) {
-        if (!checkpointOrder.has(current.records[index]!.entryId)) current.records.splice(index, 1)
-      }
-      current.records.sort((a, b) => checkpointOrder!.get(a.entryId)! - checkpointOrder!.get(b.entryId)!)
-      recordOrder = checkpointOrder
+      const order = checkpointOrder
+      const members = toRaw(current.records).filter(record => order.has(record.entryId))
+        .sort((a, b) => order.get(a.entryId)! - order.get(b.entryId)!)
+      current.records.splice(0, current.records.length, ...members)
+      positions = null
       current.historyRevision = checkpoint.historyRevision
       checkpoint = null; checkpointOrder = null; replaying = false
       recordText = ''
@@ -319,21 +343,26 @@ export function useConversationContent(options: ConversationContentOptions) {
       void options.afterLayoutChange(anchor, following)
       return
     }
-    if (change.first) { recordText = ''; rememberRecord(change.entryId, change.beforeEntryId) }
+    if (change.first) recordText = ''
     recordText += change.text
     if (!change.complete) return
     const record = JSON.parse(recordText) as ConversationRecord
-    if (change.beforeEntryId) prepending = true
     recordText = ''
-    const index = current.records.findIndex(old => old.entryId === change.entryId)
-    if (index >= 0) current.records[index] = record
-    else {
-      const order = checkpointOrder ?? recordOrder
-      const position = order.get(change.entryId)
-      const explicit = change.beforeEntryId ? current.records.findIndex(old => old.entryId === change.beforeEntryId) : -1
-      const successor = position === undefined ? -1 : current.records.findIndex(old => (order.get(old.entryId) ?? -1) > position)
-      const before = explicit >= 0 ? explicit : successor
-      current.records.splice(before >= 0 ? before : current.records.length, 0, record)
+    const index = positionOf(current, change.entryId)
+    if (checkpointOrder) {
+      // A checkpoint names its members in order; checkpoint_end drops the rest and sorts them.
+      if (!checkpointOrder.has(change.entryId)) checkpointOrder.set(change.entryId, checkpointOrder.size)
+      if (index !== undefined) current.records[index] = record
+      else positions!.set(change.entryId, current.records.push(record) - 1)
+    } else if (index !== undefined) {
+      current.records[index] = record
+    } else {
+      // Outside a checkpoint a new record is an earlier one placed before a record this view holds.
+      const before = change.beforeEntryId ? positionOf(current, change.beforeEntryId) : undefined
+      if (before === undefined) return
+      current.records.splice(before, 0, record)
+      positions = null
+      prepending = true
     }
     if (!checkpoint || !preserveHandoff) {
       historyDirty = true
@@ -350,8 +379,7 @@ export function useConversationContent(options: ConversationContentOptions) {
     hydrationActiveEntries.value = new Set()
     hydrationErrors.value = {}
     foldCut = bootstrap.cursor.sequence
-    freshRead = true; replaying = false; checkpointOrder = null
-    recordOrder = new Map(bootstrap.records.map((record, index) => [record.entryId, index]))
+    freshRead = true; replaying = false; checkpointOrder = null; positions = null
     state.value = bootstrap
     if (!prepareView) rebuildProjection(state.value!)
     historyTruncated.value = bootstrap.historyTruncated
@@ -364,7 +392,7 @@ export function useConversationContent(options: ConversationContentOptions) {
     checkpoint = null
     recordText = ''
     state.value = null
-    checkpointOrder = null; replaying = false; freshRead = false; recordOrder.clear()
+    checkpointOrder = null; replaying = false; freshRead = false; positions = null
     seeding.value = false
     hydrationActiveEntries.value = new Set()
     hydrationErrors.value = {}
