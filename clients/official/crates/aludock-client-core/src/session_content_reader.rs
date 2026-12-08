@@ -1163,6 +1163,30 @@ mod tests {
         drop((display, rebound, content));
         std::fs::remove_dir_all(root).unwrap();
     }
+    // A tool may return after hundreds of records; its result must not stand
+    // apart from a call the display started after.
+    #[tokio::test]
+    async fn a_late_tool_result_brings_its_call_back_into_the_window() {
+        let (root, content) = temp_content("content-late-result");
+        let owner = content.claim("work");
+        let mut first = read(10, 0, 300, false);
+        first.recent_history[60] = tool_record(60, "call-long", false);
+        content
+            .commit("work", owner, SessionUpdate::Read(first))
+            .unwrap();
+        let mut display = content.bind("work").unwrap();
+        assert_eq!(delivered(&mut display, 200, 0).await.0, names(101..301));
+        let mut returned = read(20, 101, 301, true);
+        returned.recent_history[200] = tool_record(301, "call-long", true);
+        content
+            .commit("work", owner, SessionUpdate::Read(returned))
+            .unwrap();
+        assert_eq!(next_checkpoint(&mut display).await, (None, names(60..302)));
+        let mut rebound = content.bind("work").unwrap();
+        assert_eq!(delivered(&mut rebound, 242, 0).await.0, names(60..302));
+        drop((display, rebound, content));
+        std::fs::remove_dir_all(root).unwrap();
+    }
     // Typing slowed with every record ever shown. The display gives back what a
     // reader at the latest output does not need, and gets it again from here.
     #[tokio::test]

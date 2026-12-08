@@ -1380,19 +1380,24 @@ fn finish_checkpoint_entry(
         .take_while(|(old, new)| old.entry_id == new.entry_id && old.body == new.body)
         .count();
     // The display keeps its first record, unless more than a window of
-    // records arrived at once: then it moves to the latest window and is
-    // handed that whole window, so both sides start at the same record.
+    // records arrived at once (it moves to the latest window) or a new result
+    // belongs to a call before that record (it moves back to the call). A moved
+    // start hands over the whole window, so both sides start at the same record.
     let first_shown = entry
         .records
         .get(entry.display_start)
         .map(|record| record.entry_id.as_str());
-    let kept_start = first_shown
+    let shown_at = first_shown
         .and_then(|id| records.iter().position(|record| record.entry_id == id))
         .filter(|_| records.len() - unchanged <= DISPLAY_WINDOW);
-    let display_start = kept_start.unwrap_or_else(|| latest_window_start(&records));
-    let send_from = match kept_start {
-        Some(start) => unchanged.max(start),
-        None => display_start,
+    let display_start = match shown_at {
+        Some(start) => display_boundary(&records, start, records.len()),
+        None => latest_window_start(&records),
+    };
+    let send_from = if shown_at == Some(display_start) {
+        unchanged.max(display_start)
+    } else {
+        display_start
     };
     let can_load_earlier = display_start > 0 || has_earlier;
     read.history_truncated = can_load_earlier;

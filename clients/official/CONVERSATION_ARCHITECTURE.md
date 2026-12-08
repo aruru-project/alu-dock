@@ -102,7 +102,7 @@ The App retains a conversation so it can show it again without the Host; that is
 
 - Native `SessionContent` retains the whole accepted membership for the App's lifetime and owns which part the display holds (`records[display_start..]`). The page holds nothing else.
 - Entering a Work starts with its latest 200 records (`DISPLAY_WINDOW`, about what the Host's first read returns, so a long-followed conversation opens like a fresh one). A window never starts between a tool call and its results, however many records separate them, so a long tool group makes it larger, as it makes a Host page larger.
-- A reply adds only its new records. When more than a window arrives at once, the display moves to the latest window and is handed it whole, so native and the page always start at the same record.
+- A reply adds only its new records. When more than a window arrives at once, the display moves to the latest window; when a new result belongs to a call before the window, it moves back to that call. A moved start hands the page the whole window, so native and the page always start at the same record.
 - A reader at the latest output gives older records back once the page holds more than 400 (`DISPLAY_RELEASE_AT`). The page asks after each checkpoint and whenever the reader returns to the latest output. A reader scrolled up keeps everything they loaded, including across refocus and same-Work rebinding.
 - “加载更早记录” first returns up to 200 retained records without the Host, then reads the Host as before. When none of the latest records shows a row (hidden extension or model records), the page still offers it.
 - Records leaving the page take their loading and failure marks along; records coming back bring theirs.
