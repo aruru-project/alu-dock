@@ -674,6 +674,7 @@ impl SessionContent {
             }
             let retry_earlier = service.should_retry_earlier(&key, &token);
             service.clear_content_error(&key, &token, None)?;
+            service.request_reread(&key);
             service.set_read_interest(&key, &token, client.clone(), entry_ids, true);
             if retry_earlier {
                 service.load_earlier(&key, &token, &client).await?;

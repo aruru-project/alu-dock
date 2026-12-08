@@ -791,6 +791,35 @@ impl SessionContent {
             .get(key)
             .is_some_and(|entry| entry.owner == owner && entry.reread_pending)
     }
+    /// A wanted Read could not catch up with the view twice in a row: say so,
+    /// and let the retry read again. A later accepted Read clears it.
+    pub(crate) fn report_behind(&self, key: &str, owner: u64) -> Result<()> {
+        let mut inner = self.0.lock().unwrap();
+        let Some(entry) = inner
+            .entries
+            .get_mut(key)
+            .filter(|entry| entry.owner == owner)
+        else {
+            return Ok(());
+        };
+        entry
+            .read_errors
+            .insert(ReadArea::Coverage, "对话还没有更新到最新，请重试。".into());
+        publish_read_state(entry)
+    }
+    /// An explicit retry asks the current observer for the Read still wanted.
+    pub(crate) fn request_reread(&self, key: &str) {
+        if let Some(entry) = self
+            .0
+            .lock()
+            .unwrap()
+            .entries
+            .get(key)
+            .filter(|entry| entry.reread_pending)
+        {
+            entry.rereads.send_modify(|count| *count += 1);
+        }
+    }
     /// `records` reach back from the pending read to a held record, or to the
     /// beginning of the conversation (`has_earlier` false). Records held by
     /// then, including an earlier page accepted meanwhile, are kept.

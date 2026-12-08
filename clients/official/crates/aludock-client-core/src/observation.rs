@@ -239,6 +239,13 @@ impl ConversationObservation {
                         .await
                     {
                         Ok(read) if read.page.latest.host_epoch == expected_epoch => {
+                            // An event that reached the view while this Read was out
+                            // makes it older than the view; the view refuses it.
+                            let latest = read.page.latest.clone();
+                            let older = service.content.cursor(&key, owner).is_some_and(|cursor| {
+                                cursor.runtime_generation == latest.runtime_generation
+                                    && cursor.sequence > latest.sequence
+                            });
                             let _ = service.accept_read(&key, owner, read).await;
                             let _ = service.content.reconcile_checkpoint(&key, &client).await;
                             if let Some(token) = service.content.owned_content_token(&key, owner) {
@@ -246,12 +253,19 @@ impl ConversationObservation {
                                     .content
                                     .wake_body_reader(&key, &token, client.clone());
                             }
-                            // A wanted Read refused as older than an event received
-                            // meanwhile is read once more right away. Refused again,
-                            // the Work is producing events, and its end reads again.
-                            if !retried && service.content.reread_wanted(&key, owner) {
-                                retried = true;
-                                checkpoints.lock().unwrap().again = true;
+                            // A wanted Read refused that way is read once more right
+                            // away. Refused again, events keep arriving: a Work that
+                            // is producing them reads again when it ends; otherwise
+                            // the view says it is behind, and its retry reads again.
+                            // Reading after every event would read continuously
+                            // while a reply streams.
+                            if older && service.content.reread_wanted(&key, owner) {
+                                if !retried {
+                                    retried = true;
+                                    checkpoints.lock().unwrap().again = true;
+                                } else {
+                                    let _ = service.content.report_behind(&key, owner);
+                                }
                             }
                         }
                         Err(error) if failure_state(&error) == "unavailable" => {
@@ -2199,9 +2213,16 @@ mod tests {
         std::fs::remove_dir_all(directory).unwrap();
     }
     // An event received while the wanted Read was on its way makes that Read
-    // older than the view; it is refused, and read once more right away.
+    // older than the view; it is refused and read once more right away. If that
+    // is refused too (an idle Work renamed twice), the view says it is behind and
+    // its retry reads again: reading after every event would read continuously
+    // while a reply streams.
     #[tokio::test]
     async fn a_wanted_read_refused_as_older_is_read_once_more() {
+        refused_as_older(1).await;
+        refused_as_older(2).await;
+    }
+    async fn refused_as_older(events: usize) {
         let directory = std::env::temp_dir().join(format!("stale-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&directory).unwrap();
         let endpoint = directory.join("dock.sock");
@@ -2230,19 +2251,18 @@ mod tests {
                     write_json_line(&mut socket,&json!({"kind":"hello_ack","version":2,"requestId":hello["requestId"],"catalogSchemaVersion":1,"host":{"hostEpoch":"epoch"},"capabilities":hello["requiredCapabilities"],"limits":{"maxLineBytes":1048576}})).await.unwrap();
                     let request: Value = read_json_line(&mut socket, 1048576).await.unwrap();
                     if request["type"] == "instance.read" {
-                        let index = r.fetch_add(1, Ordering::SeqCst);
+                        let index = r.fetch_add(1, Ordering::SeqCst) as u64;
                         let mut result = read();
                         result["recentHistory"] = json!([record(0)]);
                         if index > 0 {
-                            let sequence = if index == 1 {
-                                // Read at 30; an event at 31 reaches the view first.
+                            // Each of the first `events` Reads is taken just before an
+                            // event that reaches the view first.
+                            if index <= events as u64 {
                                 em.notify_one();
                                 ed.notified().await;
                                 tokio::time::sleep(Duration::from_millis(50)).await;
-                                30
-                            } else {
-                                31
-                            };
+                            }
+                            let sequence = 29 + index.min(events as u64 + 1);
                             result["instance"]["eventCursor"] = cursor(sequence, 1);
                             result["page"]["latest"] = cursor(sequence, 1);
                             result["recentHistory"] = json!([record(0), record(5)]);
@@ -2252,9 +2272,11 @@ mod tests {
                         let since = request["params"]["since"].clone();
                         write_json_line(&mut socket,&json!({"kind":"response","version":2,"requestId":request["requestId"],"hostEpoch":"epoch","ok":true,"result":{"page":{"events":[],"earliest":since,"latest":since,"truncated":false,"epochChanged":false,"generationChanged":false}}})).await.unwrap();
                         if f.fetch_add(1, Ordering::SeqCst) > 0 {
-                            em.notified().await;
-                            write_json_line(&mut socket,&json!({"kind":"event","version":2,"requestId":request["requestId"],"hostEpoch":"epoch","event":{"scope":"instance","instanceId":"work","runtimeGeneration":1,"sequence":31,"occurredAt":"now","type":"extension.status_changed","data":{"key":"phase","text":"still"}}})).await.unwrap();
-                            ed.notify_one();
+                            for sequence in 30..30 + events as u64 {
+                                em.notified().await;
+                                write_json_line(&mut socket,&json!({"kind":"event","version":2,"requestId":request["requestId"],"hostEpoch":"epoch","event":{"scope":"instance","instanceId":"work","runtimeGeneration":1,"sequence":sequence + 1,"occurredAt":"now","type":"extension.status_changed","data":{"key":"phase","text":"renamed"}}})).await.unwrap();
+                                ed.notify_one();
+                            }
                         }
                         std::future::pending::<()>().await;
                     }
@@ -2304,23 +2326,53 @@ mod tests {
             .abandon_coverage("work", &token, pending.cut.revision)
             .unwrap();
         let mut back = service
-            .bind("work".into(), client, "work".into(), "epoch".into(), false)
+            .bind(
+                "work".into(),
+                client.clone(),
+                "work".into(),
+                "epoch".into(),
+                false,
+            )
             .unwrap();
+        let mut behind = false;
         tokio::time::timeout(Duration::from_secs(3), async {
             loop {
-                if back.next_batch().await.unwrap().iter().any(|commit| {
-                    matches!(&commit.update, SessionUpdate::Content {
-                        update: crate::ContentUpdate::RecordChunk { entry_id, complete: true, .. },
-                        ..
-                    } if entry_id == "h5")
-                }) {
-                    break;
+                for commit in back.next_batch().await.unwrap() {
+                    match &commit.update {
+                        SessionUpdate::Content {
+                            update:
+                                crate::ContentUpdate::RecordChunk {
+                                    entry_id,
+                                    complete: true,
+                                    ..
+                                },
+                            ..
+                        } if entry_id == "h5" => return,
+                        SessionUpdate::Content {
+                            update:
+                                crate::ContentUpdate::State {
+                                    error: Some(error), ..
+                                },
+                            ..
+                        } if !behind => {
+                            assert_eq!(error, "对话还没有更新到最新，请重试。");
+                            behind = true;
+                            let token = service.content.content_token("work").unwrap();
+                            service
+                                .content
+                                .retry_content("work", &token, &client, Vec::new())
+                                .await
+                                .unwrap();
+                        }
+                        _ => {}
+                    }
                 }
             }
         })
         .await
-        .expect("the missed history reaches the view after the refused Read");
-        assert_eq!(reads.load(Ordering::SeqCst), 3);
+        .expect("the missed history reaches the view");
+        assert_eq!(behind, events > 1, "only a view still behind says so");
+        assert_eq!(reads.load(Ordering::SeqCst), events + 2);
         service.pause("work");
         peer.abort();
         std::fs::remove_dir_all(directory).unwrap();
