@@ -1208,6 +1208,7 @@ mod tests {
         content
             .commit("work", owner, SessionUpdate::Read(read(30, 300, 499, true)))
             .unwrap();
+        let rereads = content.reread_requests("work").unwrap();
         content.reconcile_checkpoint("work", &client).await.unwrap();
         peer.await.unwrap();
         assert!(
@@ -1216,7 +1217,10 @@ mod tests {
         );
         assert_eq!(content.content_token("work").unwrap(), token);
         assert!(content.coverage_request("work").is_none());
-        assert!(content.take_reread("work"), "observation reads once more");
+        assert!(
+            rereads.has_changed().unwrap(),
+            "the current observer is asked to read once more"
+        );
         let mut rebound = content.bind("work").unwrap();
         assert_eq!(delivered(&mut rebound, 151, 0).await.0, names(0..151));
         drop((display, rebound, content));

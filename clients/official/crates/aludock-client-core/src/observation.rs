@@ -15,6 +15,21 @@ enum Admission {
     Superseded,
 }
 const RETRY_DELAY: Duration = Duration::from_millis(1500);
+/// Events after which the Host holds records for what was shown live. A
+/// finished user shell command is one too: its record replaces the live row,
+/// which carries no output for a client that joined after the command started.
+fn checkpoint_trigger(event_type: &str) -> bool {
+    matches!(
+        event_type,
+        "run.settled" | "compaction.completed" | "bash.completed"
+    )
+}
+struct AbortOnDrop(JoinHandle<()>);
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
 #[derive(Default)]
 struct CheckpointReads {
     running: bool,
@@ -230,9 +245,6 @@ impl ConversationObservation {
                                     .content
                                     .wake_body_reader(&key, &token, client.clone());
                             }
-                            if service.content.take_reread(&key) {
-                                checkpoints.lock().unwrap().again = true;
-                            }
                         }
                         Err(error) if failure_state(&error) == "unavailable" => {
                             service.failed(&key, owner, &error, &mut false).await;
@@ -260,6 +272,36 @@ impl ConversationObservation {
     ) {
         let delivery = crate::InstanceDeliveryContext::default();
         let checkpoints = Arc::new(Mutex::new(CheckpointReads::default()));
+        // A read back that could not join asks for one more Read; this observer
+        // takes the request while it is current, whoever ran the read back (an
+        // earlier observer or an explicit retry). It stops with this run.
+        let _rereads = self.content.reread_requests(&key).map(|mut requests| {
+            let (service, checkpoints, key, client, instance, delivery, epoch) = (
+                self.clone(),
+                checkpoints.clone(),
+                key.clone(),
+                client.clone(),
+                instance.clone(),
+                delivery.clone(),
+                host_epoch.clone(),
+            );
+            AbortOnDrop(tokio::spawn(async move {
+                while requests.changed().await.is_ok() {
+                    if !service.content.owns(&key, owner) {
+                        return;
+                    }
+                    service.request_checkpoint(
+                        &checkpoints,
+                        &key,
+                        owner,
+                        &client,
+                        &instance,
+                        &delivery,
+                        &epoch,
+                    );
+                }
+            }))
+        });
         // Set while an interruption is on screen; retries then add no status.
         let mut retrying = false;
         loop {
@@ -302,31 +344,12 @@ impl ConversationObservation {
                     Ok(read) => match self.accept_read(&key, owner, read).await {
                         Ok(Admission::Continue) => {
                             read_required = false;
-                            let (service, key, client, instance, delivery, epoch, checkpoints) = (
-                                self.clone(),
-                                key.clone(),
-                                client.clone(),
-                                instance.clone(),
-                                delivery.clone(),
-                                host_epoch.clone(),
-                                checkpoints.clone(),
-                            );
+                            let (content, key, client) =
+                                (self.content.clone(), key.clone(), client.clone());
                             tokio::spawn(async move {
-                                let content = &service.content;
                                 let _ = content.reconcile_checkpoint(&key, &client).await;
                                 if let Some(token) = content.owned_content_token(&key, owner) {
-                                    content.wake_body_reader(&key, &token, client.clone());
-                                }
-                                if content.take_reread(&key) {
-                                    service.request_checkpoint(
-                                        &checkpoints,
-                                        &key,
-                                        owner,
-                                        &client,
-                                        &instance,
-                                        &delivery,
-                                        &epoch,
-                                    );
+                                    content.wake_body_reader(&key, &token, client);
                                 }
                             });
                         }
@@ -362,12 +385,14 @@ impl ConversationObservation {
                         read_required = true;
                         continue;
                     }
+                    let mut settled_meanwhile = false;
                     for event in initial.events {
                         // Catch-up after (re)connecting: editor text or a title set while this
                         // window was away is not applied late, the person may have typed since.
                         if is_extension_directive(&event.event_type) {
                             continue;
                         }
+                        settled_meanwhile |= checkpoint_trigger(&event.event_type);
                         match self.accept(&key, owner, SessionUpdate::Event(event)) {
                             Ok(Admission::Continue) => {}
                             Ok(Admission::Replacement) => {
@@ -384,6 +409,19 @@ impl ConversationObservation {
                     if read_required {
                         continue;
                     }
+                    // A run that settled while this view was away is a checkpoint
+                    // trigger too, as it would have been live.
+                    if settled_meanwhile {
+                        self.request_checkpoint(
+                            &checkpoints,
+                            &key,
+                            owner,
+                            &client,
+                            &instance,
+                            &delivery,
+                            &host_epoch,
+                        );
+                    }
                     let _ = self.content.commit(
                         &key,
                         owner,
@@ -396,13 +434,7 @@ impl ConversationObservation {
                     loop {
                         match stream.next_event().await {
                             Ok(event) => {
-                                // A finished user shell command is a checkpoint too: its
-                                // record replaces the live row, which carries no output for
-                                // a client that joined after the command started.
-                                let settled = matches!(
-                                    event.event_type.as_str(),
-                                    "run.settled" | "compaction.completed" | "bash.completed"
-                                );
+                                let settled = checkpoint_trigger(&event.event_type);
                                 match self.accept(&key, owner, SessionUpdate::Event(event)) {
                                     Ok(Admission::Continue) => {}
                                     Ok(Admission::Replacement) => {
@@ -2006,6 +2038,69 @@ mod tests {
 
     // Settled checkpoint and navigation bootstrap share one current owner. A
     // late foreground reply must neither end Follow nor skip a missing read.
+    // A run that settled while this view was away arrives with the Follow's
+    // first page; it asks for the Host's records as it would have live.
+    #[tokio::test]
+    async fn a_run_settled_while_away_is_read_after_reconnecting() {
+        let directory = std::env::temp_dir().join(format!("away-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&directory).unwrap();
+        let endpoint = directory.join("dock.sock");
+        let listener = tokio::net::UnixListener::bind(&endpoint).unwrap();
+        let reads = Arc::new(AtomicUsize::new(0));
+        let r = reads.clone();
+        let peer = tokio::spawn(async move {
+            loop {
+                let (socket, _) = listener.accept().await.unwrap();
+                let mut socket = tokio::io::BufReader::new(socket);
+                let r = r.clone();
+                tokio::spawn(async move {
+                    let hello: Value = read_json_line(&mut socket, 1048576).await.unwrap();
+                    if !legacy_peer(&mut socket, &hello).await {
+                        return;
+                    }
+                    write_json_line(&mut socket,&json!({"kind":"hello_ack","version":2,"requestId":hello["requestId"],"catalogSchemaVersion":1,"host":{"hostEpoch":"epoch"},"capabilities":hello["requiredCapabilities"],"limits":{"maxLineBytes":1048576}})).await.unwrap();
+                    let request: Value = read_json_line(&mut socket, 1048576).await.unwrap();
+                    if request["type"] == "instance.read" {
+                        let sequence = if r.fetch_add(1, Ordering::SeqCst) == 0 {
+                            10
+                        } else {
+                            11
+                        };
+                        let mut result = read();
+                        result["instance"]["eventCursor"] = cursor(sequence, 1);
+                        result["page"]["latest"] = cursor(sequence, 1);
+                        write_json_line(&mut socket,&json!({"kind":"response","version":2,"requestId":request["requestId"],"hostEpoch":"epoch","ok":true,"result":result})).await.unwrap();
+                    } else {
+                        let settled = json!({"scope":"instance","instanceId":"work","runtimeGeneration":1,"sequence":11,"occurredAt":"now","type":"run.settled","data":{"result":"succeeded"}});
+                        write_json_line(&mut socket,&json!({"kind":"response","version":2,"requestId":request["requestId"],"hostEpoch":"epoch","ok":true,"result":{"page":{"events":[settled],"earliest":cursor(10,1),"latest":cursor(11,1),"truncated":false,"epochChanged":false,"generationChanged":false}}})).await.unwrap();
+                        std::future::pending::<()>().await;
+                    }
+                });
+            }
+        });
+        let client = DockClient::new(
+            ConnectionRouter::local(
+                &IdentityStore::new(directory.join("identity")),
+                LocalDockEndpoint::configured(endpoint.to_str().unwrap()).unwrap(),
+                "away".into(),
+            )
+            .unwrap(),
+        );
+        let service = ConversationObservation::default();
+        let _binding = service
+            .bind("work".into(), client, "work".into(), "epoch".into(), false)
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while reads.load(Ordering::SeqCst) < 2 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the run that settled while away is read");
+        service.pause("work");
+        peer.abort();
+        std::fs::remove_dir_all(directory).unwrap();
+    }
     // A run settling while the previous checkpoint read is still out used to be
     // dropped; if that read then proves nothing, the Work showed stale content.
     #[tokio::test]

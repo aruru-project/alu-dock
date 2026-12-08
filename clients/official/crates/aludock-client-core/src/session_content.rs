@@ -154,8 +154,9 @@ struct Entry {
     /// reads back only until it meets the newest of them.
     pending: Option<PendingRead>,
     coverage_running: bool,
-    /// A pending read could not be joined; observation reads once more.
-    reread: bool,
+    /// Counts read backs that could not be joined; the current observer
+    /// reads once more for each, whoever ran the read back.
+    rereads: watch::Sender<u64>,
     signal: watch::Sender<Signal>,
     segment: Arc<Segment>,
 }
@@ -335,7 +336,7 @@ impl SessionContent {
                 reads: Default::default(),
                 pending: None,
                 coverage_running: false,
-                reread: false,
+                rereads: watch::channel(0).0,
                 signal: watch::channel(Signal::default()).0,
                 segment,
             }
@@ -763,20 +764,16 @@ impl SessionContent {
                     .is_some_and(|pending| pending.cut.revision == revision)
         }) {
             entry.pending = None;
-            entry.reread = true;
+            entry.rereads.send_modify(|count| *count += 1);
             if entry.read_errors.remove(&ReadArea::Coverage).is_some() {
                 publish_read_state(entry)?;
             }
         }
         Ok(())
     }
-    pub(crate) fn take_reread(&self, key: &str) -> bool {
-        self.0
-            .lock()
-            .unwrap()
-            .entries
-            .get_mut(key)
-            .is_some_and(|entry| std::mem::take(&mut entry.reread))
+    /// Requests for one more Read, for the observer of `key` to follow.
+    pub(crate) fn reread_requests(&self, key: &str) -> Option<watch::Receiver<u64>> {
+        Some(self.0.lock().unwrap().entries.get(key)?.rereads.subscribe())
     }
     /// `records` reach back from the pending read to a held record, or to the
     /// beginning of the conversation (`has_earlier` false). Records held by
@@ -1310,7 +1307,6 @@ fn install_records(entry: &mut Entry, next: &SessionSnapshot, records: Option<Ve
     entry.read_errors.clear();
     entry.pending = None;
     entry.coverage_running = false;
-    entry.reread = false;
     entry.earlier_loading = false;
 }
 fn checkpoint_at(
