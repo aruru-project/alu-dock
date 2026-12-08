@@ -286,19 +286,23 @@ impl ConversationObservation {
                 host_epoch.clone(),
             );
             AbortOnDrop(tokio::spawn(async move {
-                while requests.changed().await.is_ok() {
-                    if !service.content.owns(&key, owner) {
+                // A request left while nobody observed (paused, in the background)
+                // is taken first.
+                loop {
+                    if service.content.claim_reread(&key, owner) {
+                        service.request_checkpoint(
+                            &checkpoints,
+                            &key,
+                            owner,
+                            &client,
+                            &instance,
+                            &delivery,
+                            &epoch,
+                        );
+                    }
+                    if requests.changed().await.is_err() || !service.content.owns(&key, owner) {
                         return;
                     }
-                    service.request_checkpoint(
-                        &checkpoints,
-                        &key,
-                        owner,
-                        &client,
-                        &instance,
-                        &delivery,
-                        &epoch,
-                    );
                 }
             }))
         });
@@ -2038,6 +2042,124 @@ mod tests {
 
     // Settled checkpoint and navigation bootstrap share one current owner. A
     // late foreground reply must neither end Follow nor skip a missing read.
+    // Android back in the foreground or Windows after an away period resumes
+    // without reading. A read back that gave up while nobody observed still
+    // gets its one more Read; without one, resuming reads nothing extra.
+    #[tokio::test]
+    async fn a_request_to_read_again_left_while_paused_is_taken_on_resume() {
+        let directory = std::env::temp_dir().join(format!("resume-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&directory).unwrap();
+        let endpoint = directory.join("dock.sock");
+        let listener = tokio::net::UnixListener::bind(&endpoint).unwrap();
+        let reads = Arc::new(AtomicUsize::new(0));
+        let r = reads.clone();
+        let peer = tokio::spawn(async move {
+            loop {
+                let (socket, _) = listener.accept().await.unwrap();
+                let mut socket = tokio::io::BufReader::new(socket);
+                let r = r.clone();
+                tokio::spawn(async move {
+                    let hello: Value = read_json_line(&mut socket, 1048576).await.unwrap();
+                    if !legacy_peer(&mut socket, &hello).await {
+                        return;
+                    }
+                    write_json_line(&mut socket,&json!({"kind":"hello_ack","version":2,"requestId":hello["requestId"],"catalogSchemaVersion":1,"host":{"hostEpoch":"epoch"},"capabilities":hello["requiredCapabilities"],"limits":{"maxLineBytes":1048576}})).await.unwrap();
+                    let request: Value = read_json_line(&mut socket, 1048576).await.unwrap();
+                    if request["type"] == "instance.read" {
+                        r.fetch_add(1, Ordering::SeqCst);
+                        let mut result = read();
+                        result["recentHistory"] = json!([{"recordId":"r0","entryId":"h0","kind":"message","source":"user","visibility":"visible","content":[]}]);
+                        write_json_line(&mut socket,&json!({"kind":"response","version":2,"requestId":request["requestId"],"hostEpoch":"epoch","ok":true,"result":result})).await.unwrap();
+                    } else {
+                        let since = request["params"]["since"].clone();
+                        write_json_line(&mut socket,&json!({"kind":"response","version":2,"requestId":request["requestId"],"hostEpoch":"epoch","ok":true,"result":{"page":{"events":[],"earliest":since,"latest":since,"truncated":false,"epochChanged":false,"generationChanged":false}}})).await.unwrap();
+                        std::future::pending::<()>().await;
+                    }
+                });
+            }
+        });
+        let client = || {
+            DockClient::new(
+                ConnectionRouter::local(
+                    &IdentityStore::new(directory.join("identity")),
+                    LocalDockEndpoint::configured(endpoint.to_str().unwrap()).unwrap(),
+                    "resume".into(),
+                )
+                .unwrap(),
+            )
+        };
+        let service = ConversationObservation::default();
+        let reads_reach = |count| {
+            let reads = reads.clone();
+            async move {
+                tokio::time::timeout(Duration::from_secs(2), async {
+                    while reads.load(Ordering::SeqCst) < count {
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
+                })
+                .await
+            }
+        };
+        let _binding = service
+            .bind(
+                "work".into(),
+                client(),
+                "work".into(),
+                "epoch".into(),
+                false,
+            )
+            .unwrap();
+        reads_reach(1).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        service.pause("work");
+        let _binding = service
+            .bind(
+                "work".into(),
+                client(),
+                "work".into(),
+                "epoch".into(),
+                false,
+            )
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(
+            reads.load(Ordering::SeqCst),
+            1,
+            "resuming alone reads nothing"
+        );
+        service.pause("work");
+        // While paused, a read back meeting no held record gives up.
+        let owner = service.content.claim("work");
+        let mut gap: crate::InstanceReadResult = serde_json::from_value(read()).unwrap();
+        gap.page.latest = serde_json::from_value(cursor(20, 1)).unwrap();
+        gap.instance.event_cursor = gap.page.latest.clone();
+        gap.history_truncated = true;
+        gap.recent_history = vec![serde_json::from_value(json!({"recordId":"r5","entryId":"h5","kind":"message","source":"user","visibility":"visible","content":[]})).unwrap()];
+        service
+            .content
+            .commit("work", owner, SessionUpdate::Read(gap))
+            .unwrap();
+        let (token, pending, _) = service.content.coverage_request("work").unwrap();
+        service
+            .content
+            .abandon_coverage("work", &token, pending.cut.revision)
+            .unwrap();
+        let _binding = service
+            .bind(
+                "work".into(),
+                client(),
+                "work".into(),
+                "epoch".into(),
+                false,
+            )
+            .unwrap();
+        reads_reach(2)
+            .await
+            .expect("the request left while paused is read on resume");
+        service.pause("work");
+        peer.abort();
+        std::fs::remove_dir_all(directory).unwrap();
+    }
     // A run that settled while this view was away arrives with the Follow's
     // first page; it asks for the Host's records as it would have live.
     #[tokio::test]

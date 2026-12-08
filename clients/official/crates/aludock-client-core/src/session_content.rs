@@ -154,8 +154,9 @@ struct Entry {
     /// reads back only until it meets the newest of them.
     pending: Option<PendingRead>,
     coverage_running: bool,
-    /// Counts read backs that could not be joined; the current observer
-    /// reads once more for each, whoever ran the read back.
+    /// A read back could not be joined: the current observer reads once more,
+    /// whoever ran the read back. Kept until claimed, also across a pause.
+    reread_pending: bool,
     rereads: watch::Sender<u64>,
     signal: watch::Sender<Signal>,
     segment: Arc<Segment>,
@@ -336,6 +337,7 @@ impl SessionContent {
                 reads: Default::default(),
                 pending: None,
                 coverage_running: false,
+                reread_pending: false,
                 rereads: watch::channel(0).0,
                 signal: watch::channel(Signal::default()).0,
                 segment,
@@ -764,6 +766,7 @@ impl SessionContent {
                     .is_some_and(|pending| pending.cut.revision == revision)
         }) {
             entry.pending = None;
+            entry.reread_pending = true;
             entry.rereads.send_modify(|count| *count += 1);
             if entry.read_errors.remove(&ReadArea::Coverage).is_some() {
                 publish_read_state(entry)?;
@@ -771,9 +774,19 @@ impl SessionContent {
         }
         Ok(())
     }
-    /// Requests for one more Read, for the observer of `key` to follow.
+    /// Wakes the observer of `key` when one more Read is requested.
     pub(crate) fn reread_requests(&self, key: &str) -> Option<watch::Receiver<u64>> {
         Some(self.0.lock().unwrap().entries.get(key)?.rereads.subscribe())
+    }
+    /// The current observer takes a pending request for one more Read.
+    pub(crate) fn claim_reread(&self, key: &str, owner: u64) -> bool {
+        self.0
+            .lock()
+            .unwrap()
+            .entries
+            .get_mut(key)
+            .filter(|entry| entry.owner == owner)
+            .is_some_and(|entry| std::mem::take(&mut entry.reread_pending))
     }
     /// `records` reach back from the pending read to a held record, or to the
     /// beginning of the conversation (`has_earlier` false). Records held by

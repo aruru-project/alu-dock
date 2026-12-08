@@ -1217,10 +1217,12 @@ mod tests {
         );
         assert_eq!(content.content_token("work").unwrap(), token);
         assert!(content.coverage_request("work").is_none());
+        assert!(rereads.has_changed().unwrap(), "the observer is woken");
         assert!(
-            rereads.has_changed().unwrap(),
-            "the current observer is asked to read once more"
+            content.claim_reread("work", owner),
+            "the current observer reads once more, even if it subscribes later"
         );
+        assert!(!content.claim_reread("work", owner), "once");
         let mut rebound = content.bind("work").unwrap();
         assert_eq!(delivered(&mut rebound, 151, 0).await.0, names(0..151));
         drop((display, rebound, content));

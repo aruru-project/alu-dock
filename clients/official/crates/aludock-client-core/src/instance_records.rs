@@ -40,12 +40,16 @@ impl InstanceDeliveryContext {
     fn began(&self) {
         self.delivery.store(1, Ordering::Release);
     }
+    /// A request refused for lacking records delivery falls back, also when a
+    /// concurrent request of this owner already chose the fallback; never once
+    /// records delivery has begun.
     pub(crate) fn fallback(&self, error: &ClientError) -> bool {
         error.missing_capability(&[CAPABILITY])
-            && self
-                .delivery
-                .compare_exchange(0, 2, Ordering::AcqRel, Ordering::Acquire)
-                .is_ok()
+            && matches!(
+                self.delivery
+                    .compare_exchange(0, 2, Ordering::AcqRel, Ordering::Acquire),
+                Ok(_) | Err(2)
+            )
     }
     /// Whether reads and follows of this observation carry the Work's questions.
     pub(crate) fn shared_questions(&self) -> bool {
