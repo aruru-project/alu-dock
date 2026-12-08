@@ -39,10 +39,17 @@ pub enum ContentUpdate {
         complete: bool,
         before_entry_id: Option<String>,
     },
+    /// The display keeps its records up to and including `retained_through`
+    /// (none: no record) and then receives this checkpoint's records.
     CheckpointBegin {
         read: InstanceReadResult,
+        retained_through: Option<String>,
     },
     CheckpointEnd,
+    /// The display releases its records older than this one.
+    Window {
+        first_entry_id: String,
+    },
     EntryState {
         entry_id: String,
         loading: bool,
@@ -119,6 +126,13 @@ pub(crate) enum ReadFailure {
     Coverage(u64),
     Descriptors(u64),
 }
+/// Records a display holds when it starts at the latest output, and how many
+/// more it is given each time it asks for earlier ones. The Host's first read
+/// returns about this many, so a held conversation opens like a fresh one.
+const DISPLAY_WINDOW: usize = 200;
+/// A display following the latest output gives back its older records once it
+/// holds this many, so a conversation followed for days stays this size.
+const DISPLAY_RELEASE_AT: usize = DISPLAY_WINDOW * 2;
 struct Entry {
     restored_images: crate::RestoredImageState,
     snapshot: SessionSnapshot,
@@ -129,21 +143,35 @@ struct Entry {
     replacement_revision: u64,
     owner: u64,
     records: Vec<RecordVersion>,
+    /// The display holds `records[display_start..]`; older ones stay here for
+    /// it to ask for again without reading the Host.
+    display_start: usize,
     records_revision: u64,
     earlier_loading: bool,
     read_errors: HashMap<ReadArea, String>,
     reads: crate::session_content_reader::BodyReads,
-    pending_checkpoint: Option<PendingCheckpoint>,
+    /// A same-Session read that does not reach the held records yet; the reader
+    /// reads back only until it meets the newest of them.
+    pending: Option<PendingRead>,
     coverage_running: bool,
+    /// A read back could not be joined: the current observer reads once more,
+    /// whoever ran the read back. Kept until claimed, also across a pause.
+    reread_pending: bool,
+    rereads: watch::Sender<u64>,
     signal: watch::Sender<Signal>,
     segment: Arc<Segment>,
 }
+/// Where a same-Session read was accepted in the journal.
 #[derive(Clone)]
-pub(crate) struct PendingCheckpoint {
+pub(crate) struct ReadCut {
     pub read: InstanceReadResult,
-    pub offset: u64,
+    offset: u64,
     pub revision: u64,
-    pub segment: Arc<Segment>,
+    segment: Arc<Segment>,
+}
+#[derive(Clone)]
+pub(crate) struct PendingRead {
+    pub cut: ReadCut,
     pub records: Vec<RecordVersion>,
 }
 struct Inner {
@@ -302,12 +330,15 @@ impl SessionContent {
                 replacement_revision: 0,
                 owner,
                 records: Vec::new(),
+                display_start: 0,
                 records_revision: 0,
                 earlier_loading: false,
                 read_errors: HashMap::new(),
                 reads: Default::default(),
-                pending_checkpoint: None,
+                pending: None,
                 coverage_running: false,
+                reread_pending: false,
+                rereads: watch::channel(0).0,
                 signal: watch::channel(Signal::default()).0,
                 segment,
             }
@@ -438,29 +469,53 @@ impl SessionContent {
                         && previous.page.latest.host_epoch == read.page.latest.host_epoch
                 });
                 if same_domain {
-                    // Accept the observation cut immediately, but keep the last
-                    // proven content checkpoint and its raw tail until coverage
-                    // is established by the content reader.
+                    // The read continues the held records where it meets them,
+                    // so only its newer records reach the display.
                     next.cursor = Some(read.page.latest.clone());
                     next.target = Some(read.instance.clone());
                     let mut facts = read.clone();
                     facts.recent_history.clear();
                     publish(entry, next, SessionUpdate::ObservationCut(facts))?;
-                    entry.read_errors.remove(&ReadArea::Coverage);
-                    entry.pending_checkpoint = Some(PendingCheckpoint {
+                    // An older Host may fit no history into a single-frame read.
+                    // That proves nothing about the records held here or their
+                    // raw tail, so both stay until a read that carries records.
+                    // It also supersedes an older pending read, whose cut is
+                    // no longer the latest fact about this Session.
+                    if read.history_truncated && prepared.is_empty() {
+                        entry.pending = None;
+                        if entry.read_errors.remove(&ReadArea::Coverage).is_some() {
+                            publish_read_state(entry)?;
+                        }
+                        return Ok(true);
+                    }
+                    // This Read is the one more that was wanted, if any.
+                    entry.reread_pending = false;
+                    let cut = ReadCut {
                         read: read.clone(),
                         offset: entry.segment.end(),
                         revision: entry.snapshot.revision,
                         segment: entry.segment.clone(),
-                        records: prepared.clone(),
-                    });
-                    if !read.history_truncated {
-                        finish_checkpoint_entry(entry, prepared, false)?;
+                    };
+                    entry.read_errors.remove(&ReadArea::Coverage);
+                    match continue_records(
+                        &entry.records,
+                        prepared,
+                        read.history_truncated,
+                        entry.snapshot.can_load_earlier,
+                    ) {
+                        Ok((records, has_earlier)) => {
+                            entry.pending = None;
+                            finish_checkpoint_entry(entry, cut, records, has_earlier)?;
+                        }
+                        // More records arrived than this read carries: until the
+                        // reader reaches the held ones, they and the raw tail stay.
+                        Err(records) => entry.pending = Some(PendingRead { cut, records }),
                     }
                     return Ok(true);
                 }
                 next.content_token = uuid::Uuid::new_v4().to_string();
                 next.can_load_earlier = read.history_truncated;
+                entry.reread_pending = false;
                 incoming_records = Some(prepared);
                 read.recent_history.clear();
                 next.terminal = terminal_lifecycle(read.instance.lifecycle);
@@ -571,17 +626,20 @@ impl SessionContent {
         let initial_read = matches!(update, SessionUpdate::Read(_));
         publish_with_checkpoint(entry, next, update, None, incoming_records)?;
         if initial_read {
-            let read = (**entry.snapshot.read.as_ref().unwrap()).clone();
-            let mut updates = vec![ContentUpdate::CheckpointBegin { read }];
+            let mut read = (**entry.snapshot.read.as_ref().unwrap()).clone();
+            read.history_truncated = display_can_load_earlier(entry);
+            let mut updates = vec![ContentUpdate::CheckpointBegin {
+                read,
+                retained_through: None,
+            }];
             updates.extend(
-                entry
-                    .records
+                displayed(entry)
                     .iter()
                     .map(|record| record_update(record, None)),
             );
             updates.push(ContentUpdate::CheckpointEnd);
             updates.push(ContentUpdate::State {
-                can_load_earlier: entry.snapshot.can_load_earlier,
+                can_load_earlier: display_can_load_earlier(entry),
                 loading: false,
                 error: None,
             });
@@ -659,7 +717,7 @@ impl SessionContent {
     pub(crate) fn begin_coverage(&self, key: &str) -> Option<String> {
         let mut inner = self.0.lock().unwrap();
         let entry = inner.entries.get_mut(key)?;
-        if entry.coverage_running || entry.pending_checkpoint.is_none() {
+        if entry.coverage_running || entry.pending.is_none() {
             return None;
         }
         entry.coverage_running = true;
@@ -674,7 +732,7 @@ impl SessionContent {
         else {
             return false;
         };
-        if entry.pending_checkpoint.is_some()
+        if entry.pending.is_some()
             && (successful || !entry.read_errors.contains_key(&ReadArea::Coverage))
         {
             return true;
@@ -682,25 +740,94 @@ impl SessionContent {
         entry.coverage_running = false;
         false
     }
-    pub(crate) fn checkpoint_request(
+    /// The pending read and the IDs of the records held now.
+    pub(crate) fn coverage_request(
         &self,
         key: &str,
-    ) -> Option<(String, PendingCheckpoint, Vec<RecordVersion>, bool)> {
+    ) -> Option<(String, PendingRead, std::collections::HashSet<String>)> {
         let inner = self.0.lock().unwrap();
         let entry = inner.entries.get(key)?;
         Some((
             entry.snapshot.content_token.clone(),
-            entry.pending_checkpoint.clone()?,
-            entry.records.clone(),
-            entry.snapshot.can_load_earlier,
+            entry.pending.clone()?,
+            entry
+                .records
+                .iter()
+                .map(|record| record.entry_id.clone())
+                .collect(),
         ))
     }
-    pub(crate) fn finish_checkpoint(
+    /// The pending read could not be connected to the held records; they and
+    /// the raw tail stay, and observation reads once more.
+    pub(crate) fn abandon_coverage(&self, key: &str, token: &str, revision: u64) -> Result<()> {
+        let mut inner = self.0.lock().unwrap();
+        if let Some(entry) = inner.entries.get_mut(key).filter(|entry| {
+            entry.snapshot.content_token == token
+                && entry
+                    .pending
+                    .as_ref()
+                    .is_some_and(|pending| pending.cut.revision == revision)
+        }) {
+            entry.pending = None;
+            entry.reread_pending = true;
+            entry.rereads.send_modify(|count| *count += 1);
+            if entry.read_errors.remove(&ReadArea::Coverage).is_some() {
+                publish_read_state(entry)?;
+            }
+        }
+        Ok(())
+    }
+    /// Wakes the observer of `key` when one more Read is requested.
+    pub(crate) fn reread_requests(&self, key: &str) -> Option<watch::Receiver<u64>> {
+        Some(self.0.lock().unwrap().entries.get(key)?.rereads.subscribe())
+    }
+    /// One more Read is wanted from the current observer. The request stays
+    /// until a Read carrying records is accepted from that observer.
+    pub(crate) fn reread_wanted(&self, key: &str, owner: u64) -> bool {
+        self.0
+            .lock()
+            .unwrap()
+            .entries
+            .get(key)
+            .is_some_and(|entry| entry.owner == owner && entry.reread_pending)
+    }
+    /// A wanted Read could not catch up with the view twice in a row: say so,
+    /// and let the retry read again. A later accepted Read clears it.
+    pub(crate) fn report_behind(&self, key: &str, owner: u64) -> Result<()> {
+        let mut inner = self.0.lock().unwrap();
+        let Some(entry) = inner
+            .entries
+            .get_mut(key)
+            .filter(|entry| entry.owner == owner)
+        else {
+            return Ok(());
+        };
+        entry
+            .read_errors
+            .insert(ReadArea::Coverage, "对话还没有更新到最新，请重试。".into());
+        publish_read_state(entry)
+    }
+    /// An explicit retry asks the current observer for the Read still wanted.
+    pub(crate) fn request_reread(&self, key: &str) {
+        if let Some(entry) = self
+            .0
+            .lock()
+            .unwrap()
+            .entries
+            .get(key)
+            .filter(|entry| entry.reread_pending)
+        {
+            entry.rereads.send_modify(|count| *count += 1);
+        }
+    }
+    /// `records` reach back from the pending read to a held record, or to the
+    /// beginning of the conversation (`has_earlier` false). Records held by
+    /// then, including an earlier page accepted meanwhile, are kept.
+    pub(crate) fn finish_coverage(
         &self,
         key: &str,
         token: &str,
         revision: u64,
-        oldest: Option<&str>,
         records: Vec<RecordVersion>,
         has_earlier: bool,
     ) -> Result<Option<String>> {
@@ -713,18 +840,112 @@ impl SessionContent {
             return Ok(None);
         };
         let Some(pending) = entry
-            .pending_checkpoint
+            .pending
             .clone()
-            .filter(|pending| pending.revision == revision)
+            .filter(|pending| pending.cut.revision == revision)
         else {
             return Ok(None);
         };
-        let _ = pending;
-        if entry.records.first().map(|record| record.entry_id.as_str()) != oldest {
-            return Ok(None);
-        }
-        finish_checkpoint_entry(entry, records, has_earlier)?;
+        let (records, has_earlier) = match continue_records(
+            &entry.records,
+            records,
+            has_earlier,
+            entry.snapshot.can_load_earlier,
+        ) {
+            Ok(continued) => continued,
+            Err(_) => return Ok(None),
+        };
+        entry.pending = None;
+        finish_checkpoint_entry(entry, pending.cut, records, has_earlier)?;
         Ok(Some(entry.snapshot.content_token.clone()))
+    }
+    /// A view that starts at the latest output (opening another Work) is given
+    /// only the latest window; older held records stay here.
+    pub fn show_latest(&self, key: &str) {
+        let mut inner = self.0.lock().unwrap();
+        let Some(entry) = inner.entries.get_mut(key) else {
+            return;
+        };
+        let start = latest_window_start(&entry.records);
+        if start > entry.display_start {
+            entry.display_start = start;
+            entry.records_revision += 1;
+            entry.signal.send_replace(current_signal(entry));
+        }
+    }
+    /// A display following the latest output gives back older records once it
+    /// holds more than it needs; it can ask for them again.
+    pub fn release_display(&self, key: &str, token: &str) -> Result<()> {
+        let mut inner = self.0.lock().unwrap();
+        let Some(entry) = inner
+            .entries
+            .get_mut(key)
+            .filter(|entry| entry.snapshot.content_token == token)
+        else {
+            return Ok(());
+        };
+        if displayed(entry).len() <= DISPLAY_RELEASE_AT {
+            return Ok(());
+        }
+        let start = latest_window_start(&entry.records);
+        if start <= entry.display_start {
+            return Ok(());
+        }
+        let updates = vec![
+            ContentUpdate::Window {
+                first_entry_id: entry.records[start].entry_id.clone(),
+            },
+            ContentUpdate::State {
+                can_load_earlier: true,
+                loading: entry.earlier_loading,
+                error: read_error(entry),
+            },
+        ];
+        content_transaction(entry, updates, |entry| {
+            entry.display_start = start;
+            entry.records_revision += 1;
+        })
+    }
+    /// Earlier records still held here are given back without reading the Host.
+    pub(crate) fn reveal_earlier(&self, key: &str, token: &str) -> Result<bool> {
+        let mut inner = self.0.lock().unwrap();
+        let Some(entry) = inner
+            .entries
+            .get_mut(key)
+            .filter(|entry| entry.snapshot.content_token == token)
+        else {
+            return Ok(false);
+        };
+        let end = entry.display_start;
+        let Some(anchor) = entry.records.get(end).filter(|_| end > 0) else {
+            return Ok(false);
+        };
+        let anchor = anchor.entry_id.clone();
+        let start = display_boundary(&entry.records, end.saturating_sub(DISPLAY_WINDOW), end);
+        let mut updates: Vec<_> = entry.records[start..end]
+            .iter()
+            .map(|record| record_update(record, Some(anchor.clone())))
+            .collect();
+        // Their reading state returns with them: a body still loading or one
+        // that failed (and is not read again by itself) shows it again.
+        let returned: std::collections::HashSet<_> = entry.records[start..end]
+            .iter()
+            .map(|record| record.entry_id.as_str())
+            .collect();
+        updates.extend(entry.reads.states().into_iter().filter(|state| {
+            matches!(state, ContentUpdate::EntryState { entry_id, .. }
+                if returned.contains(entry_id.as_str()))
+        }));
+        updates.push(ContentUpdate::State {
+            can_load_earlier: start > 0 || entry.snapshot.can_load_earlier,
+            loading: entry.earlier_loading,
+            error: read_error(entry),
+        });
+        content_transaction(entry, updates, |entry| {
+            entry.display_start = start;
+            entry.records_revision += 1;
+        })?;
+        Ok(true)
     }
     pub(crate) fn earlier_request(
         &self,
@@ -735,6 +956,7 @@ impl SessionContent {
         let Some(entry) = inner.entries.get_mut(key).filter(|entry| {
             entry.snapshot.content_token == token
                 && !entry.earlier_loading
+                && entry.display_start == 0
                 && entry.snapshot.can_load_earlier
         }) else {
             return Ok(None);
@@ -785,26 +1007,37 @@ impl SessionContent {
             .is_none_or(|first| first.entry_id != anchor)
         {
             let update = ContentUpdate::State {
-                can_load_earlier: entry.snapshot.can_load_earlier,
+                can_load_earlier: display_can_load_earlier(entry),
                 loading: false,
                 error: read_error(entry),
             };
             content_transaction(entry, vec![update], |entry| entry.earlier_loading = false)?;
             return Ok(false);
         }
-        let mut updates: Vec<_> = records
-            .iter()
-            .map(|record| record_update(record, Some(anchor.into())))
-            .collect();
+        // A display that released its older records meanwhile no longer holds
+        // the anchor; the page is kept here for it to ask for later.
+        let shown = entry.display_start == 0;
+        let mut updates: Vec<_> = if shown {
+            records
+                .iter()
+                .map(|record| record_update(record, Some(anchor.into())))
+                .collect()
+        } else {
+            Vec::new()
+        };
         updates.push(ContentUpdate::State {
-            can_load_earlier: has_earlier,
+            can_load_earlier: has_earlier || !shown,
             loading: false,
             error: read_error(entry),
         });
+        let added = records.len();
         content_transaction(entry, updates, |entry| {
             let existing = std::mem::take(&mut entry.records);
             entry.records = records;
             entry.records.extend(existing);
+            if !shown {
+                entry.display_start += added;
+            }
             entry.records_revision += 1;
             entry.snapshot.can_load_earlier = has_earlier;
             entry.earlier_loading = false;
@@ -833,9 +1066,9 @@ impl SessionContent {
             }
             ReadFailure::Coverage(revision) => {
                 if entry
-                    .pending_checkpoint
+                    .pending
                     .as_ref()
-                    .is_none_or(|pending| pending.revision != revision)
+                    .is_none_or(|pending| pending.cut.revision != revision)
                 {
                     return Ok(false);
                 }
@@ -948,6 +1181,13 @@ impl SessionContent {
         if entry.records[index].complete {
             return Ok(true);
         }
+        // A record the display released is kept complete for when it returns.
+        if index < entry.display_start {
+            entry.reads.errors_remove(&record.entry_id, record.complete);
+            entry.records[index] = record;
+            entry.records_revision += 1;
+            return Ok(true);
+        }
         content_transaction(entry, vec![record_update(&record, None)], |entry| {
             entry.reads.errors_remove(&record.entry_id, record.complete);
             entry.records[index] = record;
@@ -971,6 +1211,13 @@ impl SessionContent {
         else {
             return Ok(());
         };
+        // A record the display released has no place to show its reading state.
+        if entry.records[..entry.display_start.min(entry.records.len())]
+            .iter()
+            .any(|record| record.entry_id == entry_id)
+        {
+            return Ok(());
+        }
         publish(
             entry,
             entry.snapshot.clone(),
@@ -1097,12 +1344,13 @@ fn install_records(entry: &mut Entry, next: &SessionSnapshot, records: Option<Ve
     } else if next.read.is_none() {
         entry.records.clear();
     }
+    entry.display_start = latest_window_start(&entry.records);
     entry.records_revision += 1;
     let paused = entry.reads.paused;
     entry.reads = Default::default();
     entry.reads.paused = paused;
     entry.read_errors.clear();
-    entry.pending_checkpoint = None;
+    entry.pending = None;
     entry.coverage_running = false;
     entry.earlier_loading = false;
 }
@@ -1124,23 +1372,66 @@ fn checkpoint_at(
     }
 }
 
+/// The records after a same-Session read, which runs from its first record to
+/// the latest one; `truncated`: older records exist before it. The held records
+/// before the first one they share with it stay, so the read only adds what is
+/// newer. A complete read is the whole membership by itself; one that shares no
+/// held record is returned (`Err`) to be read back until it reaches them.
+fn continue_records(
+    held: &[RecordVersion],
+    read: Vec<RecordVersion>,
+    truncated: bool,
+    held_has_earlier: bool,
+) -> std::result::Result<(Vec<RecordVersion>, bool), Vec<RecordVersion>> {
+    if !truncated || held.is_empty() {
+        return Ok((read, truncated));
+    }
+    let shared = {
+        let held_at: HashMap<&str, usize> = held
+            .iter()
+            .enumerate()
+            .map(|(index, record)| (record.entry_id.as_str(), index))
+            .collect();
+        read.iter().enumerate().find_map(|(from, record)| {
+            held_at
+                .get(record.entry_id.as_str())
+                .map(|&index| (from, index))
+        })
+    };
+    let Some((from, index)) = shared else {
+        return Err(read);
+    };
+    // Meeting the oldest held record, the read is the whole membership; it says
+    // whether anything is older only when it reaches before that record.
+    if index == 0 {
+        let has_earlier = if from > 0 {
+            truncated
+        } else {
+            held_has_earlier
+        };
+        return Ok((read, has_earlier));
+    }
+    let mut records = held[..index].to_vec();
+    records.extend(read.into_iter().skip(from));
+    Ok((records, held_has_earlier))
+}
+
 fn finish_checkpoint_entry(
     entry: &mut Entry,
+    cut: ReadCut,
     mut records: Vec<RecordVersion>,
     has_earlier: bool,
 ) -> Result<()> {
-    let pending = entry
-        .pending_checkpoint
-        .clone()
-        .expect("accepted candidate");
-    let membership: std::collections::HashSet<_> = records
-        .iter()
-        .map(|record| record.entry_id.as_str())
-        .collect();
-    let branch_changed = entry
-        .records
-        .iter()
-        .any(|old| !membership.contains(old.entry_id.as_str()));
+    let branch_changed = {
+        let membership: std::collections::HashSet<_> = records
+            .iter()
+            .map(|record| record.entry_id.as_str())
+            .collect();
+        entry
+            .records
+            .iter()
+            .any(|old| !membership.contains(old.entry_id.as_str()))
+    };
     let complete: HashMap<_, _> = entry
         .records
         .iter()
@@ -1152,10 +1443,10 @@ fn finish_checkpoint_entry(
             *record = (*previous).clone();
         }
     }
-    let mut read = pending.read;
+    let mut read = cut.read;
     read.recent_history.clear();
-    read.history_truncated = has_earlier;
     if branch_changed {
+        read.history_truncated = has_earlier || latest_window_start(&records) > 0;
         let mut next = entry.snapshot.clone();
         next.content_token = uuid::Uuid::new_v4().to_string();
         next.read = Some(Arc::new(read.clone()));
@@ -1164,29 +1455,71 @@ fn finish_checkpoint_entry(
             entry,
             next,
             SessionUpdate::Replaced(read.instance.clone()),
-            Some((
-                &pending.segment,
-                pending.offset,
-                &read.page.latest,
-                pending.revision,
-            )),
+            Some((&cut.segment, cut.offset, &read.page.latest, cut.revision)),
             Some(records),
         );
     }
-    let mut updates = vec![ContentUpdate::CheckpointBegin { read: read.clone() }];
-    updates.extend(records.iter().map(|record| record_update(record, None)));
+    // Leading records equal to the held ones are already on the display.
+    let unchanged = entry
+        .records
+        .iter()
+        .zip(&records)
+        .take_while(|(old, new)| old.entry_id == new.entry_id && old.body == new.body)
+        .count();
+    // The display keeps its first record, unless more than a window of
+    // records arrived at once (it moves to the latest window) or a new result
+    // belongs to a call before that record (it moves back to the call). A moved
+    // start hands over the whole window, so both sides start at the same record.
+    let first_shown = entry
+        .records
+        .get(entry.display_start)
+        .map(|record| record.entry_id.as_str());
+    let shown_at = first_shown
+        .and_then(|id| records.iter().position(|record| record.entry_id == id))
+        .filter(|_| records.len() - unchanged <= DISPLAY_WINDOW);
+    let display_start = match shown_at {
+        Some(start) => display_boundary(&records, start, records.len()),
+        None => latest_window_start(&records),
+    };
+    let send_from = if shown_at == Some(display_start) {
+        unchanged.max(display_start)
+    } else {
+        display_start
+    };
+    let can_load_earlier = display_start > 0 || has_earlier;
+    read.history_truncated = can_load_earlier;
+    let mut updates = vec![ContentUpdate::CheckpointBegin {
+        read: read.clone(),
+        retained_through: (send_from > display_start)
+            .then(|| records[send_from - 1].entry_id.clone()),
+    }];
+    updates.extend(
+        records[send_from..]
+            .iter()
+            .map(|record| record_update(record, None)),
+    );
+    // Records shown again (the window moved back) bring their reading state.
+    let sent: std::collections::HashSet<_> = records[send_from..]
+        .iter()
+        .map(|record| record.entry_id.as_str())
+        .collect();
+    updates.extend(entry.reads.states().into_iter().filter(|state| {
+        matches!(state, ContentUpdate::EntryState { entry_id, .. }
+            if sent.contains(entry_id.as_str()))
+    }));
     updates.push(ContentUpdate::CheckpointEnd);
     let remaining_error = [ReadArea::Earlier, ReadArea::Descriptors]
         .into_iter()
         .filter(|area| has_earlier || *area != ReadArea::Earlier)
         .find_map(|area| entry.read_errors.get(&area).cloned());
     updates.push(ContentUpdate::State {
-        can_load_earlier: has_earlier,
+        can_load_earlier,
         loading: entry.earlier_loading,
         error: remaining_error,
     });
     content_transaction(entry, updates, |entry| {
         entry.records = records;
+        entry.display_start = display_start;
         entry.records_revision += 1;
         entry.read_errors.remove(&ReadArea::Coverage);
         if !has_earlier {
@@ -1196,13 +1529,76 @@ fn finish_checkpoint_entry(
         entry.snapshot.can_load_earlier = has_earlier;
         entry.checkpoint = entry.snapshot.clone();
         entry.checkpoint.cursor = Some(read.page.latest);
-        entry.checkpoint.revision = pending.revision;
-        entry.checkpoint_offset = pending.offset;
-        entry.checkpoint_journal_revision = pending.revision;
-        entry.checkpoint_segment = pending.segment;
-        entry.pending_checkpoint = None;
+        entry.checkpoint.revision = cut.revision;
+        entry.checkpoint_offset = cut.offset;
+        entry.checkpoint_journal_revision = cut.revision;
+        entry.checkpoint_segment = cut.segment;
     })?;
     Ok(())
+}
+
+/// The records the display holds.
+fn displayed(entry: &Entry) -> &[RecordVersion] {
+    &entry.records[entry.display_start.min(entry.records.len())..]
+}
+/// Older records exist, held here or on the Host. The Host's are asked for
+/// before the oldest held record; without one there is nothing to offer.
+fn display_can_load_earlier(entry: &Entry) -> bool {
+    entry.display_start > 0 || (entry.snapshot.can_load_earlier && !entry.records.is_empty())
+}
+fn latest_window_start(records: &[RecordVersion]) -> usize {
+    display_boundary(
+        records,
+        records.len().saturating_sub(DISPLAY_WINDOW),
+        records.len(),
+    )
+}
+/// A display showing `records[start..end]` never starts between a tool call and
+/// its results, however many records separate them: the Host pages keep such a
+/// group whole, and apart the page would show a result without its call. As
+/// on the Host and the page, a result belongs to the nearest earlier call with
+/// its ID (IDs may repeat across turns); one without such a call stands alone.
+/// Each record is looked at once; tool IDs were read when its version was made.
+fn display_boundary(records: &[RecordVersion], start: usize, end: usize) -> usize {
+    use std::collections::HashSet;
+    /// Results in `records`, in order, that no earlier call among them answers.
+    fn unanswered<'a>(records: &'a [RecordVersion], unmatched: &mut HashSet<&'a str>) {
+        let mut calls = HashSet::new();
+        for record in records {
+            for result in &record.tools.results {
+                if !calls.contains(result.as_str()) {
+                    unmatched.insert(result.as_str());
+                }
+            }
+            calls.extend(record.tools.calls.iter().map(String::as_str));
+        }
+    }
+    let end = end.min(records.len());
+    let mut start = start.min(end);
+    let mut unmatched = HashSet::new();
+    unanswered(&records[start..end], &mut unmatched);
+    // Walking back, the first call met for a waiting result is its owner; the
+    // records it brings in may wait for still earlier calls.
+    for index in (0..start).rev() {
+        if unmatched.is_empty() {
+            break;
+        }
+        let record = &records[index];
+        if !record
+            .tools
+            .calls
+            .iter()
+            .any(|call| unmatched.contains(call.as_str()))
+        {
+            continue;
+        }
+        for call in &record.tools.calls {
+            unmatched.remove(call.as_str());
+        }
+        unanswered(&records[index..start], &mut unmatched);
+        start = index;
+    }
+    start
 }
 
 fn read_error(entry: &Entry) -> Option<String> {
@@ -1217,7 +1613,7 @@ fn publish_read_state(entry: &mut Entry) -> Result<()> {
         SessionUpdate::Content {
             token: entry.snapshot.content_token.clone(),
             update: ContentUpdate::State {
-                can_load_earlier: entry.snapshot.can_load_earlier,
+                can_load_earlier: display_can_load_earlier(entry),
                 loading: entry.earlier_loading,
                 error: read_error(entry),
             },
@@ -1228,10 +1624,22 @@ fn content_states(entry: &Entry) -> Vec<ContentUpdate> {
     if entry.snapshot.target.is_none() {
         return Vec::new();
     }
-    let mut states = entry.reads.states();
+    let shown: std::collections::HashSet<_> = displayed(entry)
+        .iter()
+        .map(|record| record.entry_id.as_str())
+        .collect();
+    let mut states: Vec<_> = entry
+        .reads
+        .states()
+        .into_iter()
+        .filter(|state| {
+            !matches!(state, ContentUpdate::EntryState { entry_id, .. }
+                if !shown.contains(entry_id.as_str()))
+        })
+        .collect();
     if !entry.records.is_empty() || entry.earlier_loading || !entry.read_errors.is_empty() {
         states.push(ContentUpdate::State {
-            can_load_earlier: entry.snapshot.can_load_earlier,
+            can_load_earlier: display_can_load_earlier(entry),
             loading: entry.earlier_loading,
             error: read_error(entry),
         });
@@ -1297,12 +1705,13 @@ fn replacement_cut(entry: &Entry) -> Option<Arc<ReplacementCut>> {
     let mut snapshot = entry.checkpoint.clone();
     snapshot.state = entry.snapshot.state.clone();
     snapshot.message = entry.snapshot.message.clone();
+    snapshot.can_load_earlier = display_can_load_earlier(entry);
     Some(Arc::new(ReplacementCut {
         revision: entry.replacement_revision,
         snapshot,
         segment: entry.checkpoint_segment.clone(),
         offset: entry.checkpoint_offset,
-        records: entry.records.clone(),
+        records: displayed(entry).to_vec(),
         states: content_states(entry),
         records_revision: entry.records_revision,
         waterline: entry.snapshot.revision,

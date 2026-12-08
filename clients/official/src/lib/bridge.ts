@@ -219,11 +219,12 @@ export async function workCatalog(context: ConnectionContext): Promise<WorkCatal
   return native<WorkCatalog>('work_catalog', { ...context })
 }
 
+/** `latest`: this visit starts at the latest output, so native gives the view only its latest records. */
 export async function startConversationFollow(
   instanceId: string,
   subscriptionId: string,
-  context: ConnectionContext, hostEpoch: string, refresh = false): Promise<void> {
-  await native('start_conversation_follow', { ...context, instanceId, subscriptionId, hostEpoch, refresh })
+  context: ConnectionContext, hostEpoch: string, refresh = false, latest = false): Promise<void> {
+  await native('start_conversation_follow', { ...context, instanceId, subscriptionId, hostEpoch, refresh, latest })
 }
 
 export async function stopConversationFollow(instanceId: string, subscriptionId: string, context: ConnectionContext): Promise<boolean> {
@@ -425,7 +426,7 @@ export async function reopenWork(instanceId: string, context: OperationTarget, c
   })
 }
 
-export async function readConversationContent(context: ConnectionContext, instanceId: string, expectedHostEpoch: string, token: string, intent: 'earlier' | 'retry' | 'interest', entryIds: string[] = []): Promise<void> {
+export async function readConversationContent(context: ConnectionContext, instanceId: string, expectedHostEpoch: string, token: string, intent: 'earlier' | 'retry' | 'interest' | 'release', entryIds: string[] = []): Promise<void> {
   await native('read_conversation_content', { ...context, instanceId, expectedHostEpoch, token, intent, entryIds })
 }
 

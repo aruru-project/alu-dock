@@ -8,20 +8,74 @@ pub(crate) struct RecordVersion {
     pub entry_id: String,
     pub complete: bool,
     pub body: Arc<str>,
+    /// Read once when the version is made, so a display window can keep tool
+    /// groups whole without decoding bodies.
+    pub tools: Arc<RecordTools>,
+}
+/// The tool calls a record makes and the results it carries, as the page groups them.
+#[derive(Debug, Default)]
+pub(crate) struct RecordTools {
+    pub calls: Vec<String>,
+    pub results: Vec<String>,
+}
+impl RecordTools {
+    fn of<'a>(
+        source: Option<&str>,
+        tool_call_id: Option<&'a str>,
+        blocks: impl Iterator<Item = (&'a str, &'a str)>,
+    ) -> Arc<Self> {
+        let mut tools = Self::default();
+        if let Some(id) = tool_call_id {
+            if source == Some("tool") {
+                tools.results.push(id.into());
+            } else {
+                tools.calls.push(id.into());
+            }
+        }
+        for (kind, id) in blocks {
+            match kind {
+                "tool_call" => tools.calls.push(id.into()),
+                "tool_result" => tools.results.push(id.into()),
+                _ => {}
+            }
+        }
+        Arc::new(tools)
+    }
 }
 impl RecordVersion {
     pub fn new(record: &HistoryRecord, complete: bool) -> Result<Self> {
+        use crate::ContentBlock::{ToolCall, ToolResult};
+        let blocks = record.content.iter().filter_map(|block| match block {
+            ToolCall { tool_call_id, .. } => Some(("tool_call", tool_call_id.as_str())),
+            ToolResult { tool_call_id, .. } => Some(("tool_result", tool_call_id.as_str())),
+            _ => None,
+        });
         Ok(Self {
             entry_id: record.entry_id.clone(),
             complete,
             body: serde_json::to_string(record)?.into(),
+            tools: RecordTools::of(
+                Some(record.source.as_str()),
+                record.tool_call_id.as_deref(),
+                blocks,
+            ),
         })
     }
     pub fn from_value(entry_id: &str, record: &serde_json::Value, complete: bool) -> Result<Self> {
+        let blocks = record["content"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|block| Some((block["type"].as_str()?, block["toolCallId"].as_str()?)));
         Ok(Self {
             entry_id: entry_id.into(),
             complete,
             body: serde_json::to_string(record)?.into(),
+            tools: RecordTools::of(
+                record["source"].as_str(),
+                record["toolCallId"].as_str(),
+                blocks,
+            ),
         })
     }
     pub fn read(&self) -> Result<HistoryRecord> {

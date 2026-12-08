@@ -89,6 +89,12 @@ const observation = update => {
 }
 const contentChange = change => observation({ kind: 'content', token: 'native-content', change })
 const recordChunk = (record, beforeEntryId) => contentChange({ kind: 'record_chunk', entryId: record.entryId, text: JSON.stringify(record), first: true, complete: true, beforeEntryId })
+/** New records reach the view as native sends them: in a checkpoint that keeps the records it holds through `retainedThrough`. */
+function appendRecords(records, retainedThrough) {
+  contentChange({ kind: 'checkpoint_begin', bootstrap: { ...bootstrap, cursor: { ...cursor, sequence: journalAt('work', 1) }, records: [], activeEvents: [] }, retainedThrough })
+  for (const record of records) recordChunk(record)
+  contentChange({ kind: 'checkpoint_end' })
+}
 function contentSnapshot() {
   observation({ kind: 'snapshot', bootstrap: { ...bootstrap, cursor: { ...cursor, sequence: journalAt('work', 1) }, records: [] }, contentToken: 'native-content', canLoadEarlier: true, state: 'connected' })
   for (const record of bootstrap.records) recordChunk(record)
@@ -428,9 +434,10 @@ try {
     }
     find(container, item => item.props['aria-label'] === '关闭图片预览').props.onClick(); await settle()
   } finally { globalThis.fetch = oldFetch }
-  recordChunk({ recordId: 'published', entryId: 'published', kind: 'message', source: 'tool', visibility: 'conversation', contentComplete: true,
+  appendRecords([{ recordId: 'published', entryId: 'published', kind: 'message', source: 'tool', visibility: 'conversation', contentComplete: true,
     content: [{ type: 'tool_result', toolCallId: 'image-tool', toolName: 'show_image', text: '', isError: false,
-      publishedFile: { presentation: 'image', fileRef: 'published-original', name: 'result.png', mediaType: 'image/png', sizeBytes: 68 } }] }); await settle()
+      publishedFile: { presentation: 'image', fileRef: 'published-original', name: 'result.png', mediaType: 'image/png', sizeBytes: 68 } }] }], bootstrap.records.at(-1).entryId); await settle()
+  assert.ok(text(container).includes('OLD SESSION MESSAGE'), 'the checkpoint keeps the records the view already holds')
   assert.ok(find(container, item => item.type === 'img' && item.props.src === 'http://aludock-media.localhost/published-local-handle'))
   assert.equal(calls.find(call => call.command === 'published_image').args.onChunk, undefined)
   find(container, item => item.type === 'button' && item.props['aria-label'] === '预览result.png').props.onClick(); await settle()
@@ -2720,6 +2727,14 @@ try {
   // Host read. Keep this at the actual App/store/IPC entrance, not a second reader.
   uploadApp.selectWork('other'); await settle()
   assert.equal(calls.findLast(call => call.command === 'start_conversation_follow').args.refresh, true)
+  assert.equal(calls.findLast(call => call.command === 'start_conversation_follow').args.latest, true, 'entering another Work starts at its latest records')
+  // The Host has not answered yet; leaving and returning to the window is the
+  // same visit, so it must not narrow what the reader may already have loaded.
+  const followsBeforeRefocus = calls.filter(call => call.command === 'start_conversation_follow').length
+  globalThis.__appBoundary.focusChanged({ payload: false }); await settle()
+  globalThis.__appBoundary.focusChanged({ payload: true }); await settle()
+  assert.equal(calls.filter(call => call.command === 'start_conversation_follow').length, followsBeforeRefocus + 1)
+  assert.equal(calls.findLast(call => call.command === 'start_conversation_follow').args.latest, false)
   const otherBootstrap = { ...bootstrap, instance: otherWork, cursor: { ...cursor, instanceId: 'other' }, records: [] }
   observation({ kind: 'snapshot', bootstrap: otherBootstrap, contentToken: 'native-content', canLoadEarlier: true, state: 'connected' })
   const cacheRow = (id, value) => ({ ...bootstrap.records[0], recordId: id, entryId: id, content: [{ type: 'text', text: value }] })
@@ -2765,10 +2780,12 @@ try {
     find(uploadContainer, item => item.props['aria-label'] === '关闭图片预览').props.onClick(); await settle()
   } finally { globalThis.fetch = previousFetch }
   await publishJob('photo', { state: 'succeeded', revision: 4, result: { status: 'stored', attachment: { ...uploaded('photo').attachment, name: 'photo.png', mediaType: 'image/png', sizeBytes: 68 } } })
+  let lastShown = bootstrap.records.at(-1).entryId
   for (const [contentRef, mimeType, expectedHandle] of [['attached-original', 'image/png', 'imported-local-handle'], ['changed-mime', 'image/jpeg', 'different-image-handle']]) {
     const before = calls.length
-    recordChunk({ recordId: contentRef, entryId: contentRef, kind: 'message', source: 'user', visibility: 'conversation', contentComplete: true,
-      content: [{ type: 'image', mimeType, contentRef, fileId: 'file-photo' }] }); await settle()
+    appendRecords([{ recordId: contentRef, entryId: contentRef, kind: 'message', source: 'user', visibility: 'conversation', contentComplete: true,
+      content: [{ type: 'image', mimeType, contentRef, fileId: 'file-photo' }] }], lastShown); await settle()
+    lastShown = contentRef
     assert.ok(calls.slice(before).some(call => call.command === 'conversation_image' && call.args.fileId === 'file-photo' && call.args.contentRef === contentRef && call.args.mimeType === mimeType), 'an editor preview cannot bypass the native image request')
     assert.ok(find(uploadContainer, item => item.type === 'img' && item.props.src === 'http://aludock-media.localhost/' + expectedHandle))
   }

@@ -3,10 +3,7 @@ use crate::{
     ClientError, DockClient, ReadReplay, Result, SessionBinding, SessionContent, SessionUpdate,
 };
 use std::{
-    sync::{
-        Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
-    },
+    sync::{Arc, Mutex},
     time::Duration,
 };
 use tokio::task::JoinHandle;
@@ -18,6 +15,26 @@ enum Admission {
     Superseded,
 }
 const RETRY_DELAY: Duration = Duration::from_millis(1500);
+/// Events after which the Host holds records for what was shown live. A
+/// finished user shell command is one too: its record replaces the live row,
+/// which carries no output for a client that joined after the command started.
+fn checkpoint_trigger(event_type: &str) -> bool {
+    matches!(
+        event_type,
+        "run.settled" | "compaction.completed" | "bash.completed"
+    )
+}
+struct AbortOnDrop(JoinHandle<()>);
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+#[derive(Default)]
+struct CheckpointReads {
+    running: bool,
+    again: bool,
+}
 #[derive(Clone, Default)]
 pub struct ConversationObservation {
     pub content: SessionContent,
@@ -177,6 +194,95 @@ impl ConversationObservation {
                 ClientError::Protocol(format!("local content commit task failed: {error}"))
             })?
     }
+    /// A settled run (or another checkpoint trigger) asks for one authority
+    /// Read. Triggers arriving while one is in flight are kept, not dropped:
+    /// one more Read follows, as it does when a read back could not join.
+    #[allow(clippy::too_many_arguments)]
+    fn request_checkpoint(
+        &self,
+        checkpoints: &Arc<Mutex<CheckpointReads>>,
+        key: &str,
+        owner: u64,
+        client: &DockClient,
+        instance: &str,
+        delivery: &crate::InstanceDeliveryContext,
+        host_epoch: &str,
+    ) {
+        {
+            let mut state = checkpoints.lock().unwrap();
+            if state.running {
+                state.again = true;
+                return;
+            }
+            state.running = true;
+        }
+        let (service, checkpoints, key, client, instance, delivery, expected_epoch) = (
+            self.clone(),
+            checkpoints.clone(),
+            key.to_owned(),
+            client.clone(),
+            instance.to_owned(),
+            delivery.clone(),
+            host_epoch.to_owned(),
+        );
+        tokio::spawn(async move {
+            let mut retried = false;
+            loop {
+                if service.content.owns(&key, owner) {
+                    match client
+                        .read_instance_records(
+                            &instance,
+                            None,
+                            ReadReplay::ConversationBootstrap,
+                            &delivery,
+                        )
+                        .await
+                    {
+                        Ok(read) if read.page.latest.host_epoch == expected_epoch => {
+                            // An event that reached the view while this Read was out
+                            // makes it older than the view; the view refuses it.
+                            let latest = read.page.latest.clone();
+                            let older = service.content.cursor(&key, owner).is_some_and(|cursor| {
+                                cursor.runtime_generation == latest.runtime_generation
+                                    && cursor.sequence > latest.sequence
+                            });
+                            let _ = service.accept_read(&key, owner, read).await;
+                            let _ = service.content.reconcile_checkpoint(&key, &client).await;
+                            if let Some(token) = service.content.owned_content_token(&key, owner) {
+                                service
+                                    .content
+                                    .wake_body_reader(&key, &token, client.clone());
+                            }
+                            // A wanted Read refused that way is read once more right
+                            // away. Refused again, events keep arriving: a Work that
+                            // is producing them reads again when it ends; otherwise
+                            // the view says it is behind, and its retry reads again.
+                            // Reading after every event would read continuously
+                            // while a reply streams.
+                            if older && service.content.reread_wanted(&key, owner) {
+                                if !retried {
+                                    retried = true;
+                                    checkpoints.lock().unwrap().again = true;
+                                } else {
+                                    let _ = service.content.report_behind(&key, owner);
+                                }
+                            }
+                        }
+                        Err(error) if failure_state(&error) == "unavailable" => {
+                            service.failed(&key, owner, &error, &mut false).await;
+                        }
+                        _ => {} // Optional checkpoint failure never interrupts a valid Follow.
+                    }
+                }
+                let mut state = checkpoints.lock().unwrap();
+                if !state.again || !service.content.owns(&key, owner) {
+                    *state = CheckpointReads::default();
+                    return;
+                }
+                state.again = false;
+            }
+        });
+    }
     async fn run(
         &self,
         key: String,
@@ -187,7 +293,41 @@ impl ConversationObservation {
         mut read_required: bool,
     ) {
         let delivery = crate::InstanceDeliveryContext::default();
-        let checkpoint_pending = Arc::new(AtomicBool::new(false));
+        let checkpoints = Arc::new(Mutex::new(CheckpointReads::default()));
+        // A read back that could not join asks for one more Read; this observer
+        // takes the request while it is current, whoever ran the read back (an
+        // earlier observer or an explicit retry). It stops with this run.
+        let _rereads = self.content.reread_requests(&key).map(|mut requests| {
+            let (service, checkpoints, key, client, instance, delivery, epoch) = (
+                self.clone(),
+                checkpoints.clone(),
+                key.clone(),
+                client.clone(),
+                instance.clone(),
+                delivery.clone(),
+                host_epoch.clone(),
+            );
+            AbortOnDrop(tokio::spawn(async move {
+                // A request left while nobody observed (paused, in the background),
+                // or whose Read an earlier observer never got accepted, comes first.
+                loop {
+                    if service.content.reread_wanted(&key, owner) {
+                        service.request_checkpoint(
+                            &checkpoints,
+                            &key,
+                            owner,
+                            &client,
+                            &instance,
+                            &delivery,
+                            &epoch,
+                        );
+                    }
+                    if requests.changed().await.is_err() || !service.content.owns(&key, owner) {
+                        return;
+                    }
+                }
+            }))
+        });
         // Set while an interruption is on screen; retries then add no status.
         let mut retrying = false;
         loop {
@@ -271,12 +411,14 @@ impl ConversationObservation {
                         read_required = true;
                         continue;
                     }
+                    let mut settled_meanwhile = false;
                     for event in initial.events {
                         // Catch-up after (re)connecting: editor text or a title set while this
                         // window was away is not applied late, the person may have typed since.
                         if is_extension_directive(&event.event_type) {
                             continue;
                         }
+                        settled_meanwhile |= checkpoint_trigger(&event.event_type);
                         match self.accept(&key, owner, SessionUpdate::Event(event)) {
                             Ok(Admission::Continue) => {}
                             Ok(Admission::Replacement) => {
@@ -293,6 +435,19 @@ impl ConversationObservation {
                     if read_required {
                         continue;
                     }
+                    // A run that settled while this view was away is a checkpoint
+                    // trigger too, as it would have been live.
+                    if settled_meanwhile {
+                        self.request_checkpoint(
+                            &checkpoints,
+                            &key,
+                            owner,
+                            &client,
+                            &instance,
+                            &delivery,
+                            &host_epoch,
+                        );
+                    }
                     let _ = self.content.commit(
                         &key,
                         owner,
@@ -305,13 +460,7 @@ impl ConversationObservation {
                     loop {
                         match stream.next_event().await {
                             Ok(event) => {
-                                // A finished user shell command is a checkpoint too: its
-                                // record replaces the live row, which carries no output for
-                                // a client that joined after the command started.
-                                let settled = matches!(
-                                    event.event_type.as_str(),
-                                    "run.settled" | "compaction.completed" | "bash.completed"
-                                );
+                                let settled = checkpoint_trigger(&event.event_type);
                                 match self.accept(&key, owner, SessionUpdate::Event(event)) {
                                     Ok(Admission::Continue) => {}
                                     Ok(Admission::Replacement) => {
@@ -326,48 +475,16 @@ impl ConversationObservation {
                                 }
                                 // A settled run is a useful authority checkpoint;
                                 // failure never interrupts an otherwise valid Follow.
-                                if settled && !checkpoint_pending.swap(true, Ordering::AcqRel) {
-                                    let (service, key, client, instance, pending, expected_epoch) = (
-                                        self.clone(),
-                                        key.clone(),
-                                        client.clone(),
-                                        instance.clone(),
-                                        checkpoint_pending.clone(),
-                                        host_epoch.clone(),
+                                if settled {
+                                    self.request_checkpoint(
+                                        &checkpoints,
+                                        &key,
+                                        owner,
+                                        &client,
+                                        &instance,
+                                        &delivery,
+                                        &host_epoch,
                                     );
-                                    let delivery = delivery.clone();
-                                    tokio::spawn(async move {
-                                        match client
-                                            .read_instance_records(
-                                                &instance,
-                                                None,
-                                                ReadReplay::ConversationBootstrap,
-                                                &delivery,
-                                            )
-                                            .await
-                                        {
-                                            Ok(read)
-                                                if read.page.latest.host_epoch
-                                                    == expected_epoch =>
-                                            {
-                                                let _ =
-                                                    service.accept_read(&key, owner, read).await;
-                                                let _ = service
-                                                    .content
-                                                    .reconcile_checkpoint(&key, &client)
-                                                    .await;
-                                            }
-                                            Err(error)
-                                                if failure_state(&error) == "unavailable" =>
-                                            {
-                                                service
-                                                    .failed(&key, owner, &error, &mut false)
-                                                    .await;
-                                            }
-                                            _ => {} // Optional checkpoint failure never interrupts a valid Follow.
-                                        }
-                                        pending.store(false, Ordering::Release);
-                                    });
                                 }
                             }
                             Err(error) => {
@@ -1357,7 +1474,7 @@ mod tests {
                 SessionUpdate::Read(read)
                 | SessionUpdate::ObservationCut(read)
                 | SessionUpdate::Content {
-                    update: crate::ContentUpdate::CheckpointBegin { read },
+                    update: crate::ContentUpdate::CheckpointBegin { read, .. },
                     ..
                 } => read.instance.runtime_generation == 2,
                 SessionUpdate::Content { .. } => true,
@@ -1933,7 +2050,7 @@ mod tests {
                 SessionUpdate::Read(read)
                 | SessionUpdate::ObservationCut(read)
                 | SessionUpdate::Content {
-                    update: crate::ContentUpdate::CheckpointBegin { read },
+                    update: crate::ContentUpdate::CheckpointBegin { read, .. },
                     ..
                 } => read.instance.executor.pi_session_id == session_id,
                 SessionUpdate::Content { .. } => true,
@@ -1947,6 +2064,472 @@ mod tests {
 
     // Settled checkpoint and navigation bootstrap share one current owner. A
     // late foreground reply must neither end Follow nor skip a missing read.
+    // Android back in the foreground or Windows after an away period resumes
+    // without reading. A read back that gave up while nobody observed still
+    // gets its one more Read, until a Read with the history is accepted, also
+    // when the app left again before the first one returned. Without such a
+    // request, resuming reads nothing extra.
+    #[tokio::test]
+    async fn a_request_to_read_again_left_while_paused_is_taken_on_resume() {
+        let directory = std::env::temp_dir().join(format!("resume-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&directory).unwrap();
+        let endpoint = directory.join("dock.sock");
+        let listener = tokio::net::UnixListener::bind(&endpoint).unwrap();
+        let reads = Arc::new(AtomicUsize::new(0));
+        let release = Arc::new(tokio::sync::Notify::new());
+        let (r, rl) = (reads.clone(), release.clone());
+        let record = |n: u64| json!({"recordId":format!("r{n}"),"entryId":format!("h{n}"),"kind":"message","source":"user","visibility":"visible","content":[]});
+        let peer = tokio::spawn(async move {
+            loop {
+                let (socket, _) = listener.accept().await.unwrap();
+                let mut socket = tokio::io::BufReader::new(socket);
+                let (r, rl) = (r.clone(), rl.clone());
+                tokio::spawn(async move {
+                    let hello: Value = read_json_line(&mut socket, 1048576).await.unwrap();
+                    if !legacy_peer(&mut socket, &hello).await {
+                        return;
+                    }
+                    write_json_line(&mut socket,&json!({"kind":"hello_ack","version":2,"requestId":hello["requestId"],"catalogSchemaVersion":1,"host":{"hostEpoch":"epoch"},"capabilities":hello["requiredCapabilities"],"limits":{"maxLineBytes":1048576}})).await.unwrap();
+                    let request: Value = read_json_line(&mut socket, 1048576).await.unwrap();
+                    if request["type"] == "instance.read" {
+                        let index = r.fetch_add(1, Ordering::SeqCst);
+                        let mut result = read();
+                        result["recentHistory"] = json!([record(0)]);
+                        if index > 0 {
+                            if index == 1 {
+                                rl.notified().await;
+                            }
+                            // The history now holds h5, read whole.
+                            result["instance"]["eventCursor"] = cursor(30, 1);
+                            result["page"]["latest"] = cursor(30, 1);
+                            result["recentHistory"] = json!([record(0), record(5)]);
+                        }
+                        write_json_line(&mut socket,&json!({"kind":"response","version":2,"requestId":request["requestId"],"hostEpoch":"epoch","ok":true,"result":result})).await.unwrap();
+                    } else {
+                        let since = request["params"]["since"].clone();
+                        write_json_line(&mut socket,&json!({"kind":"response","version":2,"requestId":request["requestId"],"hostEpoch":"epoch","ok":true,"result":{"page":{"events":[],"earliest":since,"latest":since,"truncated":false,"epochChanged":false,"generationChanged":false}}})).await.unwrap();
+                        std::future::pending::<()>().await;
+                    }
+                });
+            }
+        });
+        let client = || {
+            DockClient::new(
+                ConnectionRouter::local(
+                    &IdentityStore::new(directory.join("identity")),
+                    LocalDockEndpoint::configured(endpoint.to_str().unwrap()).unwrap(),
+                    "resume".into(),
+                )
+                .unwrap(),
+            )
+        };
+        let service = ConversationObservation::default();
+        let resume = || {
+            service
+                .bind(
+                    "work".into(),
+                    client(),
+                    "work".into(),
+                    "epoch".into(),
+                    false,
+                )
+                .unwrap()
+        };
+        let reads_reach = |count| {
+            let reads = reads.clone();
+            async move {
+                tokio::time::timeout(Duration::from_secs(2), async {
+                    while reads.load(Ordering::SeqCst) < count {
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
+                })
+                .await
+            }
+        };
+        let _first = resume();
+        reads_reach(1).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        service.pause("work");
+        let _resumed = resume();
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(
+            reads.load(Ordering::SeqCst),
+            1,
+            "resuming alone reads nothing"
+        );
+        service.pause("work");
+        // While paused, a read back meeting no held record gives up.
+        let owner = service.content.claim("work");
+        let mut gap: crate::InstanceReadResult = serde_json::from_value(read()).unwrap();
+        gap.page.latest = serde_json::from_value(cursor(20, 1)).unwrap();
+        gap.instance.event_cursor = gap.page.latest.clone();
+        gap.history_truncated = true;
+        gap.recent_history = vec![serde_json::from_value(record(5)).unwrap()];
+        service
+            .content
+            .commit("work", owner, SessionUpdate::Read(gap))
+            .unwrap();
+        let (token, pending, _) = service.content.coverage_request("work").unwrap();
+        service
+            .content
+            .abandon_coverage("work", &token, pending.cut.revision)
+            .unwrap();
+        let _back = resume();
+        reads_reach(2)
+            .await
+            .expect("the request left while paused is read on resume");
+        // Into the background again before that Read returns: it no longer counts.
+        service.pause("work");
+        release.notify_one();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let mut again = resume();
+        reads_reach(3)
+            .await
+            .expect("a request whose Read was never accepted stays");
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if again.next_batch().await.unwrap().iter().any(|commit| {
+                    matches!(&commit.update, SessionUpdate::Content {
+                        update: crate::ContentUpdate::RecordChunk { entry_id, complete: true, .. },
+                        ..
+                    } if entry_id == "h5")
+                }) {
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("the history missed while away reaches the view");
+        service.pause("work");
+        let _settled = resume();
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(
+            reads.load(Ordering::SeqCst),
+            3,
+            "an accepted Read ends the request"
+        );
+        service.pause("work");
+        peer.abort();
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+    // An event received while the wanted Read was on its way makes that Read
+    // older than the view; it is refused and read once more right away. If that
+    // is refused too (an idle Work renamed twice), the view says it is behind and
+    // its retry reads again: reading after every event would read continuously
+    // while a reply streams.
+    #[tokio::test]
+    async fn a_wanted_read_refused_as_older_is_read_once_more() {
+        refused_as_older(1).await;
+        refused_as_older(2).await;
+    }
+    async fn refused_as_older(events: usize) {
+        let directory = std::env::temp_dir().join(format!("stale-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&directory).unwrap();
+        let endpoint = directory.join("dock.sock");
+        let listener = tokio::net::UnixListener::bind(&endpoint).unwrap();
+        let reads = Arc::new(AtomicUsize::new(0));
+        let follows = Arc::new(AtomicUsize::new(0));
+        let emit = Arc::new(tokio::sync::Notify::new());
+        let emitted = Arc::new(tokio::sync::Notify::new());
+        let (r, f, em, ed) = (
+            reads.clone(),
+            follows.clone(),
+            emit.clone(),
+            emitted.clone(),
+        );
+        let record = |n: u64| json!({"recordId":format!("r{n}"),"entryId":format!("h{n}"),"kind":"message","source":"user","visibility":"visible","content":[]});
+        let peer = tokio::spawn(async move {
+            loop {
+                let (socket, _) = listener.accept().await.unwrap();
+                let mut socket = tokio::io::BufReader::new(socket);
+                let (r, f, em, ed) = (r.clone(), f.clone(), em.clone(), ed.clone());
+                tokio::spawn(async move {
+                    let hello: Value = read_json_line(&mut socket, 1048576).await.unwrap();
+                    if !legacy_peer(&mut socket, &hello).await {
+                        return;
+                    }
+                    write_json_line(&mut socket,&json!({"kind":"hello_ack","version":2,"requestId":hello["requestId"],"catalogSchemaVersion":1,"host":{"hostEpoch":"epoch"},"capabilities":hello["requiredCapabilities"],"limits":{"maxLineBytes":1048576}})).await.unwrap();
+                    let request: Value = read_json_line(&mut socket, 1048576).await.unwrap();
+                    if request["type"] == "instance.read" {
+                        let index = r.fetch_add(1, Ordering::SeqCst) as u64;
+                        let mut result = read();
+                        result["recentHistory"] = json!([record(0)]);
+                        if index > 0 {
+                            // Each of the first `events` Reads is taken just before an
+                            // event that reaches the view first.
+                            if index <= events as u64 {
+                                em.notify_one();
+                                ed.notified().await;
+                                tokio::time::sleep(Duration::from_millis(50)).await;
+                            }
+                            let sequence = 29 + index.min(events as u64 + 1);
+                            result["instance"]["eventCursor"] = cursor(sequence, 1);
+                            result["page"]["latest"] = cursor(sequence, 1);
+                            result["recentHistory"] = json!([record(0), record(5)]);
+                        }
+                        write_json_line(&mut socket,&json!({"kind":"response","version":2,"requestId":request["requestId"],"hostEpoch":"epoch","ok":true,"result":result})).await.unwrap();
+                    } else {
+                        let since = request["params"]["since"].clone();
+                        write_json_line(&mut socket,&json!({"kind":"response","version":2,"requestId":request["requestId"],"hostEpoch":"epoch","ok":true,"result":{"page":{"events":[],"earliest":since,"latest":since,"truncated":false,"epochChanged":false,"generationChanged":false}}})).await.unwrap();
+                        if f.fetch_add(1, Ordering::SeqCst) > 0 {
+                            for sequence in 30..30 + events as u64 {
+                                em.notified().await;
+                                write_json_line(&mut socket,&json!({"kind":"event","version":2,"requestId":request["requestId"],"hostEpoch":"epoch","event":{"scope":"instance","instanceId":"work","runtimeGeneration":1,"sequence":sequence + 1,"occurredAt":"now","type":"extension.status_changed","data":{"key":"phase","text":"renamed"}}})).await.unwrap();
+                                ed.notify_one();
+                            }
+                        }
+                        std::future::pending::<()>().await;
+                    }
+                });
+            }
+        });
+        let client = DockClient::new(
+            ConnectionRouter::local(
+                &IdentityStore::new(directory.join("identity")),
+                LocalDockEndpoint::configured(endpoint.to_str().unwrap()).unwrap(),
+                "stale".into(),
+            )
+            .unwrap(),
+        );
+        let service = ConversationObservation::default();
+        let _first = service
+            .bind(
+                "work".into(),
+                client.clone(),
+                "work".into(),
+                "epoch".into(),
+                false,
+            )
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while reads.load(Ordering::SeqCst) < 1 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        service.pause("work");
+        let owner = service.content.claim("work");
+        let mut gap: crate::InstanceReadResult = serde_json::from_value(read()).unwrap();
+        gap.page.latest = serde_json::from_value(cursor(20, 1)).unwrap();
+        gap.instance.event_cursor = gap.page.latest.clone();
+        gap.history_truncated = true;
+        gap.recent_history = vec![serde_json::from_value(record(5)).unwrap()];
+        service
+            .content
+            .commit("work", owner, SessionUpdate::Read(gap))
+            .unwrap();
+        let (token, pending, _) = service.content.coverage_request("work").unwrap();
+        service
+            .content
+            .abandon_coverage("work", &token, pending.cut.revision)
+            .unwrap();
+        let mut back = service
+            .bind(
+                "work".into(),
+                client.clone(),
+                "work".into(),
+                "epoch".into(),
+                false,
+            )
+            .unwrap();
+        let mut behind = false;
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                for commit in back.next_batch().await.unwrap() {
+                    match &commit.update {
+                        SessionUpdate::Content {
+                            update:
+                                crate::ContentUpdate::RecordChunk {
+                                    entry_id,
+                                    complete: true,
+                                    ..
+                                },
+                            ..
+                        } if entry_id == "h5" => return,
+                        SessionUpdate::Content {
+                            update:
+                                crate::ContentUpdate::State {
+                                    error: Some(error), ..
+                                },
+                            ..
+                        } if !behind => {
+                            assert_eq!(error, "对话还没有更新到最新，请重试。");
+                            behind = true;
+                            let token = service.content.content_token("work").unwrap();
+                            service
+                                .content
+                                .retry_content("work", &token, &client, Vec::new())
+                                .await
+                                .unwrap();
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        })
+        .await
+        .expect("the missed history reaches the view");
+        assert_eq!(behind, events > 1, "only a view still behind says so");
+        assert_eq!(reads.load(Ordering::SeqCst), events + 2);
+        service.pause("work");
+        peer.abort();
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+    // A run that settled while this view was away arrives with the Follow's
+    // first page; it asks for the Host's records as it would have live.
+    #[tokio::test]
+    async fn a_run_settled_while_away_is_read_after_reconnecting() {
+        let directory = std::env::temp_dir().join(format!("away-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&directory).unwrap();
+        let endpoint = directory.join("dock.sock");
+        let listener = tokio::net::UnixListener::bind(&endpoint).unwrap();
+        let reads = Arc::new(AtomicUsize::new(0));
+        let r = reads.clone();
+        let peer = tokio::spawn(async move {
+            loop {
+                let (socket, _) = listener.accept().await.unwrap();
+                let mut socket = tokio::io::BufReader::new(socket);
+                let r = r.clone();
+                tokio::spawn(async move {
+                    let hello: Value = read_json_line(&mut socket, 1048576).await.unwrap();
+                    if !legacy_peer(&mut socket, &hello).await {
+                        return;
+                    }
+                    write_json_line(&mut socket,&json!({"kind":"hello_ack","version":2,"requestId":hello["requestId"],"catalogSchemaVersion":1,"host":{"hostEpoch":"epoch"},"capabilities":hello["requiredCapabilities"],"limits":{"maxLineBytes":1048576}})).await.unwrap();
+                    let request: Value = read_json_line(&mut socket, 1048576).await.unwrap();
+                    if request["type"] == "instance.read" {
+                        let sequence = if r.fetch_add(1, Ordering::SeqCst) == 0 {
+                            10
+                        } else {
+                            11
+                        };
+                        let mut result = read();
+                        result["instance"]["eventCursor"] = cursor(sequence, 1);
+                        result["page"]["latest"] = cursor(sequence, 1);
+                        write_json_line(&mut socket,&json!({"kind":"response","version":2,"requestId":request["requestId"],"hostEpoch":"epoch","ok":true,"result":result})).await.unwrap();
+                    } else {
+                        let settled = json!({"scope":"instance","instanceId":"work","runtimeGeneration":1,"sequence":11,"occurredAt":"now","type":"run.settled","data":{"result":"succeeded"}});
+                        write_json_line(&mut socket,&json!({"kind":"response","version":2,"requestId":request["requestId"],"hostEpoch":"epoch","ok":true,"result":{"page":{"events":[settled],"earliest":cursor(10,1),"latest":cursor(11,1),"truncated":false,"epochChanged":false,"generationChanged":false}}})).await.unwrap();
+                        std::future::pending::<()>().await;
+                    }
+                });
+            }
+        });
+        let client = DockClient::new(
+            ConnectionRouter::local(
+                &IdentityStore::new(directory.join("identity")),
+                LocalDockEndpoint::configured(endpoint.to_str().unwrap()).unwrap(),
+                "away".into(),
+            )
+            .unwrap(),
+        );
+        let service = ConversationObservation::default();
+        let _binding = service
+            .bind("work".into(), client, "work".into(), "epoch".into(), false)
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while reads.load(Ordering::SeqCst) < 2 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the run that settled while away is read");
+        service.pause("work");
+        peer.abort();
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+    // A run settling while the previous checkpoint read is still out used to be
+    // dropped; if that read then proves nothing, the Work showed stale content.
+    #[tokio::test]
+    async fn a_run_settling_during_a_checkpoint_read_gets_its_own_read() {
+        let directory = std::env::temp_dir().join(format!("settle-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&directory).unwrap();
+        let endpoint = directory.join("dock.sock");
+        let listener = tokio::net::UnixListener::bind(&endpoint).unwrap();
+        let reads = Arc::new(AtomicUsize::new(0));
+        let held = Arc::new(tokio::sync::Notify::new());
+        let sent = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let (r, h, sn, rl) = (reads.clone(), held.clone(), sent.clone(), release.clone());
+        let peer = tokio::spawn(async move {
+            loop {
+                let (socket, _) = listener.accept().await.unwrap();
+                let mut socket = tokio::io::BufReader::new(socket);
+                let (r, h, sn, rl) = (r.clone(), h.clone(), sn.clone(), rl.clone());
+                tokio::spawn(async move {
+                    let hello: Value = read_json_line(&mut socket, 1048576).await.unwrap();
+                    if !legacy_peer(&mut socket, &hello).await {
+                        return;
+                    }
+                    write_json_line(&mut socket,&json!({"kind":"hello_ack","version":2,"requestId":hello["requestId"],"catalogSchemaVersion":1,"host":{"hostEpoch":"epoch"},"capabilities":hello["requiredCapabilities"],"limits":{"maxLineBytes":1048576}})).await.unwrap();
+                    let request: Value = read_json_line(&mut socket, 1048576).await.unwrap();
+                    if request["type"] == "instance.read" {
+                        let sequence = match r.fetch_add(1, Ordering::SeqCst) {
+                            0 => 10,
+                            1 => {
+                                h.notify_one();
+                                rl.notified().await;
+                                11
+                            }
+                            _ => 12,
+                        };
+                        let mut result = read();
+                        result["instance"]["eventCursor"] = cursor(sequence, 1);
+                        result["page"]["latest"] = cursor(sequence, 1);
+                        write_json_line(&mut socket,&json!({"kind":"response","version":2,"requestId":request["requestId"],"hostEpoch":"epoch","ok":true,"result":result})).await.unwrap();
+                    } else {
+                        write_json_line(&mut socket,&json!({"kind":"response","version":2,"requestId":request["requestId"],"hostEpoch":"epoch","ok":true,"result":{"page":{"events":[],"earliest":cursor(10,1),"latest":cursor(10,1),"truncated":false,"epochChanged":false,"generationChanged":false}}})).await.unwrap();
+                        let settled = |sequence| json!({"kind":"event","version":2,"requestId":request["requestId"],"hostEpoch":"epoch","event":{"scope":"instance","instanceId":"work","runtimeGeneration":1,"sequence":sequence,"occurredAt":"now","type":"run.settled","data":{"result":"succeeded"}}});
+                        write_json_line(&mut socket, &settled(11)).await.unwrap();
+                        h.notified().await;
+                        write_json_line(&mut socket, &settled(12)).await.unwrap();
+                        sn.notify_one();
+                        std::future::pending::<()>().await;
+                    }
+                });
+            }
+        });
+        let client = DockClient::new(
+            ConnectionRouter::local(
+                &IdentityStore::new(directory.join("identity")),
+                LocalDockEndpoint::configured(endpoint.to_str().unwrap()).unwrap(),
+                "settle".into(),
+            )
+            .unwrap(),
+        );
+        let service = ConversationObservation::default();
+        let mut binding = service
+            .bind("work".into(), client, "work".into(), "epoch".into(), false)
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(2), sent.notified())
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if binding.next_batch().await.unwrap().iter().any(|commit| {
+                    matches!(&commit.update, SessionUpdate::Event(event) if event.sequence == 12)
+                }) {
+                    break;
+                }
+            }
+        })
+        .await
+        .unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        release.notify_one();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while reads.load(Ordering::SeqCst) < 3 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the second settled run is read after the first read returns");
+        service.pause("work");
+        peer.abort();
+        std::fs::remove_dir_all(directory).unwrap();
+    }
     #[tokio::test]
     async fn overlapping_network_reads_continue_follow_from_the_accepted_checkpoint() {
         for newer_checkpoint in [true, false] {

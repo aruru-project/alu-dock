@@ -78,11 +78,19 @@ export const useConversationStore = defineStore('conversation', () => {
     void conversationViewport.restoreAnchor(anchor, false)
   }
 
-  const handleOutputScroll = conversationViewport.handleScroll
+  /** A reader at the latest output does not need older records on the page; native keeps them. */
+  function releaseIfFollowing() {
+    if (conversationViewport.isFollowing()) conversationSession.release()
+  }
+  function handleOutputScroll() {
+    const following = conversationViewport.isFollowing()
+    conversationViewport.handleScroll()
+    if (!following) releaseIfFollowing()
+  }
   const handleOutputMediaLoad = conversationViewport.mediaLoaded
 
   function scrollOutputToBottom(force = false) {
-    if (force) conversationViewport.scrollToBottom()
+    if (force) { conversationViewport.scrollToBottom(); conversationSession.release() }
     else conversationViewport.layoutChanged()
   }
 
@@ -239,7 +247,7 @@ export const useConversationStore = defineStore('conversation', () => {
     bind: conversationSession.bind,
     content: (token, change) => {
       conversationSession.accept(token, change)
-      if (conversationSession.matchesToken(token) && change.kind === 'checkpoint_end') conversationViewport.seeded()
+      if (conversationSession.matchesToken(token) && change.kind === 'checkpoint_end') { conversationViewport.seeded(); releaseIfFollowing() }
     },
     failed: conversationSession.failed,
     replay: conversationContent.applyReplayEvent,

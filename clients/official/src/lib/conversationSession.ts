@@ -41,6 +41,12 @@ export function useConversationSession(scope: Ref<ConversationScope | null>, con
     bind, accept, failed: content.bindingFailed, matchesToken: (value: string) => token.value === value,
     loadEarlier: () => request('earlier'), retry: (entryId?: string) => request('retry', entryId ? [entryId] : []),
     setInterest: (entryIds: string[]) => request('interest', entryIds),
+    /** A reader at the latest output gives back older records; native keeps them for when they are asked for again.
+     * A failed release only leaves those records on the page, so it is not reported. */
+    release: () => {
+      const target = scope.value, identity = token.value
+      if (target && identity) void readConversationContent(target, target.instanceId, target.hostEpoch, identity, 'release').catch(() => undefined)
+    },
     /** A surface outside the conversation viewport wants these records whole, not as previews. */
     requestFull: (entryIds: string[]) => request('retry', entryIds),
   }

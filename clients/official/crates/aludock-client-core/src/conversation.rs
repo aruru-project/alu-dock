@@ -347,6 +347,9 @@ impl DockClient {
         }
         let params = FollowParams { instance_id, since };
         let records = if let Some(context) = context.filter(|context| !context.legacy()) {
+            // Each call retries without shared questions at most once: a Host
+            // refusing the retry for the same reason is not asked again.
+            let mut questions_left = false;
             loop {
                 match self
                     .open_instance_records("instance.follow", &params, FOLLOW_CAPABILITIES, context)
@@ -354,7 +357,10 @@ impl DockClient {
                 {
                     Ok(result) => break Some(result),
                     Err(error) if context.fallback(&error) => break None,
-                    Err(error) if context.shared_questions_fallback(&error) => continue,
+                    Err(error) if !questions_left && context.shared_questions_fallback(&error) => {
+                        questions_left = true;
+                        continue;
+                    }
                     Err(error) => return Err(error),
                 }
             }
@@ -472,6 +478,8 @@ impl DockClient {
             replay,
         };
         let records = if let Some(context) = context.filter(|context| !context.legacy()) {
+            // As for Follow: at most one retry without shared questions per call.
+            let mut questions_left = false;
             loop {
                 match self
                     .open_instance_records::<_, InstanceReadResult>(
@@ -487,7 +495,10 @@ impl DockClient {
                         break Some(result);
                     }
                     Err(error) if context.fallback(&error) => break None,
-                    Err(error) if context.shared_questions_fallback(&error) => continue,
+                    Err(error) if !questions_left && context.shared_questions_fallback(&error) => {
+                        questions_left = true;
+                        continue;
+                    }
                     Err(error) => return Err(error),
                 }
             }

@@ -82,6 +82,9 @@ pub(crate) async fn read_conversation_content(
             content.set_read_interest(&key, &token, client, entry_ids, false);
             Ok(())
         }
+        "release" => content
+            .release_display(&key, &token)
+            .map_err(CommandError::from),
         _ => Err(CommandError::from(ClientError::Protocol(
             "unknown local content intent".into(),
         ))),
@@ -126,6 +129,7 @@ pub(crate) async fn start_conversation_follow(
     subscription_id: String,
     host_epoch: String,
     refresh: bool,
+    latest: bool,
 ) -> Result<(), CommandError> {
     let store = resolve_connection_store(&runtime, &connection_id, selection_generation)?;
     let client = dock_client(&runtime, &connection_id, selection_generation, &store)?;
@@ -137,6 +141,11 @@ pub(crate) async fn start_conversation_follow(
         task.handle.abort();
     }
     let observation = state.observation.clone();
+    // Opening another Work starts at its latest output, not at what an earlier
+    // visit had scrolled back to.
+    if latest {
+        observation.content.show_latest(&key);
+    }
     let mut binding = match observation.bind(
         key.clone(),
         client,

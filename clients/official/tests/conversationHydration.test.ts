@@ -134,6 +134,37 @@ try {
     assert.equal(tools[0].detailOutputText, 'saved output')
     view.dispose()
   })
+  await test('a reply adds only its new records, and a reader at the latest output gives older ones back', () => {
+    // Typing slowed in a conversation followed for days: every reply re-sent
+    // the whole history and the page kept every record it had ever shown.
+    const view = makeView(); view.publish(initial([]))
+    const message = (n: number): ConversationRecord => ({ ...older, recordId: `r${n}`, entryId: `e${n}`, content: [{ type: 'text', text: `message ${n}` }] })
+    view.applyContent({ kind: 'checkpoint_begin', bootstrap: initial([]), replay: true })
+    for (let n = 0; n < 3; n++) chunks(view, message(n))
+    view.applyContent({ kind: 'checkpoint_end' })
+    view.applyContent({ kind: 'checkpoint_begin', bootstrap: initial([]), retainedThrough: 'e2' })
+    chunks(view, message(3))
+    view.applyContent({ kind: 'checkpoint_end' })
+    const shown = () => view.items.value.filter((item: { kind: string }) => item.kind === 'user').map((item: { text: string }) => item.text)
+    assert.deepEqual(shown(), ['message 0', 'message 1', 'message 2', 'message 3'])
+    const failed = { loading: false, error: '这部分内容暂时无法读取，请重试。' }
+    view.applyContent({ kind: 'entry_state', entryId: 'e0', ...failed })
+    view.applyContent({ kind: 'window', firstEntryId: 'e2' }); paint()
+    assert.deepEqual(shown(), ['message 2', 'message 3'])
+    assert.equal(view.historyError.value, null, 'a released record takes its failure with it')
+    chunks(view, message(0))
+    assert.deepEqual(shown(), ['message 2', 'message 3'], 'a body for a released record does not come back at the end')
+    chunks(view, message(1), 'e2')
+    assert.deepEqual(shown(), ['message 1', 'message 2', 'message 3'], 'an earlier record asked for again goes back before the first one shown')
+    // A checkpoint that moves the view to newer records also drops the old ones' marks.
+    view.applyContent({ kind: 'entry_state', entryId: 'e1', loading: true })
+    view.applyContent({ kind: 'checkpoint_begin', bootstrap: initial([]) })
+    chunks(view, message(3))
+    view.applyContent({ kind: 'checkpoint_end' })
+    assert.deepEqual(shown(), ['message 3'])
+    assert.equal(view.historyHydrating.value, false, 'no loading mark is left for a record that left the view')
+    view.dispose()
+  })
   await test('current read-to-start facts survive seed End instead of reverting to the old read window', () => {
     const view = makeView(), region = useConversationSession(scope, view)
     view.publish(initial([]))

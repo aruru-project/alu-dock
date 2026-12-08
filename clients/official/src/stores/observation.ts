@@ -72,6 +72,9 @@ export const useObservationStore = defineStore('observation', () => {
   const unlisteners: UnlistenFn[] = []
   let disposed = false
   let refreshOnEntry = false
+  // Entering another Work starts at its latest output. Only the first follow of
+  // that visit narrows the view; refocusing later must keep what the reader loaded.
+  let latestOnEntry = false
   function keep(release: UnlistenFn) { if (disposed) release(); else unlisteners.push(release) }
   async function listenNative() {
     keep(await listen<ObservationEmission>('aludock://observation', ({ payload }) => { void receive(payload) }))
@@ -224,11 +227,17 @@ export const useObservationStore = defineStore('observation', () => {
     status.value = 'connecting'; revision = -1
     active.value = { ...context, instanceId, subscriptionId }
     loading.value = !facts.value; connected.value = false
+    const latest = latestOnEntry
+    latestOnEntry = false
     try {
-      await startConversationFollow(instanceId, subscriptionId, context, app.payload?.host.hostEpoch ?? '', refresh || refreshOnEntry)
+      await startConversationFollow(instanceId, subscriptionId, context, app.payload?.host.hostEpoch ?? '', refresh || refreshOnEntry, latest)
       return active.value?.subscriptionId === subscriptionId && app.contextMatches(context)
     } catch (cause) {
-      if (active.value?.subscriptionId === subscriptionId && app.contextMatches(context)) followFailed(cause)
+      if (active.value?.subscriptionId === subscriptionId && app.contextMatches(context)) {
+        // Nothing was shown yet: the next follow of this visit still starts at the latest output.
+        latestOnEntry ||= latest
+        followFailed(cause)
+      }
       return false
     }
   }
@@ -260,6 +269,7 @@ export const useObservationStore = defineStore('observation', () => {
     const identity = JSON.stringify([app.activeConnectionId, app.selectedWork?.id])
     if (identity !== selection) {
       refreshOnEntry = Boolean(selection && JSON.parse(selection)[1] && app.selectedWork?.id)
+      latestOnEntry = refreshOnEntry
       facts.value = null
     }
     selection = identity
