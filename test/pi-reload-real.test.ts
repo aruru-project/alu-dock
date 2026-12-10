@@ -183,7 +183,7 @@ export default function (pi) {
     APPDATA: join(root, "appdata"), LOCALAPPDATA: join(root, "localappdata"),
     TMPDIR: root, TEMP: root, TMP: root,
     // Deliberately omit PI_OFFLINE: an accidental network refresh must reach the stalled proxy.
-    PI_SKIP_VERSION_CHECK: "1", PI_TELEMETRY: "0",
+    PI_SKIP_VERSION_CHECK: "1",
     HTTP_PROXY: proxyUrl, HTTPS_PROXY: proxyUrl, ALL_PROXY: proxyUrl,
     http_proxy: proxyUrl, https_proxy: proxyUrl, all_proxy: proxyUrl, NO_PROXY: "", no_proxy: "",
   };

@@ -25,7 +25,6 @@ const SETTING_PRESENTATIONS = {
   showTerminalProgress: { label: '显示终端进度', description: '在支持的终端标签栏中显示运行进度' },
   quietStartup: { label: '简洁启动', description: '启动时隐藏详细的欢迎信息' },
   collapseChangelog: { label: '折叠更新日志', description: '更新后以精简形式显示更新记录' },
-  enableInstallTelemetry: { label: '分享匿名安装与更新统计', description: '匿名分享安装和更新版本信息' },
   steeringMode: { label: 'Steering mode', description: 'Agent 运行时，多条补充消息如何发送' },
   followUpMode: { label: 'Follow-up mode', description: 'Agent 停止后，多条后续消息如何发送' },
   transport: { label: '网络连接方式', description: '选择 Model 服务支持的网络连接方式' },

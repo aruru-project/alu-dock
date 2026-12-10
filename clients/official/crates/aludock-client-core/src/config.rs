@@ -200,7 +200,6 @@ pub enum SettingKey {
     ShowTerminalProgress,
     QuietStartup,
     CollapseChangelog,
-    EnableInstallTelemetry,
     SteeringMode,
     FollowUpMode,
     Transport,

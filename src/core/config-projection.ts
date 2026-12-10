@@ -79,7 +79,6 @@ export interface SettingValueMap {
   showTerminalProgress: boolean;
   quietStartup: boolean;
   collapseChangelog: boolean;
-  enableInstallTelemetry: boolean;
   steeringMode: "all" | "one-at-a-time";
   followUpMode: "all" | "one-at-a-time";
   transport: "auto" | "sse" | "websocket" | "websocket-cached";
@@ -151,7 +150,6 @@ export const SETTING_DEFINITIONS: { readonly [K in SettingKey]: SettingDefinitio
   showTerminalProgress: booleanDefinition(["terminal", "showTerminalProgress"]),
   quietStartup: booleanDefinition(["quietStartup"]),
   collapseChangelog: booleanDefinition(["collapseChangelog"]),
-  enableInstallTelemetry: booleanDefinition(["enableInstallTelemetry"]),
   steeringMode: enumDefinition(["steeringMode"], ["all", "one-at-a-time"]),
   followUpMode: enumDefinition(["followUpMode"], ["all", "one-at-a-time"]),
   transport: enumDefinition(["transport"], ["auto", "sse", "websocket", "websocket-cached"]),
