@@ -125,7 +125,7 @@ export class DelayedAgentWorkerConnection implements AgentWorkerConnection {
     autoCompaction: true, compactionReserveTokens: 165_536, compactionKeepRecentTokens: 20_000,
     autoRetry: true, enableSkillCommands: true, hideThinking: false,
     showCacheMissNotices: false, showHardwareCursor: false, clearOnShrink: true, showTerminalProgress: true,
-    quietStartup: false, collapseChangelog: false, enableInstallTelemetry: true,
+    quietStartup: false, collapseChangelog: false,
     steeringMode: "all", followUpMode: "all", transport: "auto",
     doubleEscapeAction: "tree", treeFilterMode: "default", defaultProjectTrust: "ask", cacheWarming: "off",
     httpIdleTimeoutMs: 0, editorPaddingX: 0, outputPad: 0, autocompleteMaxVisible: 10, warnings: {},

@@ -59,7 +59,6 @@ export function applyPiSetting(session: AgentSession, manager: SettingsManager, 
     case "showTerminalProgress": manager.setShowTerminalProgress(update.value); break;
     case "quietStartup": manager.setQuietStartup(update.value); break;
     case "collapseChangelog": manager.setCollapseChangelog(update.value); break;
-    case "enableInstallTelemetry": manager.setEnableInstallTelemetry(update.value); break;
     case "steeringMode": session.setSteeringMode(update.value); break;
     case "followUpMode": session.setFollowUpMode(update.value); break;
     case "transport": manager.setTransport(update.value); break;
@@ -96,7 +95,6 @@ function settingValue(manager: SettingsManager, key: SettingKey): SettingValueMa
     // Pi 1.2 added "header" (keep only the startup header); Dock's setting stays boolean and reads it as quiet.
     case "quietStartup": return manager.getQuietStartup() !== false;
     case "collapseChangelog": return manager.getCollapseChangelog();
-    case "enableInstallTelemetry": return manager.getEnableInstallTelemetry();
     case "steeringMode": return manager.getSteeringMode();
     case "followUpMode": return manager.getFollowUpMode();
     case "transport": return manager.getTransport();

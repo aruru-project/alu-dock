@@ -44,11 +44,14 @@ async fn host_settings_and_command_results_are_usable_without_a_catalog_prefligh
         // this build cannot even parse; the page must still open with the known settings.
         let newer_setting = json!({"key":"somethingFromAFutureHost","value":[1.5,"x"],"source":"global","writable":true,
             "valueType":"list","allowedValues":null,"reloadRequired":false,"hostRestartRequired":false});
+        // RC13 Hosts also include an installation statistic no longer offered by Pi.
+        let retired_setting = json!({"key":"enableInstallTelemetry","value":true,"source":"effective","writable":true,
+            "valueType":"boolean","reloadRequired":false,"hostRestartRequired":false});
         let replies = [
             ("attachment.upload", json!({})),
             (
                 "settings.get",
-                json!({"settings":[newer_setting, setting.clone()]}),
+                json!({"settings":[newer_setting, retired_setting, setting.clone()]}),
             ),
             (
                 "settings.update",

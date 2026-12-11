@@ -590,7 +590,7 @@ export type SettingKey =
   | 'modelSpeed' | 'autoCompaction' | 'compactionReserveTokens' | 'compactionKeepRecentTokens' | 'autoRetry'
   | 'enableSkillCommands' | 'hideThinking' | 'showCacheMissNotices' | 'showHardwareCursor'
   | 'clearOnShrink' | 'showTerminalProgress' | 'quietStartup' | 'collapseChangelog'
-  | 'enableInstallTelemetry' | 'steeringMode' | 'followUpMode' | 'transport'
+  | 'steeringMode' | 'followUpMode' | 'transport'
   | 'doubleEscapeAction' | 'treeFilterMode' | 'defaultProjectTrust' | 'cacheWarming' | 'httpIdleTimeoutMs'
   | 'editorPaddingX' | 'outputPad' | 'autocompleteMaxVisible' | 'warnings'
 export type SettingValue = boolean | number | string | { anthropicExtraUsage?: boolean } | ModelSpeedSelection | null
