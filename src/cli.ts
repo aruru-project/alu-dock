@@ -332,19 +332,13 @@ async function serve(socketPath: string, socketExplicit: boolean, args: string[]
   }
   // A SubHost's Works ask Main through the machine connection, set up below.
   let subHostModels: SubHostModelPort | undefined;
-  const { createAssistantInstance } = await import("./assistant-agent/create-assistant-instance.js");
-  // A Work opened as the personal assistant runs her own Agent; every other Work runs Pi.
-  const createManagedInstance: InstanceFactory = ({ child, assistant, ...input }) => {
-    const shared = {
-      ...input,
-      ...(modelService ?? subHostModels ? { modelHostPort: (modelService ?? subHostModels)! } : {}),
-      ...(managedPiAgentDir === undefined ? {} : { agentDir: managedPiAgentDir }),
-      ...(incidentRecorder === undefined ? {} : { workerIncidentRecorder: incidentRecorder }),
-    };
-    return assistant
-      ? createAssistantInstance({ ...shared, ...(workerAssistantPort === undefined ? {} : { assistantHostPort: workerAssistantPort }) })
-      : createPiInstance({ ...shared, ...(child === undefined ? {} : { child }) });
-  };
+  const createManagedInstance: InstanceFactory = (input) => createPiInstance({
+    ...input,
+    agentDir: managedPiAgentDir,
+    modelHostPort: modelService ?? subHostModels,
+    assistantHostPort: workerAssistantPort,
+    workerIncidentRecorder: incidentRecorder,
+  });
   if (windowsLifecycle?.stopRequested) return;
 
   if (options.role === "subhost") {

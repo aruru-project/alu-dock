@@ -25,7 +25,7 @@ Alu Dock 是你自己的电脑与工作站上的 **Agent 工作港口**。启动
 
 **不只是断开后继续运行，更重要的是：多个入口看到并操作同一份工作，不会因为换入口另开一份副本。** 下文把这份独立托管的工作叫 **Work**。
 
-当前唯一 Agent 实现是 **Pi**。它在每个 Work 自己的 Worker 进程中运行，保留自己的配置、扩展和原生 Session。Alu Dock 面向本机单用户，也能连接你自己的多台机器；它不是云端多用户平台或通用工作流引擎。
+**[pi-dock](https://github.com/aruru-project/pi/tree/dock/engine) 是 Alu Dock 自主维护的 Agent 引擎。** 编码 Work 与常驻助手共用引擎，各自在独立进程中运行。普通 Work 不会因此获得阿露的身份、记忆或私人工具。Alu Dock 面向本机单用户，也能连接你自己的多台机器。
 
 <p align="center">
   <a href="./assets/readme/client-overview.webp">
@@ -167,12 +167,12 @@ SubHost 的故障记录在那台机器上查看。服务未启动时显式执行
               托管工作身份、生命周期与路由
                          │
                    Agent Worker
-                 Agent adapter → Pi
+                 pi-dock（编码 / 助手）
 ```
 
 **Host 托管工作，Worker 运行 Agent，Client 提供入口。** 客户端不直连 Worker，也不接触 Agent 私有存储；客户端离开或连接中断，不会因此结束工作。正常关闭 Host、Windows 主动退出及明确 Stop 的边界见[日常使用](#工作会在什么时候停止)。
 
-当前只有 Pi adapter；新增 Agent 通过 Worker adapter 接入，复用已有的 Dock 协议能力。各部分的职责以 [STORY.md](./STORY.md) 和[工程入口](./AGENTS.md)为准。
+两种模式通过同一条路径启动。各部分的职责以 [STORY.md](./STORY.md) 和[工程入口](./AGENTS.md)为准。
 
 ## 开发与接入
 

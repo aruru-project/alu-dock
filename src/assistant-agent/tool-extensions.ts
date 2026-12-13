@@ -5,6 +5,7 @@ import { pathToFileURL } from "node:url";
 
 import type { AgentTool } from "@earendil-works/pi-agent-core";
 import type { Models } from "@earendil-works/pi-ai";
+import type { AssistantToolModules } from "@earendil-works/pi-coding-agent";
 import { ASSISTANT_EXTENSIONS_FILE, readAssistantExtensions } from "../assistant/extensions-config.js";
 import { MAX_ALLOWED_TOOL_NAME_CHARS } from "../core/worker-tool-policy.js";
 import { MAX_COLLECTION, MAX_MESSAGE, parseCommandsResult } from "../control/protocol.js";
@@ -71,7 +72,19 @@ export interface AssistantExtension {
 export type AssistantExtensionFactory = (context: AssistantExtensionContext) => Promise<AssistantExtension>;
 export type AssistantBuiltinExtensions = Readonly<Record<string, AssistantExtensionFactory>>;
 
-/** Trusted in-process code, not a sandbox. No module discovery, downloads, or runtime/session hooks. */
+function validateTool(tool: Pick<AgentTool,"name"|"description"|"parameters"|"execute"> | AssistantExtensionTool, names: Set<string>): void {
+  if (!tool || typeof tool.name !== "string" || !/^[a-zA-Z0-9_-]+$/u.test(tool.name) || typeof tool.description !== "string" || !tool.description.trim()
+    || !tool.parameters || typeof tool.parameters !== "object" || Array.isArray(tool.parameters) || (tool.parameters as { type?: unknown }).type !== "object" || typeof tool.execute !== "function") {
+    throw new Error("工具需要 name、description、object JSON Schema parameters 和 execute 函数");
+  }
+  if (tool.name.length > MAX_ALLOWED_TOOL_NAME_CHARS) throw new RegistrationError(`工具名超过 ${MAX_ALLOWED_TOOL_NAME_CHARS} 字符`);
+  if (tool.description.length > MAX_MESSAGE) throw new RegistrationError(`工具描述超过 ${MAX_MESSAGE} 字符`);
+  if (names.has(tool.name)) throw new RegistrationError(`工具名 ${tool.name} 已被占用，请改名后 Reload；原工具没有被替换。`);
+  if (names.size >= MAX_COLLECTION) throw new RegistrationError(`工具总数超过 ${MAX_COLLECTION} 个`);
+  names.add(tool.name);
+}
+
+/** The assistant only runs trusted modules named in her local file. No project or package discovery. */
 export class AssistantToolExtensions {
   readonly sources = new Map<string, SourceDto>();
   readonly skillDeclarations: AgentSkillDeclaration[] = [];
@@ -79,6 +92,8 @@ export class AssistantToolExtensions {
   readonly resources: ResourceDto[] = [];
   readonly diagnostics: DiagnosticDto[] = [];
   private failures = 0;
+  private readonly piSources = new Map<string, SourceDto>();
+  private readonly piFailures = new Set<string>();
   private lifetime = new AbortController();
   private readonly commands = new Map<string, { command: AssistantExtensionCommand; dto: CommandDto }>();
   private readonly calls = new Set<AbortController>();
@@ -114,6 +129,8 @@ export class AssistantToolExtensions {
     this.diagnostics.length = 0;
     this.failures = 0;
     this.sources.clear();
+    this.piSources.clear();
+    this.piFailures.clear();
     this.commands.clear();
     this.skillDeclarations.length = 0;
     let settings;
@@ -134,6 +151,11 @@ export class AssistantToolExtensions {
       if (!setting.enabled) continue;
       const source: SourceDto = { kind: "extension", package: setting.id, path: setting.module };
       this.resources.push(documentResource("extension", setting.id, isAbsolute(setting.module) ? setting.module : undefined, source));
+      if (setting.api === "pi") {
+        this.piSources.set(setting.module, source);
+        this.skillDeclarations.push({ paths: setting.skills, baseDir: this.cwd, source: { ...source, path: join(this.cwd, ASSISTANT_EXTENSIONS_FILE) } });
+        continue;
+      }
       let extension: AssistantExtension | undefined;
       try {
         let factory: AssistantExtensionFactory | undefined;
@@ -160,18 +182,8 @@ export class AssistantToolExtensions {
         }
         const extensionTools = extension.tools ?? [];
         const extensionCommands = extension.commands ?? [];
-        const ownNames = new Set<string>();
-        if (names.size + extensionTools.length > MAX_COLLECTION) throw new RegistrationError(`工具总数超过 ${MAX_COLLECTION} 个`);
-        for (const tool of extensionTools) {
-          if (!tool || typeof tool.name !== "string" || !/^[a-zA-Z0-9_-]+$/u.test(tool.name) || typeof tool.description !== "string" || !tool.description.trim()
-            || !tool.parameters || typeof tool.parameters !== "object" || Array.isArray(tool.parameters) || tool.parameters.type !== "object" || typeof tool.execute !== "function") {
-            throw new Error("工具需要 name、description、object JSON Schema parameters 和 execute 函数");
-          }
-          if (tool.name.length > MAX_ALLOWED_TOOL_NAME_CHARS) throw new RegistrationError(`工具名超过 ${MAX_ALLOWED_TOOL_NAME_CHARS} 字符`);
-          if (tool.description.length > MAX_MESSAGE) throw new RegistrationError(`工具描述超过 ${MAX_MESSAGE} 字符`);
-          if (names.has(tool.name) || ownNames.has(tool.name)) throw new RegistrationError(`工具名 ${tool.name} 已被占用，请改名后 Reload；原工具没有被替换。`);
-          ownNames.add(tool.name);
-        }
+        const allNames = new Set(names);
+        for (const tool of extensionTools) validateTool(tool, allNames);
         const ownCommands = new Map<string, { command: AssistantExtensionCommand; dto: CommandDto }>();
         const commandProblems: string[] = [];
         for (const command of extensionCommands) {
@@ -199,26 +211,17 @@ export class AssistantToolExtensions {
         for (const tool of extensionTools) {
           names.add(tool.name);
           this.sources.set(tool.name, source);
-          tools.push({
+          tools.push(this.protect({
             name: tool.name, label: tool.name, description: tool.description,
             parameters: tool.parameters as AgentTool["parameters"],
             execute: async (callId, params, signal, onUpdate) => {
-              const callSignal = signal ? AbortSignal.any([signal, this.lifetime.signal]) : this.lifetime.signal;
-              try {
-                const result = await tool.execute(params as JsonObject, {
-                  callId, signal: callSignal,
-                  ...(onUpdate === undefined ? {} : { onUpdate: (partial: AssistantToolResult) => onUpdate({ ...partial, details: partial.details }) }),
-                });
-                return { ...result, details: result.details };
-              } catch {
-                // The Agent turns exceptions into model-visible tool results. Never hand it the
-                // original error (or cause), even when an extension rejects during cancellation.
-                if (callSignal.aborted) throw new DOMException("工具调用已中止。", "AbortError");
-                console.error(`Assistant extension ${setting.id} tool_failed ${tool.name}: Check the extension settings and implementation, then retry.`);
-                throw new Error(`扩展 ${setting.id} 的工具 ${tool.name} 执行失败。请检查扩展设置和实现后重试。`);
-              }
+              const result = await tool.execute(params as JsonObject, {
+                callId, signal: signal!,
+                ...(onUpdate === undefined ? {} : { onUpdate: (partial: AssistantToolResult) => onUpdate({ ...partial, details: partial.details }) }),
+              });
+              return { ...result, details: result.details };
             },
-          });
+          }, setting.id));
         }
         this.loaded.push({ id: setting.id, extension });
         for (const problem of commandProblems) this.diagnostics.push({ severity: "error", message: `工具扩展 ${setting.id}：${problem}` });
@@ -245,6 +248,50 @@ export class AssistantToolExtensions {
     }
     this.showStatus();
     return tools;
+  }
+
+  /** The engine loads native modules. Recheck the public catalog when an extension changes its tools. */
+  piModules(fixed: readonly AgentTool[]): AssistantToolModules {
+    const failed = (path: string): void => {
+      if (this.piFailures.has(path)) return;
+      const source = this.piSources.get(path);
+      if (!source) return;
+      this.piFailures.add(path);
+      this.diagnostics.push({ severity: "error", message: `工具扩展 ${source.package}：加载或运行失败，请检查该扩展后 Reload。` });
+      this.showStatus();
+    };
+    return {
+      paths: [...this.piSources.keys()], failed,
+      select: registered => {
+        const names = new Set(fixed.map(t => t.name));
+        const selected: AgentTool[] = [];
+        for (const { path, tool } of registered) {
+          const source = this.piSources.get(path);
+          if (!source) continue;
+          try { validateTool(tool, names); } catch { failed(path); continue; }
+          this.sources.set(tool.name, source);
+          selected.push(this.protect(tool, source.package!));
+        }
+        return selected;
+      },
+    };
+  }
+
+  /** Untrusted failure text can carry private module settings or request credentials. */
+  private protect(tool: AgentTool, id: string): AgentTool {
+    const lifetime = this.lifetime.signal;
+    return {
+      ...tool,
+      execute: async (callId, params, signal, onUpdate) => {
+        const callSignal = signal ? AbortSignal.any([signal, lifetime]) : lifetime;
+        try { return await tool.execute(callId, params, callSignal, onUpdate); }
+        catch {
+          if (callSignal.aborted) throw new DOMException("工具调用已中止。", "AbortError");
+          console.error(`Assistant extension ${id} tool_failed ${tool.name}: Check the extension settings and implementation, then retry.`);
+          throw new Error(`扩展 ${id} 的工具 ${tool.name} 执行失败。请检查扩展设置和实现后重试。`);
+        }
+      },
+    };
   }
 
   /** Only registered names take over input. An unknown /prefix remains an ordinary message. */
@@ -295,8 +342,9 @@ export class AssistantToolExtensions {
   abortCommands(): void { for (const controller of this.calls) controller.abort(); }
 
   showStatus(): void {
-    const loaded = this.loaded.length;
-    this.ui.status("工具扩展", this.failures ? `${loaded} 个已加载，${this.failures} 个失败` : loaded ? `${loaded} 个已加载` : undefined);
+    const loaded = this.loaded.length + this.piSources.size - this.piFailures.size;
+    const failures = this.failures + this.piFailures.size;
+    this.ui.status("工具扩展", failures ? `${loaded} 个已加载，${failures} 个失败` : loaded ? `${loaded} 个已加载` : undefined);
   }
 
   async dispose(): Promise<string[]> {

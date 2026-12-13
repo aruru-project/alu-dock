@@ -17,7 +17,6 @@ import { MainMachineState } from "../../src/control/machine-state.js";
 import { MainMachineController } from "../../src/control/machine-transport.js";
 import { MainMachineDockToolsAuthority, MainMachineDockToolsPort } from "../../src/control/main-machine-dock-tools.js";
 import { ProjectTrustCoordinator } from "../../src/control/project-trust.js";
-import { createAssistantInstance } from "../../src/assistant-agent/create-assistant-instance.js";
 import { createPiInstance, resolvePiReopenTarget } from "../../src/pi/create-pi-instance.js";
 import { ModelServiceProcess } from "../../src/model-service/service-process.js";
 import { AssistantServiceProcess } from "../../src/assistant/service-process.js";
@@ -90,18 +89,17 @@ export function nativeTeamHost(root: string, options: NativeTeamOptions) {
         local: () => registry, authority: () => authority,
         mainHostId: async () => (await controller.machines()).find((machine) => machine.kind === "main")!.hostId,
       }) : undefined;
-      const registry: DockRegistry = new DockRegistry(async ({ child, assistant, ...input }) => {
-        const shared = {
+      const registry: DockRegistry = new DockRegistry(async (input) => {
+        const instance = await createPiInstance({
           ...input, agentDir, sessionDir,
-          onWorkerSpawn: (pid: number) => workerPids.push(pid),
+          onWorkerSpawn: (pid) => workerPids.push(pid),
           workerEnvironment: environment,
-          ...(modelService === undefined ? {} : { modelHostPort: modelService }),
-        };
-        // As the installed Host does: a Work opened as the assistant runs her own Agent, every other Pi.
-        const instance = assistant && runningAssistant !== undefined
-          ? await createAssistantInstance({ ...shared, assistantHostPort: { request: (request, source, signal) => runningAssistant.request(request, { ...source, machine: "Main" }, signal) } })
-          : await createPiInstance({ ...shared, ...(child === undefined ? {} : { child }) });
-        const hold = child === undefined ? undefined : team.holdNextChild;
+          modelHostPort: modelService,
+          assistantHostPort: runningAssistant && {
+            request: (request, source, signal) => runningAssistant.request(request, { ...source, machine: "Main" }, signal),
+          },
+        });
+        const hold = input.child === undefined ? undefined : team.holdNextChild;
         team.holdNextChild = undefined;
         await hold?.();
         return instance;

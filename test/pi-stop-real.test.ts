@@ -24,7 +24,7 @@ test("real Protocol stop returns immediately after an idle Pi worker exits (card
       ...input,
       agentDir,
       sessionDir,
-      tools: [],
+      workerConfig: { tools: [] },
       onWorkerSpawn: (pid) => { workerPid = pid; },
     }),
     () => "stop-real-instance",

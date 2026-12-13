@@ -81,7 +81,7 @@ export default function (pi) {
     sessionDir,
     sessionFile,
     projectTrusted: true,
-    tools: [],
+    workerConfig: { tools: [] },
   });
   try {
     const originalFile = instance.snapshot().executor.sessionFile;

@@ -53,7 +53,7 @@ test("real Pi keeps a previous durable recovery when fork-before-first-user defe
     sessionDir,
     sessionFile,
     projectTrusted: true,
-    tools: [],
+    workerConfig: { tools: [] },
   });
   const port = new ScriptedCatalogCommitPort();
   const catalog = new CatalogTransactionCoordinator(port, instance.hostEpoch);
@@ -115,7 +115,7 @@ export default function (pi) {
     sessionDir,
     sessionFile,
     projectTrusted: true,
-    tools: [],
+    workerConfig: { tools: [] },
   });
   try {
     const initial = instance.snapshot();
@@ -242,7 +242,7 @@ test("a saved Pi 0.99 session keeps its conversation, tree and total cost, and s
     sessionDir,
     sessionFile,
     projectTrusted: true,
-    tools: [],
+    workerConfig: { tools: [] },
   });
   try {
     const conversation = ["u1", "a1", "u2", "a2", "a3", "u3", "a4", "t4", "a5", "u4", "a6", "t6", "a7"];

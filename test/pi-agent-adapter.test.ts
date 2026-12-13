@@ -7,7 +7,10 @@ import { crc32 } from "node:zlib";
 import { PUBLISHED_FILE_DETAIL_KEY } from "../src/pi/show-image-result.js";
 import test from "node:test";
 import { Agent } from "@earendil-works/pi-agent-core";
-import { parseConversationFrame, parseConversationHistoryBody, parseConversationContentBody } from "../src/control/protocol.js";
+import {
+  parseConversationContentBody, parseConversationFrame, parseConversationHistoryBody,
+  parseConversationImageBody, parseHistoryEntry, parseSessionTreeResult,
+} from "../src/control/protocol.js";
 import { formatDimensionNote, SessionManager } from "@earendil-works/pi-coding-agent";
 
 import { InstanceEventJournal } from "../src/core/instance-event-journal.js";
@@ -121,10 +124,10 @@ test("#360 attachment context is removed and the send recognised when Pi appends
 
   const manager = SessionManager.inMemory(process.cwd());
   manager.appendMessage(stored);
-  const adapter = await reader(manager);
-  const history = adapter.getHistory().at(-1)!;
+  const session = await reader(manager);
+  const history = (await session.records()).at(-1)!;
   assert.deepEqual(history.content.filter((block) => block.type === "text"), completed.content.filter((block) => block.type === "text"), "reopened history shows the same text as the live one");
-  const tree = adapter.getTree().nodes.find((node) => node.role === "user")!;
+  const tree = (await session.tree()).nodes.find((node) => node.role === "user")!;
   assert.ok(tree.summary.startsWith(plainText), tree.summary);
   assert.doesNotMatch(tree.summary, /alu_dock_attachments_v1/u);
 
@@ -201,7 +204,7 @@ test("Pi live events become canonical conversation frames before crossing the Wo
 // #301/#302: use public Pi persistence and the production adapter read surface;
 // only runtime startup is inert (no provider, extensions, Git watchers or Host).
 async function reader(manager: SessionManager, registry = new TransientFileRegistry()) {
-  return PiAgentAdapter.create({
+  const adapter = await PiAgentAdapter.create({
     runtime: {
       session: { sessionManager: manager, subscribe: () => () => {}, bindExtensions: async () => {} },
       services: { cwd: process.cwd() },
@@ -210,13 +213,34 @@ async function reader(manager: SessionManager, registry = new TransientFileRegis
     attachmentContextKey: ATTACHMENT_CONTEXT_KEY, publishedFiles: registry,
     gitBranchObserverFactory: async () => ({ branch: undefined, dispose() {} }),
   });
+  const envelope = { kind: "request", version: 2, requestId: "read" } as const;
+  const instanceId = "fixture";
+  return {
+    async records() {
+      const records = await adapter.dispatch({ ...envelope, type: "session.history", params: { instanceId, limit: 200 } });
+      assert.ok(Array.isArray(records));
+      return records.map((entry, index) => parseHistoryEntry(entry, `history[${index}]`));
+    },
+    async page(cursor?: string, limit = 50, view?: "references") {
+      return parseConversationHistoryBody(await adapter.dispatch({ ...envelope, type: "conversation.history", params: { instanceId, cursor, limit, view } }));
+    },
+    async content(contentRef: string, cursor?: string, view?: "references") {
+      return parseConversationContentBody(await adapter.dispatch({ ...envelope, type: "conversation.content", params: { instanceId, contentRef, cursor, view } }));
+    },
+    async image(contentRef: string) {
+      return parseConversationImageBody(await adapter.dispatch({ ...envelope, type: "conversation.image", params: { instanceId, contentRef } }));
+    },
+    async tree() {
+      return parseSessionTreeResult(await adapter.dispatch({ ...envelope, type: "session.tree", params: { instanceId } }));
+    },
+  };
 }
 const PNG = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
 
 test("#301 SDK user events retain trusted image identity through live and history projection", async () => {
   const registry = new TransientFileRegistry();
   const manager = SessionManager.inMemory(process.cwd());
-  const adapter = await reader(manager, registry);
+  const session = await reader(manager, registry);
   const attachment = {
     fileId: "223e4567-e89b-42d3-a456-426614174000", name: "photo.png", mediaType: "image/png",
     sizeBytes: 68, sha256: createHash("sha256").update(Buffer.from(PNG, "base64")).digest("hex"), storedAt: "2026-09-18T00:00:00.000Z",
@@ -247,17 +271,17 @@ test("#301 SDK user events retain trusted image identity through live and histor
     const completed = frames.find((frame) => frame.type === "message.completed")!;
     if (completed.type !== "message.completed") throw new Error("missing completion");
     manager.appendMessage(message);
-    const history = adapter.getHistory().at(-1)!;
+    const history = (await session.records()).at(-1)!;
     const images = completed.data.content.filter((block) => block.type === "image");
     assert.equal(images[0]?.fileId, attachment.fileId);
     assert.equal(images[1]?.fileId, undefined, "transformed bytes are not the upload");
     assert.equal(images[2]?.fileId, undefined, "same bytes with a different MIME are not a trusted match");
     assert.deepEqual(completed.data.content, history.content);
     for (const image of images) assert.equal("sha256" in image || "data" in image || "path" in image, false);
-    assert.equal(adapter.getConversationImage(images[0]!.contentRef!).data, PNG);
+    assert.equal((await session.image(images[0]!.contentRef!)).data, PNG);
     assert.doesNotMatch(JSON.stringify(completed), /alu_dock_attachments_v1/u);
-    const descriptor = (await adapter.getConversationHistory(undefined, 50, "references")).entries.at(-1)!;
-    const referenced = await adapter.getConversationContent(descriptor.contentRef, undefined, "references");
+    const descriptor = (await session.page(undefined, 50, "references")).entries.at(-1)!;
+    const referenced = await session.content(descriptor.contentRef, undefined, "references");
     assert.deepEqual(referenced.chunks.filter((block) => block.type === "image_ref").map(({ blockIndex: _index, type: _type, ...image }) => ({ type: "image", ...image })), images);
 
   }
@@ -266,7 +290,7 @@ test("#301 SDK user events retain trusted image identity through live and histor
 test("#301 read image descriptors survive preview trimming and completeness describes the emitted content", async (context) => {
   const manager = SessionManager.inMemory(process.cwd());
   const registry = new TransientFileRegistry();
-  const adapter = await reader(manager, registry);
+  const session = await reader(manager, registry);
   // A valid 2 MiB PNG, using an ancillary tEXt chunk rather than fake image data.
   const base = Buffer.from(PNG, "base64");
   const payload = Buffer.alloc(2 * 1024 * 1024 - base.length - 12, 120);
@@ -310,7 +334,7 @@ test("#301 read image descriptors survive preview trimming and completeness desc
   const shortArgs = assistant({ path: "image.png" });
   const longArgs = assistant({ text: "a".repeat(40_001) });
   const longSummary = manager.branchWithSummary(manager.getLeafId()!, "s".repeat(8_001));
-  const page = parseConversationHistoryBody(await adapter.getConversationHistory());
+  const page = await session.page();
   const item = (id: string) => page.entries.find(({ entry }) => entry.entryId === id)!;
   const descriptor = item(short);
   assert.deepEqual(descriptor.entry.content.map((block) => block.type), ["tool_result", "image", "tool_result"]);
@@ -321,7 +345,7 @@ test("#301 read image descriptors survive preview trimming and completeness desc
   let textCursor: string | undefined;
   let recoveredText = "";
   do {
-    const page = await adapter.getConversationContent(item(base64Text).contentRef, textCursor, "references");
+    const page = await session.content(item(base64Text).contentRef, textCursor, "references");
     recoveredText += page.chunks.map((chunk) => chunk.type === "text" ? chunk.text : "").join("");
     textCursor = page.nextCursor;
   } while (textCursor);
@@ -331,20 +355,20 @@ test("#301 read image descriptors survive preview trimming and completeness desc
   // only false enters conversation.content. Its image renderer needs data,
   // not just a contentRef. Keep that legacy decision path working unchanged.
   const body = descriptor.contentComplete ? undefined
-    : parseConversationContentBody(await adapter.getConversationContent(descriptor.contentRef));
+    : await session.content(descriptor.contentRef);
   assert.ok(body, "the legacy reader must fetch the missing native image bytes");
   assert.equal(body.revision, page.revision);
   assert.deepEqual(body.chunks.map((chunk) => chunk.type), ["tool_result", "image"]);
   assert.equal(body.chunks[0]?.type === "tool_result" && body.chunks[0].text, "first");
   const image = descriptor.entry.content.find((block) => block.type === "image")!;
-  const imageBody = adapter.getConversationImage(image.contentRef!);
+  const imageBody = await session.image(image.contentRef!);
   assert.deepEqual(Buffer.from(imageBody.data, "base64"), png);
   assert.equal(imageBody.sha256, createHash("sha256").update(png).digest("hex"));
   assert.equal(imageBody.sizeBytes, 2_097_152);
   let legacy = body;
   const pages = [body];
   while (!legacy.complete) {
-    legacy = parseConversationContentBody(await adapter.getConversationContent(descriptor.contentRef, legacy.nextCursor));
+    legacy = await session.content(descriptor.contentRef, legacy.nextCursor);
     pages.push(legacy);
   }
   assert.equal(pages.length, 88, "the legacy content API remains lossless with its frozen chunk size");
@@ -356,7 +380,7 @@ test("#301 read image descriptors survive preview trimming and completeness desc
   context.diagnostic("2 MiB PNG: descriptor history=1, image body=1 (2097152 verified bytes); legacy record content=88 requests, exact base64 and revision match");
   // #325: explicit reference reads cannot drag image bytes through mixed-body
   // completion; alternating readers keep the external V2 consumer unchanged.
-  const references = parseConversationHistoryBody(await adapter.getConversationHistory(undefined, 50, "references"));
+  const references = await session.page(undefined, 50, "references");
   const referenceItem = (id: string) => references.entries.find(({ entry }) => entry.entryId === id)!;
   assert.equal(referenceItem(short).contentComplete, true);
   assert.equal(referenceItem(imageOnly).contentComplete, true);
@@ -364,42 +388,42 @@ test("#301 read image descriptors survive preview trimming and completeness desc
   let beyondCursor: string | undefined;
   let beyondImageRef: string | undefined;
   do {
-    const page = await adapter.getConversationContent(referenceItem(beyondPreview).contentRef, beyondCursor, "references");
+    const page = await session.content(referenceItem(beyondPreview).contentRef, beyondCursor, "references");
     for (const chunk of page.chunks) if (chunk.type === "image_ref") beyondImageRef = chunk.contentRef;
     beyondCursor = page.nextCursor;
   } while (beyondCursor);
   assert.ok(beyondImageRef, "full content retains an image beyond the canonical preview's block limit");
-  assert.equal(adapter.getConversationImage(beyondImageRef).data, PNG);
+  assert.equal((await session.image(beyondImageRef)).data, PNG);
 
   assert.deepEqual(referenceItem(short).entry, descriptor.entry);
-  const referenceBody = parseConversationContentBody(await adapter.getConversationContent(descriptor.contentRef, undefined, "references"));
+  const referenceBody = await session.content(descriptor.contentRef, undefined, "references");
   assert.equal(referenceBody.complete, true);
   assert.deepEqual(referenceBody.chunks.map((chunk) => chunk.type), ["tool_result", "image_ref", "tool_result"]);
   assert.deepEqual(referenceBody.chunks[1], { type: "image_ref", blockIndex: 1, mimeType: "image/png", contentRef: image.contentRef });
-  const longPages = [parseConversationContentBody(await adapter.getConversationContent(referenceItem(long).contentRef, undefined, "references"))];
-  while (!longPages.at(-1)!.complete) longPages.push(parseConversationContentBody(await adapter.getConversationContent(referenceItem(long).contentRef, longPages.at(-1)!.nextCursor, "references")));
+  const longPages = [await session.content(referenceItem(long).contentRef, undefined, "references")];
+  while (!longPages.at(-1)!.complete) longPages.push(await session.content(referenceItem(long).contentRef, longPages.at(-1)!.nextCursor, "references"));
   assert.equal(longPages.length, 2);
   const longChunks = longPages.flatMap((page) => page.chunks);
   assert.equal(longChunks.filter((chunk) => chunk.type === "tool_result").map((chunk) => chunk.text).join(""), "x".repeat(40_001) + "after-long-image");
   assert.deepEqual(longChunks.filter((chunk) => chunk.type === "image_ref" || ("offset" in chunk && chunk.offset === 0)).map((chunk) => [chunk.blockIndex, chunk.type]), [[0, "tool_result"], [1, "image_ref"], [2, "tool_result"]]);
   assert.ok(longChunks.every((chunk) => !("data" in chunk)));
-  assert.equal(adapter.getConversationImage(image.contentRef!).data, largeImage);
+  assert.equal((await session.image(image.contentRef!)).data, largeImage);
   // Existing contentRef may address the image itself, not only a whole record.
   // Explicit references must cover this legal target without falling into inline bytes.
-  const directImage = parseConversationContentBody(await adapter.getConversationContent(image.contentRef!, undefined, "references"));
+  const directImage = await session.content(image.contentRef!, undefined, "references");
   assert.deepEqual(directImage, { revision: image.contentRef, contentRef: image.contentRef, complete: true,
     chunks: [{ type: "image_ref", blockIndex: 0, mimeType: "image/png", contentRef: image.contentRef }] });
-  const directLegacyImage = await adapter.getConversationContent(image.contentRef!);
+  const directLegacyImage = await session.content(image.contentRef!);
   assert.equal(directLegacyImage.chunks[0]?.type, "image");
-  await assert.rejects(adapter.getConversationContent(image.contentRef!, directLegacyImage.nextCursor, "references"), AgentConversationCursorError);
-  assert.deepEqual(parseConversationContentBody(await adapter.getConversationContent(descriptor.contentRef)).chunks, body.chunks);
-  const oldAgain = parseConversationHistoryBody(await adapter.getConversationHistory());
+  await assert.rejects(session.content(image.contentRef!, directLegacyImage.nextCursor, "references"), AgentConversationCursorError);
+  assert.deepEqual((await session.content(descriptor.contentRef)).chunks, body.chunks);
+  const oldAgain = await session.page();
   assert.equal(oldAgain.entries.find(({ entry }) => entry.entryId === short)!.contentComplete, false);
   // Continuations must remain bound to the selected wire contract.
-  await assert.rejects(adapter.getConversationContent(referenceItem(long).contentRef, longPages[0]!.nextCursor), AgentConversationCursorError);
-  await assert.rejects(adapter.getConversationContent(descriptor.contentRef, body.nextCursor, "references"), AgentConversationCursorError);
-  const firstReferencePage = await adapter.getConversationHistory(undefined, 1, "references");
-  await assert.rejects(adapter.getConversationHistory(firstReferencePage.nextCursor, 1), AgentConversationCursorError);
+  await assert.rejects(session.content(referenceItem(long).contentRef, longPages[0]!.nextCursor), AgentConversationCursorError);
+  await assert.rejects(session.content(descriptor.contentRef, body.nextCursor, "references"), AgentConversationCursorError);
+  const firstReferencePage = await session.page(undefined, 1, "references");
+  await assert.rejects(session.page(firstReferencePage.nextCursor, 1), AgentConversationCursorError);
   context.diagnostic("#325 2 MiB image: short mixed reference content is complete in descriptor; 40001 text chars + image + suffix complete in 2 pages, image data absent; legacy remains 88 pages");
 
   assert.equal(item(imageOnly).contentComplete, false);
@@ -409,13 +433,13 @@ test("#301 read image descriptors survive preview trimming and completeness desc
   assert.deepEqual(item(publishedId).entry.content.find((block) => block.type === "tool_result")?.publishedFile, published);
   assert.equal(item(shortArgs).contentComplete, true);
   assert.equal(item(longArgs).contentComplete, false);
-  const argsFirst = parseConversationContentBody(await adapter.getConversationContent(item(longArgs).contentRef));
-  const argsLast = parseConversationContentBody(await adapter.getConversationContent(item(longArgs).contentRef, argsFirst.nextCursor));
+  const argsFirst = await session.content(item(longArgs).contentRef);
+  const argsLast = await session.content(item(longArgs).contentRef, argsFirst.nextCursor);
   assert.equal(argsLast.complete, true);
   const argumentsJson = [...argsFirst.chunks, ...argsLast.chunks].map((value) => value.type === "tool_call" ? value.argumentsJson : "").join("");
   assert.deepEqual(JSON.parse(argumentsJson), { text: "a".repeat(40_001) });
   assert.equal(item(longSummary).contentComplete, false);
-  const summaryBody = await adapter.getConversationContent(item(longSummary).contentRef);
+  const summaryBody = await session.content(item(longSummary).contentRef);
   assert.equal(summaryBody.complete, true);
   assert.equal(summaryBody.chunks[0]?.type === "text" && summaryBody.chunks[0].text, "s".repeat(8_001));
   assert.equal(item(long).contentComplete, false);
@@ -424,9 +448,10 @@ test("#301 read image descriptors survive preview trimming and completeness desc
   assert.equal(item(summary).contentComplete, true);
   assert.equal(item(metadata).contentComplete, true);
   assert.equal(item(metadata).totalBlocks, 0);
-  // Byte slimming is a second preview transform, and must not keep a stale true flag.
-  for (let i = 0; i < 140; i++) add({ role: "user", content: "z".repeat(4_000), timestamp: i + 10 });
-  const slim = parseConversationHistoryBody(await adapter.getConversationHistory(undefined, 200));
+  // Escape characters expand in JSON, so one normal page triggers byte slimming.
+  // It is a second preview transform, and must not keep a stale true flag.
+  for (let i = 0; i < 24; i++) add({ role: "user", content: "\u001b".repeat(4_000), timestamp: i + 10 });
+  const slim = await session.page();
   assert.equal(slim.entries.find(({ entry }) => entry.entryId === short)!.entry.content.some((block) => block.type === "image"), true);
   assert.equal(slim.entries.find(({ entry }) => entry.entryId === imageOnly)!.contentComplete, false, "image bytes still require continuation after page slimming");
   assert.deepEqual(slim.entries.find(({ entry }) => entry.entryId === publishedId)!.entry.content.find((block) => block.type === "tool_result")?.publishedFile, published);
@@ -435,29 +460,29 @@ test("#301 read image descriptors survive preview trimming and completeness desc
 
 test("#302 reading old content and earlier pages survives append but not branch or Session replacement", async () => {
   const manager = SessionManager.inMemory(process.cwd());
-  const adapter = await reader(manager);
+  const session = await reader(manager);
   const firstId = manager.appendMessage({ role: "user", content: "a".repeat(64_001), timestamp: 1 });
   const callId = manager.appendMessage({ role: "assistant", content: [{ type: "toolCall", id: "pending", name: "read", arguments: {} }],
     api: "openai-responses", provider: "fixture", model: "fixture", stopReason: "toolUse", timestamp: 2,
     usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
   });
   manager.appendMessage({ role: "user", content: "tail", timestamp: 2 });
-  const recent = await adapter.getConversationHistory(undefined, 1);
-  const earlier = await adapter.getConversationHistory(recent.nextCursor, 1);
-  const oldest = await adapter.getConversationHistory(earlier.nextCursor, 1);
+  const recent = await session.page(undefined, 1);
+  const earlier = await session.page(recent.nextCursor, 1);
+  const oldest = await session.page(earlier.nextCursor, 1);
   const descriptor = oldest.entries[0]!;
   assert.equal(descriptor.entry.entryId, firstId);
   manager.appendMessage({ role: "user", content: "append before first content request", timestamp: 3 });
-  const chunks = [await adapter.getConversationContent(descriptor.contentRef)];
+  const chunks = [await session.content(descriptor.contentRef)];
   for (let i = 0; i < 2; i++) {
     if (i === 0) manager.appendMessage({ role: "toolResult", toolCallId: "pending", toolName: "read", isError: false,
       content: [{ type: "text", text: "result arrived after the scan began" }], timestamp: 4 });
     else manager.appendMessage({ role: "user", content: `append ${i}`, timestamp: i + 4 });
-    chunks.push(await adapter.getConversationContent(descriptor.contentRef, chunks.at(-1)!.nextCursor));
-    const reread = await adapter.getConversationHistory(recent.nextCursor, 1);
+    chunks.push(await session.content(descriptor.contentRef, chunks.at(-1)!.nextCursor));
+    const reread = await session.page(recent.nextCursor, 1);
     assert.equal(reread.revision, earlier.revision);
     assert.equal(reread.entries[0]!.entry.entryId, callId);
-    assert.equal((await adapter.getConversationHistory(reread.nextCursor, 1)).entries[0]!.entry.entryId, firstId);
+    assert.equal((await session.page(reread.nextCursor, 1)).entries[0]!.entry.entryId, firstId);
   }
   assert.equal(chunks.length, 3);
   assert.ok(chunks.every((chunk) => chunk.revision === earlier.revision));
@@ -465,14 +490,14 @@ test("#302 reading old content and earlier pages survives append but not branch 
   assert.equal(chunks.flatMap((page) => page.chunks).map((chunk) => chunk.type === "text" ? chunk.text : "").join(""), "a".repeat(64_001));
   manager.branch(firstId);
   manager.appendMessage({ role: "user", content: "different branch", timestamp: 10 });
-  await assert.rejects(adapter.getConversationContent(descriptor.contentRef, chunks[0]!.nextCursor), AgentConversationCursorError);
-  await assert.rejects(adapter.getConversationHistory(recent.nextCursor), AgentConversationCursorError);
-  const branch = await adapter.getConversationHistory();
+  await assert.rejects(session.content(descriptor.contentRef, chunks[0]!.nextCursor), AgentConversationCursorError);
+  await assert.rejects(session.page(recent.nextCursor), AgentConversationCursorError);
+  const branch = await session.page();
   assert.notEqual(branch.revision, earlier.revision);
   assert.equal(branch.entries[0]!.contentRef, descriptor.contentRef, "immutable record refs stay opaque and stable");
   manager.newSession();
-  await assert.rejects(adapter.getConversationContent(descriptor.contentRef), AgentConversationCursorError);
-  assert.notEqual((await adapter.getConversationHistory()).revision, branch.revision);
+  await assert.rejects(session.content(descriptor.contentRef), AgentConversationCursorError);
+  assert.notEqual((await session.page()).revision, branch.revision);
 });
 
 // Review P1: a returned descriptor must remain independently readable after
@@ -480,7 +505,7 @@ test("#302 reading old content and earlier pages survives append but not branch 
 test("historical image descriptors directly recover original bytes after other image activity", async () => {
   const manager = SessionManager.inMemory(process.cwd());
   const registry = new TransientFileRegistry();
-  const adapter = await reader(manager, registry);
+  const session = await reader(manager, registry);
   const png = (index: number) => {
     const base = Buffer.from(PNG, "base64");
     const payload = Buffer.from(`probe\0${index}`);
@@ -490,20 +515,20 @@ test("historical image descriptors directly recover original bytes after other i
     return Buffer.concat([base.subarray(0, -12), chunk, base.subarray(-12)]).toString("base64");
   };
   const firstId = manager.appendMessage({ role: "user", content: [{ type: "image", mimeType: "image/png", data: PNG }], timestamp: 1 });
-  const initial = await adapter.getConversationHistory();
+  const initial = await session.page();
   const original = initial.entries[0]!.entry.content.find((block) => block.type === "image")!;
-  assert.equal(adapter.getConversationImage(original.contentRef!).data, PNG);
+  assert.equal((await session.image(original.contentRef!)).data, PNG);
   const activity = (start: number) => {
     for (let i = start; i < start + 1024; i++) projectAgentSessionEvents({ type: "tool_execution_update", toolCallId: "live", toolName: "read",
       partialResult: { content: [{ type: "image", mimeType: "image/png", data: png(i) }] },
     } as never, registry);
   };
   activity(0);
-  const refreshed = await adapter.getConversationHistory();
+  const refreshed = await session.page();
   assert.deepEqual(refreshed.entries[0]!.entry.content[0], original);
-  assert.equal(adapter.getConversationImage(original.contentRef!).data, PNG, "no body prefetch is necessary");
+  assert.equal((await session.image(original.contentRef!)).data, PNG, "no body prefetch is necessary");
   activity(1024);
-  const oldImageApi = await adapter.getConversationContent(original.contentRef!);
+  const oldImageApi = await session.content(original.contentRef!);
   assert.equal(oldImageApi.chunks[0]?.type === "image" && oldImageApi.chunks[0].data, PNG);
 
   manager.appendMessage({ role: "assistant", content: [{ type: "toolCall", id: "many-images", name: "read", arguments: {} }],
@@ -518,14 +543,14 @@ test("historical image descriptors directly recover original bytes after other i
     });
     expected.set(id, data);
   }
-  const page = parseConversationHistoryBody(await adapter.getConversationHistory(undefined, 1));
+  const page = await session.page(undefined, 1);
   assert.equal(page.entries.length, 7, "one accepted semantic page can contain more images than the registry");
   let read = 0;
   let groupRef = "";
   for (const item of page.entries) {
     const images = item.entry.content.filter((block) => block.type === "image");
     for (const [index, image] of images.entries()) {
-      const body = adapter.getConversationImage(image.contentRef!);
+      const body = await session.image(image.contentRef!);
       assert.equal(body.data, expected.get(item.entry.entryId)![index]);
       assert.equal(body.sha256, createHash("sha256").update(Buffer.from(body.data, "base64")).digest("hex"));
       read++; groupRef = image.contentRef!;
@@ -534,20 +559,20 @@ test("historical image descriptors directly recover original bytes after other i
   assert.equal(read, 1140);
   manager.branch(firstId);
   activity(4096);
-  assert.throws(() => adapter.getConversationImage(groupRef), AgentConversationCursorError, "an evicted image cannot be restored from an abandoned branch");
-  assert.equal(adapter.getConversationImage(original.contentRef!).data, PNG);
+  await assert.rejects(session.image(groupRef), AgentConversationCursorError, "an evicted image cannot be restored from an abandoned branch");
+  assert.equal((await session.image(original.contentRef!)).data, PNG);
 });
 
 // Review of card #350: a crowded history page left out a codemode card's calls and nothing could bring them back.
 test("a codemode card whose calls do not fit a crowded history page gets them back when its full content is loaded", async () => {
   const manager = SessionManager.inMemory(process.cwd());
-  const adapter = await reader(manager);
+  const session = await reader(manager);
   const script = manager.appendMessage({ role: "toolResult", toolCallId: "script", toolName: "codemode", isError: false, timestamp: 1,
     content: [{ type: "text", text: "Script completed\nOutput:\nharbor echoed lantern" }],
     nestedCalls: { calls: [{ id: "script/1", name: "mcp__harbor__echo", arguments: { text: "lantern" }, status: "ok", durationMs: 12 }], complete: true } });
   // A Chinese conversation fills one history page past its size budget.
   for (let index = 0; index < 45; index += 1) manager.appendMessage({ role: "user", content: "雪".repeat(4_000), timestamp: index + 2 });
-  const page = parseConversationHistoryBody(await adapter.getConversationHistory(undefined, 50, "references"));
+  const page = await session.page(undefined, 50, "references");
   const preview = page.entries.find(({ entry }) => entry.entryId === script)!;
   const previewResult = preview.entry.content.find((block) => block.type === "tool_result");
   assert.ok(previewResult?.type === "tool_result" && previewResult.nestedCalls === undefined, "the crowded page leaves the calls out");
@@ -556,7 +581,7 @@ test("a codemode card whose calls do not fit a crowded history page gets them ba
   const chunks = [];
   let cursor: string | undefined;
   do {
-    const body = parseConversationContentBody(await adapter.getConversationContent(preview.contentRef, cursor, "references"));
+    const body = await session.content(preview.contentRef, cursor, "references");
     chunks.push(...body.chunks);
     cursor = body.nextCursor;
   } while (cursor);
@@ -571,7 +596,7 @@ test("a codemode card whose calls do not fit a crowded history page gets them ba
 // used by Host and the Worker's descriptor page must both keep the tool group.
 test("long assistant previews keep tool identities and their results in one history page", async () => {
   const manager = SessionManager.inMemory(process.cwd());
-  const adapter = await reader(manager);
+  const session = await reader(manager);
   manager.appendMessage({ role: "assistant", content: [
     ...Array.from({ length: 100 }, () => ({ type: "text" as const, text: "x".repeat(8000) })),
     { type: "toolCall", id: "late-tool", name: "read", arguments: { path: "x".repeat(8000) } },
@@ -579,14 +604,14 @@ test("long assistant previews keep tool identities and their results in one hist
     usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
   });
   manager.appendMessage({ role: "toolResult", toolCallId: "late-tool", toolName: "read", isError: false, timestamp: 2, content: [{ type: "text", text: "tool answer" }] });
-  const canonical = adapter.getHistory();
+  const canonical = await session.records();
   const call = canonical[0]!.content.find((block) => block.type === "tool_call");
   assert.ok(call);
   assert.equal(call.toolCallId, "late-tool");
   assert.deepEqual(call.args, {});
   assert.ok(call.omittedFields?.length);
   const host = new InstanceEventJournal({ hostEpoch: "test", instanceId: "test", initialRuntimeGeneration: 1, initialHistory: canonical });
-  const worker = parseConversationHistoryBody(await adapter.getConversationHistory(undefined, 1));
+  const worker = await session.page(undefined, 1);
   assert.deepEqual(host.historyPage(undefined, 1).entries.map((entry) => entry.source), ["assistant", "tool"]);
   assert.deepEqual(worker.entries.map(({ entry }) => entry.source), ["assistant", "tool"]);
   assert.ok(worker.entries[0]!.entry.content.some((block) => block.type === "tool_call" && block.toolCallId === "late-tool"));

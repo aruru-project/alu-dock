@@ -1,29 +1,16 @@
-import { lstatSync, realpathSync } from "node:fs";
 import { lstat } from "node:fs/promises";
-import { join, relative, resolve } from "node:path";
+import { join, resolve } from "node:path";
 
-import { Agent, type AgentEvent as LoopEvent, type AgentMessage, type AgentTool } from "@earendil-works/pi-agent-core";
+import type { AgentMessage, AgentTool } from "@earendil-works/pi-agent-core";
+import { clampThinkingLevel, getSupportedThinkingLevels, type Api, type ImageContent, type Model, type TextContent } from "@earendil-works/pi-ai";
 import {
-  clampThinkingLevel,
-  cleanupSessionResources,
-  createInitialSystemMessage,
-  getSupportedThinkingLevels,
-  isContextOverflow,
-  isRetryableAssistantError,
-  toToolDeclaration,
-  type Api,
-  type AssistantMessage,
-  type ImageContent,
-  type Model,
-  type TextContent,
-} from "@earendil-works/pi-ai";
-import { estimateContextTokens } from "@earendil-works/pi-ai/utils/estimate";
-import { convertToLlm, createFindTool, createGrepTool, createLsTool, createReadTool, ModelRuntime, SessionManager, SettingsManager, type SessionEntry } from "@earendil-works/pi-coding-agent";
+  AssistantSession, HandoffError, SessionManager, SettingsManager,
+  type AssistantSessionEvent, type ModelRuntime, type SessionEntry,
+} from "@earendil-works/pi-coding-agent";
 
 import {
   AgentCompactionKnownFailureError,
   AgentInvalidDeliveryModeError,
-  AgentModelNotFoundError,
   AgentQueueRejectedBeforeEffectError,
   THINKING_LEVELS,
   type AgentCleanupResult,
@@ -45,12 +32,14 @@ import { MAX_MESSAGE } from "../control/protocol.js";
 import { compareCommandDtos, compareToolDtos, type CommandDto, type DiagnosticDto, type ResourceDto } from "../core/config-projection.js";
 import { isDockMessageText, type WorkMessage } from "../core/dock-tools.js";
 import type { ObservationNotification } from "../core/instance-observation.js";
-import { projectJsonObject, type JsonObject } from "../core/json-value.js";
-import { localMinute } from "../core/local-time.js";
-import { mainModelOwner } from "../model-service/owner.js";
-import { ModelSpeedRuntime } from "../worker/model-speed-runtime.js";
+import { projectJsonObject } from "../core/json-value.js";
+import { localMinute, shortLocalTime } from "../core/local-time.js";
+import type { PiWorkerModels } from "../pi/pi-worker-entry.js";
+import type { AssistantWorkerInit } from "../pi/pi-worker-launch.js";
+import { isDurableSessionFile } from "../pi/pi-session-target.js";
+import type { ModelSpeedRuntime } from "../worker/model-speed-runtime.js";
 import { AgentSkills, bundledDockSkillPath } from "../worker/agent-skills.js";
-import { projectResources, resolveResourceFile } from "../worker/resource-files.js";
+import { projectResources, resolveFileSource } from "../worker/resource-files.js";
 import { configurePiNetwork } from "../pi/configure-pi-network.js";
 import { appendDockAttachmentContext } from "../pi/dock-attachment-context.js";
 import {
@@ -63,7 +52,7 @@ import {
   projectAgentSessionEvents,
   resolveAttachmentImages,
 } from "../pi/pi-conversation.js";
-import { projectPiModelList } from "../pi/pi-model-list.js";
+import { dispatchPiModel, projectPiModelState, type PiModelChoice } from "../pi/pi-model-commands.js";
 import { resolvePiStartingModel } from "../pi/pi-starting-model.js";
 import { TransientFileRegistry } from "../pi/transient-file-registry.js";
 import { dockAttachmentTools } from "../worker/dock-attachment-tools.js";
@@ -73,30 +62,15 @@ import type { WorkRecovery } from "../core/work-progress.js";
 import { DOCK_TOOLS_COMMAND, DOCK_TOOLS_STATUS_KEY, isDockToolsAction, watchNoticeEntry, workMessageEntry, type DescribedModel } from "../worker/dock-tools-client.js";
 import type { WorkerAgent, WorkerHost } from "../worker/worker-shell.js";
 import { herDockTools } from "./dock-tool-text.js";
-import { HANDOFF_STATUS_KEY, Handoff, rewriteWithoutPrompt, type HandoffRecord } from "./handoff.js";
 import { memoryTools } from "./memory-tools.js";
 import { AssistantToolExtensions, type AssistantBuiltinExtensions } from "./tool-extensions.js";
 import { AssistantOpening } from "./opening.js";
 import { SessionRecorder, type AssistantCallPort } from "./recorder.js";
 import { MAX_REMINDER_CHARS, Reminders, reminderTime, type Reminder } from "./reminders.js";
-import { DOCK_NOTE_TYPE, firstLine, renderStatus, STATUS_NOTE_TYPE } from "./status.js";
+import { firstLine, renderStatus } from "./status.js";
 import { WORKS_STATE_TYPE, WorkDesk } from "./works.js";
 
-/** What the Host gives her Worker to start with. */
-export interface AssistantWorkerInit {
-  workRecovery?: WorkRecovery;
-  cwd: string;
-  /** Pi's agent directory: where her conversations are kept and, without Main's model service, the models are read. */
-  agentDir: string;
-  sessionDir?: string;
-  /** The conversation to open again. */
-  sessionFile?: string;
-  initialName?: string;
-  workerConfig?: JsonObject;
-}
-
-/** A reply that failed for a passing reason is asked for again this many times, waiting longer each time. */
-const RETRY_DELAYS_MS = [2_000, 6_000, 15_000];
+const HANDOFF_STATUS_KEY = "滚动整理";
 /** A Work that is stopping waits this long at most for her last words to reach Main. */
 const SHUTDOWN_SYNC_MS = 1_000;
 
@@ -118,9 +92,6 @@ const REMIND_SCHEMA = {
   additionalProperties: false,
 };
 
-/** What an entry her owner had her forget says in her conversation from then on. */
-const FORGOTTEN_NOTE = "（这一条里的事主人让我忘掉了。）";
-
 /** One message the owner (or another Work, through her input) sent while she was replying. */
 interface QueuedInput {
   operationId: string;
@@ -141,25 +112,20 @@ function fitDiagnostic(item: DiagnosticDto): DiagnosticDto {
 
 const NO_OTHER_SESSION = "常驻助手的对话是一条连续的线，不另开会话、不切换或分叉。你可以直接继续说；要载入刚改过的人设和记忆，请用 Reload，重启也会保留这段对话。";
 
-/**
- * The personal assistant's own Agent (card #667). She is not a Pi coding Work: she keeps a
- * conversation in Pi's session format and asks the model through Pi's model runtime and loop, but
- * loads no project context or Pi extensions. She can read files; changing them and running commands
- * belong to the Works she hands tasks to.
- */
-export async function createAssistantAgent(init: AssistantWorkerInit, host: WorkerHost, builtins: AssistantBuiltinExtensions = {}): Promise<WorkerAgent> {
+/** The resident keeps one conversation and loads only the assistant's enabled extensions. */
+export async function createAssistantAgent(
+  init: AssistantWorkerInit,
+  host: WorkerHost,
+  { modelSpeed, createModelRuntime }: PiWorkerModels,
+  builtins: AssistantBuiltinExtensions,
+): Promise<WorkerAgent> {
   const assistant = host.assistant;
   if (!assistant) throw new Error("This Work was not opened as the assistant");
   const cwd = resolve(init.cwd);
   const agentDir = resolve(init.agentDir);
   const settings = SettingsManager.create(cwd, agentDir, { projectTrusted: false });
-  // Her model calls use Pi's proxy and network settings, as every Work's do.
   configurePiNetwork(settings);
-  const modelOwner = host.models ? mainModelOwner(host.models, ({ speedSupport }) => modelSpeed.configure(speedSupport)) : undefined;
-  const modelSpeed = new ModelSpeedRuntime(modelOwner ? () => modelOwner.readConfiguration() : undefined);
-  const models = modelOwner
-    ? await ModelRuntime.create({ owner: modelOwner })
-    : await ModelRuntime.create({ authPath: join(agentDir, "auth.json"), modelsPath: join(agentDir, "models.json") });
+  const models = await createModelRuntime();
   const sessionDir = init.sessionDir === undefined ? undefined : resolve(init.sessionDir);
   const session = init.sessionFile === undefined
     ? SessionManager.create(cwd, sessionDir)
@@ -168,7 +134,7 @@ export async function createAssistantAgent(init: AssistantWorkerInit, host: Work
   const attachmentContextKey = await loadAttachmentContextKey(agentDir);
   const her = new AssistantAgent(cwd, host, { call: assistant }, models, settings, session, attachmentContextKey, builtins, modelSpeed, init.workRecovery);
   await her.chooseStartingModel(init.workerConfig?.model, init.sessionFile === undefined);
-  await her.loadExtensions();
+  await her.loadExtensions("startup");
   her.refreshSkills();
   return her;
 }
@@ -182,39 +148,20 @@ class AssistantAgent implements WorkerAgent {
   private readonly projector: PiConversationProjector;
   private readonly recorder: SessionRecorder;
   private readonly opening: AssistantOpening;
-  private readonly agent: Agent;
-  private tools: Agent["state"]["tools"];
-  private readonly builtInTools: Agent["state"]["tools"];
+  private readonly engine: AssistantSession;
   private readonly extensions: AssistantToolExtensions;
   private readonly skills: AgentSkills;
   private readonly workTools: AgentTool[];
   private model: Model<Api> | undefined;
   private thinkingLevel: ThinkingLevel = "off";
-  /** The reply in progress, retries included; undefined while she is idle. */
-  private running: Promise<void> | undefined;
   private runOperationId: string | undefined;
-  private stopRequested = false;
-  private retryWait: AbortController | undefined;
   private readonly queue: QueuedInput[] = [];
-  /** Work messages and reminders waiting for the loop, never drafts the owner can take back. */
-  private readonly arrivals = new Set<AgentMessage>();
   private readonly desk: WorkDesk;
   private readonly reminders: Reminders;
   private readonly savedState = new Map<string, string>();
-  /** Whether the model's context was built from the conversation yet; until then the session alone holds it. */
-  private contextReady = false;
-  private readonly handoff: Handoff;
   private manualCompacting = false;
   /** What clients are shown of her conversation: from the hand-over record before the latest one on. */
   private readonly shown: RecentConversation;
-  /** The entries Main said were forgotten when it was last asked. */
-  private forgottenSeen = new Set<string>();
-  /** Main's existing global forgetting counter, including memories without a source in this session. */
-  private forgettingRevision: number | undefined;
-  /** She forgot something in the reply in progress. */
-  private forgetting = false;
-  /** What is done to her context between replies; the next reply waits for it. */
-  private settling: Promise<void> = Promise.resolve();
   /** The last entry already counted in `metricsValue`. */
   private countedThrough: string | undefined;
   private metricsValue: AgentSessionMetrics = {
@@ -250,16 +197,6 @@ class AssistantAgent implements WorkerAgent {
     }, models);
     this.conversation = new PiSessionConversation({ attachmentContextKey, publishedFiles: this.publishedFiles });
     this.shown = new RecentConversation(session);
-    this.handoff = new Handoff({
-      branch: () => this.session.getBranch(),
-      contextWindow: () => this.model?.contextWindow ?? 0,
-      settings: async () => (await port.call({ op: "settings_get" })).handoff,
-      status: (text) => { void this.host.call("ui.setStatus", { key: HANDOFF_STATUS_KEY, ...(text === undefined ? {} : { text }) }).catch(() => {}); },
-      complete: (system, prompt, signal) => this.complete(system, prompt, signal),
-      forgotten: () => this.forgottenEntries(),
-      ready: () => { if (this.running === undefined) this.settleSoon(); },
-      tell: (message) => this.tell(message, "warning"),
-    });
     this.projector = new PiConversationProjector(attachmentContextKey);
     const notify = (message: string): void => this.tell(message, "warning");
     this.recorder = new SessionRecorder(port, session, attachmentContextKey, notify);
@@ -273,48 +210,42 @@ class AssistantAgent implements WorkerAgent {
     const worksCheckpoint = this.restoreState(workRecovery);
     if (workRecovery) this.recoveredChildReceipts = this.desk.restoreReceipts(workRecovery, this.workReceipts, worksCheckpoint);
     this.workTools = this.dockTools();
-    this.tools = [
-      createReadTool(cwd), createLsTool(cwd), createFindTool(cwd), createGrepTool(cwd),
-      ...(host.attachments === undefined ? [] : dockAttachmentTools(host.attachments) as AgentTool[]),
-      ...memoryTools({
-        port, session, recorder: this.recorder, models, attachmentContextKey,
-        confirm: async (title, message) => await host.call("ui.confirm", { title, message }, this.agent.signal) === true,
-      }),
-      this.reminderTool(),
-      ...this.workTools,
-    ];
-    this.builtInTools = this.tools;
-    this.agent = new Agent({
-      identity: ASSISTANT_CLIENT_IDENTITY,
-      initialState: { tools: this.tools },
-      streamFn: (model, context, options) => models.streamSimple(model, context, { ...options, onPayload: modelSpeed.wrap(options?.onPayload) }),
-      convertToLlm,
-      steeringMode: "all",
-      followUpMode: "all",
-      sessionId: session.getSessionId(),
-      // Before every request: a conversation grown long gets its hand-over record started. The record
-      // takes its place between replies; only past the point where she cannot go on without one does
-      // she wait for it here and go on from it inside the reply.
-      prepareRequest: async ({ context }, signal) => {
-        const tokens = estimateContextTokens(convertToLlm(context.messages)).tokens;
-        this.handoff.consider(tokens);
-        if (this.handoff.mustWait(tokens)) {
-          // Stop does not wait for the record: the request that follows ends at once.
-          const stopped = new Promise<void>((done) => signal?.addEventListener("abort", () => done(), { once: true }));
-          await Promise.race([this.handoff.require(tokens), stopped]);
-          if (signal?.aborted) return undefined;
-          if (await this.handoff.adopt(record => this.takeOver(record, true))) context = { ...context, messages: [...this.agent.state.messages] };
-        }
-        // Each request (including retries) takes the latest choice; one already in flight is left alone.
-        return { ...(this.model === undefined ? {} : { model: this.model }), thinkingLevel: this.thinkingLevel, context };
+    this.engine = new AssistantSession({
+      sessionManager: session, settingsManager: settings, modelRuntime: models,
+      identity: ASSISTANT_CLIENT_IDENTITY, wrapPayload: hook => modelSpeed.wrap(hook),
+      selection: () => ({ model: this.model, thinkingLevel: this.thinkingLevel }),
+      tools: [
+        ...(host.attachments === undefined ? [] : dockAttachmentTools(host.attachments) as AgentTool[]),
+        ...memoryTools({
+          port, session, recorder: this.recorder, models, attachmentContextKey,
+          confirm: async (title, message) => await host.call("ui.confirm", { title, message }, this.engine.signal) === true,
+        }),
+        this.reminderTool(),
+        ...this.workTools,
+      ],
+      opening: async () => {
+        this.refreshSkills();
+        const { text, changed } = await this.opening.text();
+        return { text: text + this.skills.prompt, changed };
       },
+      refreshOpening: () => this.opening.refresh(),
+      status: reason => this.noteStatus(reason),
+      sync: () => this.recorder.sync(),
+      forgotten: () => port.call({ op: "forgotten", sessionId: session.getSessionId() }),
+      forgottenSince: since => this.forgottenSince(since),
+      handoff: {
+        settings: async () => (await port.call({ op: "settings_get" })).handoff,
+        status: text => { void host.call("ui.setStatus", { key: HANDOFF_STATUS_KEY, ...(text === undefined ? {} : { text }) }).catch(() => {}); },
+        tell: notify,
+        shortLocalTime,
+      },
+      onEvent: event => this.observe(event),
     });
-    this.agent.subscribe((event) => this.observe(event));
   }
 
   get persistedName(): string | undefined { return this.session.getSessionName(); }
 
-  async loadExtensions(): Promise<void> {
+  async loadExtensions(reason: "startup" | "reload"): Promise<void> {
     try {
       let missing = false;
       try { await lstat(join(this.cwd, ASSISTANT_EXTENSIONS_FILE)); }
@@ -330,15 +261,16 @@ class AssistantAgent implements WorkerAgent {
       return;
     }
     // Re-read after the service is ready; only a still-missing file means shipped defaults.
-    this.tools = [...this.builtInTools, ...await this.extensions.load(this.builtInTools, BUILTIN_COMMANDS)];
-    this.agent.state.tools = this.tools;
+    const tools = await this.extensions.load(this.engine.reservedTools, BUILTIN_COMMANDS);
+    const modules = this.extensions.piModules([...this.engine.reservedTools, ...tools]);
+    await this.engine.setExtensionTools(tools, modules, reason);
   }
 
   refreshSkills(): void {
     const changed = this.skills.refresh(this.extensions.skillDeclarations, this.host.attachments === undefined ? [] : [
       { path: bundledDockSkillPath("dock-attachments"), source: { kind: "built-in" } },
     ]);
-    if (changed) this.contextReady = false;
+    if (changed) this.engine.invalidateContext();
   }
 
   /** The same current list authorizes resource.content. Other local context snapshots may join it. */
@@ -354,13 +286,13 @@ class AssistantAgent implements WorkerAgent {
   state(): AgentWorkerState {
     const sessionFile = this.session.getSessionFile();
     // Asked for with every event; a conversation once on disk stays there.
-    this.onDisk ||= sessionFile !== undefined && isOwnRegularFile(sessionFile);
+    this.onDisk ||= sessionFile !== undefined && isDurableSessionFile(sessionFile);
     const durable = this.onDisk;
     return {
       sessionId: this.session.getSessionId(),
       ...(sessionFile === undefined ? {} : { sessionFile }),
       ...(durable ? { durableSessionFile: sessionFile } : {}),
-      isStreaming: this.running !== undefined,
+      isStreaming: this.engine.isStreaming,
       isCompacting: this.manualCompacting,
       modelState: this.modelState(),
       metrics: this.metrics(),
@@ -374,17 +306,15 @@ class AssistantAgent implements WorkerAgent {
       case "command.abort": await this.abort(); return null;
       case "command.abort_restore_queue": { const cleared = this.clearQueue(); await this.abort(); return cleared; }
       case "queue.dequeue": return this.clearQueue();
-      case "model.list": {
+      case "model.list": case "model.set": case "thinking.set": {
         // Models and sign-ins changed on Main since the last look count from this one.
-        await this.models.refresh({ allowNetwork: false }).catch(() => {});
-        return { ...projectPiModelList(await this.models.getAvailable(), model => this.modelSpeed.supported(model)), availableThinkingLevels: this.modelState().availableThinkingLevels };
+        if (request.type === "model.list") await this.models.refresh({ allowNetwork: false }).catch(() => {});
+        return dispatchPiModel(request, {
+          models: this.models, speed: this.modelSpeed,
+          current: () => this.modelState(),
+          apply: choice => this.applyModelChoice(choice),
+        });
       }
-      case "model.set": return this.selectModel(request.params.provider, request.params.modelId);
-      case "thinking.set": return this.selectThinkingLevel(request.params.level);
-      case "session.history": return this.conversation.entries(this.shown);
-      case "conversation.history": return this.conversation.history(this.shown, request.params.cursor, request.params.limit, request.params.view);
-      case "conversation.content": return this.conversation.content(this.shown, request.params.contentRef, request.params.cursor, request.params.view);
-      case "conversation.image": return this.conversation.image(this.shown, request.params.contentRef);
       case "session.name": {
         this.session.appendSessionInfo(request.params.name);
         const name = this.session.getSessionName();
@@ -393,24 +323,20 @@ class AssistantAgent implements WorkerAgent {
       }
       // Tools can be inspected, not individually switched. The Dock switch keeps its own meaning.
       case "tool.list": {
-        const tools = this.tools.map((tool) => ({
+        const tools = this.engine.tools.map((tool) => ({
           name: tool.name, description: tool.description,
           active: this.host.dockToolsEnabled() || !this.workTools.includes(tool),
           source: this.extensions.sources.get(tool.name) ?? { kind: "built-in" as const }, parameterSchema: projectJsonObject(tool.parameters).value,
         })).sort(compareToolDtos);
         return { tools, total: tools.length, truncated: false };
       }
-      case "settings.get":
-        this.modelSpeed.refresh();
-        return [this.modelSpeed.setting(this.model)];
+      case "settings.get": return [this.modelSpeed.setting(this.model)];
       case "settings.update":
         if (request.params.update.key !== "modelSpeed") throw this.notHers("助手在这里可以调整模型速度；其他设置请到助手设置中修改。");
-        this.modelSpeed.refresh();
-        this.modelSpeed.update(request.params.update.value);
-        return this.modelSpeed.setting(this.model);
+        return this.modelSpeed.setting(this.model, request.params.update);
       case "resource.get": {
         const diagnostics: DiagnosticDto[] = [...this.skills.diagnostics, ...this.extensions.diagnostics];
-        const problem = this.handoff.problem;
+        const problem = this.engine.handoff.problem;
         if (problem !== undefined) diagnostics.push({ severity: "warning", message: problem });
         return projectResources(this.getDocumentResources(), diagnostics.map(fitDiagnostic));
       }
@@ -436,6 +362,7 @@ class AssistantAgent implements WorkerAgent {
       case "command.content": case "command.complete":
         throw this.notHers("助手没有可以在这里调整的设置。要刷新人设和记忆，请用 Reload。");
     }
+    return this.conversation.read(request, () => this.shown);
   }
 
   /**
@@ -444,20 +371,16 @@ class AssistantAgent implements WorkerAgent {
    * starts over.
    */
   private async reload(operationId: string): Promise<{ cancelled: boolean }> {
-    if (this.running !== undefined) {
+    if (this.engine.isStreaming) {
       this.tell("她正在回复，等这一轮结束再 Reload。");
       return { cancelled: true };
     }
     // Nothing of hers is on its way to Main when the Host starts counting from the reloaded conversation.
     await this.recorder.sync();
-    // A record being written asks the model through the Host; the reloaded conversation writes its own.
-    this.handoff.discard();
-    this.opening.refresh();
+    await this.engine.reload();
     await this.models.refresh({ allowNetwork: false });
-    await this.loadExtensions();
+    await this.loadExtensions("reload");
     this.refreshSkills();
-    await this.dropForgotten().catch(() => {});
-    this.contextReady = false;
     const sessionFile = this.session.getSessionFile();
     const name = this.session.getSessionName();
     this.publish({
@@ -485,7 +408,7 @@ class AssistantAgent implements WorkerAgent {
   /** Session replacement clears client status; restore all of her current facts together. */
   private showStatus(): void {
     this.showDockTools();
-    void this.handoff.refresh();
+    void this.engine.handoff.refresh();
     this.extensions.showStatus();
   }
 
@@ -516,12 +439,8 @@ class AssistantAgent implements WorkerAgent {
         this.reminders.start();
         return null;
       }
-      case "wait_for_idle": await this.running; return null;
-      case "resolve_file_source": {
-        if (control.kind !== "published") return resolveResourceFile(this.getDocumentResources(), control.ref);
-        const { dto: file, source } = this.publishedFiles.resolve(control.ref);
-        return { kind: "published", file, source };
-      }
+      case "wait_for_idle": await this.engine.waitForIdle(); return null;
+      case "resolve_file_source": return resolveFileSource(control, this.publishedFiles, () => this.getDocumentResources());
       case "resolve_session_target": throw this.notHers(NO_OTHER_SESSION);
       // What she and her owner said stays with her; a Work she hands something to gets it in the task.
       case "branch_for_child": throw new Error("The assistant's conversation is not copied to other Works. Put what the Work needs into its task.");
@@ -537,8 +456,8 @@ class AssistantAgent implements WorkerAgent {
       const cleanupErrors: string[] = [];
       this.unsubscribeSpeedSupport();
       this.reminders.stop();
-      this.handoff.stop();
-      try { await this.abort(); } catch (error) { cleanupErrors.push(`abort: ${error instanceof Error ? error.message : String(error)}`); }
+      this.extensions.abortCommands();
+      try { await this.engine.dispose(); } catch (error) { cleanupErrors.push(`abort: ${error instanceof Error ? error.message : String(error)}`); }
       cleanupErrors.push(...await this.extensions.dispose());
       // Her last words reach Main now when they can; otherwise the next time this conversation opens.
       await Promise.race([this.recorder.sync(), new Promise((done) => setTimeout(done, SHUTDOWN_SYNC_MS).unref())]);
@@ -567,7 +486,7 @@ class AssistantAgent implements WorkerAgent {
       }
       preflight({ success: true, inputKind: "extension_command", delivery: "prompt", custody: "runtime" });
       if (builtin?.name === DOCK_TOOLS_COMMAND) await this.switchDockTools(input![2]?.trim() || "status", operationId);
-      else if (builtin?.name === "retry-handoff") this.tell(await this.handoff.retryNow(estimateContextTokens(convertToLlm(this.agent.state.messages)).tokens), "info", operationId);
+      else if (builtin?.name === "retry-handoff") this.tell(await this.engine.retryHandoff(), "info", operationId);
       else await this.extensions.executeCommand(command!.name, command!.args, operationId);
       return null;
     }
@@ -576,7 +495,7 @@ class AssistantAgent implements WorkerAgent {
       throw this.notHers("这个 Work 还没有可用的模型，所以这句话没有发出去。请先在模型列表里选一个，再发一遍。");
     }
     const attachments = context !== undefined && context.type !== "session_switch" ? context.attachments : undefined;
-    const busy = context?.type === "defer_to_host" || this.running !== undefined;
+    const busy = context?.type === "defer_to_host" || this.engine.isStreaming;
     const delivery = requested === "auto" ? (busy ? "steer" : "prompt") : requested === "followUp" && !busy ? "prompt" : requested;
     const handedOver = context?.type === "force_queue" || context?.type === "host_queue";
     if (!handedOver && ((busy && delivery === "prompt") || (!busy && delivery !== "prompt"))) {
@@ -606,7 +525,7 @@ class AssistantAgent implements WorkerAgent {
     const userMessage: AgentMessage = { role: "user", content, timestamp: Date.now() };
     // Decided only now, after the files were read: a reply can end while they are being read.
     // A reply that began meanwhile takes this message at its next step; one that ended lets it start the next.
-    const actual = this.running === undefined ? "prompt" : delivery === "prompt" ? "steer" : delivery;
+    const actual = !this.engine.isStreaming ? "prompt" : delivery === "prompt" ? "steer" : delivery;
     this.projector.trackInput({
       operationId, text: message, runtimeText: modelText, delivery: actual, fromQueue: handedOver || actual !== "prompt",
       ...(images === undefined ? {} : { images }), ...(attachments === undefined ? {} : { attachments }),
@@ -614,11 +533,12 @@ class AssistantAgent implements WorkerAgent {
     preflight({ success: true, inputKind: "prompt", delivery: actual, custody: "runtime" });
     if (actual !== "prompt") {
       this.queue.push({ operationId, delivery: actual, text: modelText });
-      if (actual === "steer") this.agent.steer(userMessage); else this.agent.followUp(userMessage);
+      this.engine.enqueue(userMessage, actual);
       this.publishQueue();
       return null;
     }
-    await this.reply(operationId, [userMessage], isDockMessageText(message) ? "别的 Work 发来的消息" : "主人的消息");
+    this.runOperationId = operationId;
+    await this.engine.prompt([userMessage], isDockMessageText(message) ? "别的 Work 发来的消息" : "主人的消息");
     return null;
   }
 
@@ -652,10 +572,7 @@ class AssistantAgent implements WorkerAgent {
    */
   private arrive(entry: { customType: string; content: string; display: boolean; details?: unknown }, wokenBy: string): void {
     const message = customMessage(entry.customType, entry.content, entry.display, entry.details);
-    if (this.running !== undefined) { this.arrivals.add(message); this.agent.steer(message); return; }
-    if (this.model !== undefined) { void this.reply(undefined, [message], wokenBy); return; }
-    this.observe({ type: "message_start", message });
-    this.observe({ type: "message_end", message });
+    this.engine.arrive(message, wokenBy);
   }
 
   // ---- Her tools beyond memory ------------------------------------------------------------------
@@ -740,16 +657,7 @@ class AssistantAgent implements WorkerAgent {
       followUp: this.queue.filter((item) => item.delivery === "followUp").map((item) => item.text),
     };
     this.queue.length = 0;
-    this.agent.clearAllQueues();
-    // Taking back drafts must not discard Work results or due reminders. Keep them in the session,
-    // not in a new steering queue: abort_restore_queue must leave her stopped, not wake her again.
-    if (this.arrivals.size > 0) {
-      this.contextReady = false;
-      for (const message of this.arrivals) {
-        this.observe({ type: "message_start", message });
-        this.observe({ type: "message_end", message });
-      }
-    }
+    this.engine.clearQueue();
     this.projector.clearQueuedInputs(cleared);
     this.publishQueue();
     return cleared;
@@ -764,137 +672,7 @@ class AssistantAgent implements WorkerAgent {
 
   private async abort(): Promise<void> {
     this.extensions.abortCommands();
-    this.handoff.abortManual();
-    if (this.running === undefined) return;
-    this.stopRequested = true;
-    this.retryWait?.abort();
-    this.agent.abort();
-    await this.running;
-  }
-
-  // ---- One reply ----------------------------------------------------------------------------
-
-  /**
-   * Runs her loop for these messages until she has nothing more to say. A reply that failed for a
-   * passing reason is asked for again, and what was sent while she replied starts the next reply,
-   * also after a stop, as in Pi.
-   */
-  private reply(operationId: string | undefined, messages: AgentMessage[], wokenBy: string): Promise<void> {
-    if (this.running !== undefined) throw new Error("The assistant is already replying");
-    this.runOperationId = operationId;
-    this.stopRequested = false;
-    const run = (async () => {
-      const model = this.model;
-      if (model === undefined) return;
-      await this.settling;
-      void this.recorder.sync();
-      // What her owner had her forget anywhere since her last reply leaves what the model is given.
-      await this.dropForgotten().catch(() => {});
-      await this.leadWithOpening();
-      await this.noteStatus(wokenBy).catch(() => {});
-      if (this.stopRequested) {
-        // Stopped before the model was asked: what started the reply stays in the conversation, unanswered.
-        this.publish({ type: "agent_start", ...(operationId === undefined ? {} : { operationId }) });
-        for (const message of messages) {
-          this.observe({ type: "message_start", message });
-          this.observe({ type: "message_end", message });
-        }
-        this.agent.state.messages = [...this.agent.state.messages, ...messages];
-        return;
-      }
-      this.agent.state.model = model;
-      this.agent.state.thinkingLevel = clampThinkingLevel(model, this.thinkingLevel);
-      await this.agent.prompt(messages);
-      let attempt = 0;
-      for (;;) {
-        const last = this.lastAssistantMessage();
-        if (last !== undefined && !this.stopRequested && attempt < RETRY_DELAYS_MS.length && this.passingFailure(last, this.models.getModel(last.provider, last.model) ?? model)) {
-          const delayMs = RETRY_DELAYS_MS[attempt]!;
-          attempt += 1;
-          this.publish({ type: "auto_retry_start", attempt, maxAttempts: RETRY_DELAYS_MS.length, delayMs, errorMessage: last.errorMessage ?? "Unknown error" });
-          // The failed attempt stays in the conversation and leaves what the model is given.
-          this.leaveOutOfContext(last);
-          if (await this.waitBeforeRetry(delayMs)) { await this.agent.continue(); continue; }
-          this.publish({ type: "auto_retry_end", success: false, attempt, finalError: "Retry cancelled" });
-          attempt = 0;
-        } else if (attempt > 0) {
-          const failed = last?.stopReason === "error";
-          this.publish({ type: "auto_retry_end", success: !failed, attempt, ...(failed && last.errorMessage !== undefined ? { finalError: last.errorMessage } : {}) });
-          attempt = 0;
-        }
-        if (!this.agent.hasQueuedMessages()) break;
-        this.stopRequested = false;
-        await this.agent.continue();
-      }
-    })().catch((error: unknown) => error instanceof Error ? error.message : String(error)).then((failure) => {
-      const settledOperationId = this.runOperationId;
-      const aborted = this.stopRequested;
-      this.running = undefined;
-      this.runOperationId = undefined;
-      this.stopRequested = false;
-      for (const event of this.projector.project({
-        type: "agent_settled",
-        ...(settledOperationId === undefined ? {} : { operationId: settledOperationId }),
-        ...(aborted ? { aborted: true } : {}),
-      })) {
-        this.publish(typeof failure === "string" ? { ...event, stopReason: "error", error: failure } : event);
-      }
-      this.publish(this.checkpoint());
-      this.settleSoon();
-    });
-    this.running = run;
-    return run;
-  }
-
-  private settleSoon(): void {
-    this.settling = this.settling.then(() => this.settleContext()).catch(() => {});
-  }
-
-  /**
-   * Between replies: her words reach Main, what she just forgot leaves what the model is given, and
-   * a hand-over record that is ready takes its place, or one is started when the conversation is long.
-   */
-  private async settleContext(): Promise<void> {
-    if (this.forgetting) {
-      this.forgetting = false;
-      // Main hides the exchange she was asked in once it has it; then what is hidden leaves her context.
-      await this.recorder.sync();
-      // The record under way may tell what she just forgot: it is written again from what is left.
-      this.handoff.discard();
-      await this.dropForgotten();
-    } else void this.recorder.sync();
-    if (this.running !== undefined) return;
-    const adoption = this.handoff.adopt(record => this.takeOver(record));
-    if (adoption !== undefined) await adoption;
-    else if (this.contextReady) this.handoff.consider(estimateContextTokens(convertToLlm(this.agent.state.messages)).tokens);
-  }
-
-  /**
-   * Puts a finished hand-over record in place of the conversation before it, loads her persona and
-   * memories anew (the model's cached prefix is lost at this point anyway) and rebuilds what the
-   * model is given. False when the record was thrown away instead.
-   */
-  private async takeOver(record: HandoffRecord, insideReply = false): Promise<boolean> {
-    const forgotten = await this.forgottenEntries();
-    const branch = this.session.getBranch();
-    const keptFrom = branch.findIndex((entry) => entry.id === record.firstKeptEntryId);
-    const kept = new Set(branch.slice(Math.max(0, keptFrom)).map((entry) => entry.id));
-    // Something forgotten since writing began lies in what the record tells: it is written again.
-    // What is forgotten leaves her context between replies, never under a reply in progress.
-    if (keptFrom < 0 || forgotten?.some((id) => !record.forgottenAtStart.has(id) && !kept.has(id))) {
-      if (!insideReply) await this.dropForgotten(forgotten);
-      return false;
-    }
-    if (!this.handoff.beginCommit(record)) return false;
-    this.session.appendCompaction(record.summary, record.firstKeptEntryId, record.tokensBefore);
-    cleanupSessionResources(this.session.getSessionId());
-    if (!insideReply) await this.dropForgotten(forgotten);
-    this.opening.refresh();
-    this.contextReady = false;
-    await this.leadWithOpening();
-    this.publish(this.checkpoint());
-    void this.recorder.sync();
-    return true;
+    await this.engine.abort();
   }
 
   private async compact(operationId: string, customInstructions?: string) {
@@ -903,11 +681,12 @@ class AssistantAgent implements WorkerAgent {
     let errorMessage: string | undefined;
     let aborted = false;
     try {
-      const record = await this.handoff.compact(customInstructions);
+      const record = await this.engine.handoff.compact(customInstructions);
       return { summary: boundedString(record.summary, MAX_TEXT_CHARS, ""), firstKeptEntryId: record.firstKeptEntryId, tokensBefore: record.tokensBefore };
     } catch (error) {
       errorMessage = error instanceof Error ? error.message : String(error);
-      aborted = error instanceof AgentCompactionKnownFailureError && error.reason === "cancelled";
+      aborted = error instanceof HandoffError && error.reason === "cancelled";
+      if (error instanceof HandoffError) throw new AgentCompactionKnownFailureError(error.reason, error.message);
       throw error;
     } finally {
       this.manualCompacting = false;
@@ -916,112 +695,14 @@ class AssistantAgent implements WorkerAgent {
     }
   }
 
-  /** One request to her model outside the conversation. */
-  private async complete(system: string, prompt: string, signal: AbortSignal): Promise<string> {
-    const model = this.model;
-    if (model === undefined) throw new Error("没有可用的模型");
-    const reply = await this.models.completeSimple(model, { systemPrompt: system, messages: [{ role: "user", content: prompt, timestamp: Date.now() }] },
-      { signal, identity: ASSISTANT_CLIENT_IDENTITY, onPayload: this.modelSpeed.wrap() });
-    if (reply.stopReason === "error" || reply.stopReason === "aborted") throw new Error(reply.errorMessage ?? "模型没有回答");
-    if (reply.stopReason === "length") throw new Error("模型的回答被截断了");
-    return reply.content.flatMap((block) => block.type === "text" ? [block.text] : []).join("");
-  }
-
-  // ---- Forgetting ---------------------------------------------------------------------------------
-
-  /** The entries of this conversation her owner had her forget, or undefined when Main does not answer. */
-  private async forgottenEntries(): Promise<string[] | undefined> {
-    try {
-      const result = await this.port.call({ op: "forgotten", sessionId: this.session.getSessionId() });
-      if (this.forgettingRevision !== undefined && result.revision !== this.forgettingRevision) {
-        // The opening can contain a resident memory or timeline line from another conversation.
-        // Forgetting in the UI and forgetting through a tool must both evict that cached text.
-        this.opening.refresh();
-        this.contextReady = false;
-        this.handoff.discard();
-      }
-      this.forgettingRevision = result.revision;
-      return result.entryIds;
-    } catch {
-      return undefined;
+  private async forgottenSince(since: number): Promise<string[]> {
+    let page = await this.port.call({ op: "memory_list", state: "forgotten", limit: 50 });
+    const memories = [...page.memories];
+    while (page.nextCursor !== undefined) {
+      page = await this.port.call({ op: "memory_list", state: "forgotten", limit: 50, cursor: page.nextCursor });
+      memories.push(...page.memories);
     }
-  }
-
-  /**
-   * What Main hides because her owner had her forget it also leaves what the model is given: each
-   * such entry still in front of her says only that it was forgotten, and a hand-over record written
-   * before the forgetting is rewritten without it. The conversation file keeps what was said.
-   */
-  private async dropForgotten(known?: string[]): Promise<void> {
-    const forgotten = known ?? await this.forgottenEntries();
-    if (forgotten === undefined || forgotten.every((id) => this.forgottenSeen.has(id))) return;
-    const hidden = new Set(forgotten);
-    const branch = this.session.getBranch();
-    const edited = new Set(branch.flatMap((entry) => entry.type === "context_edit" ? [entry.targetId] : []));
-    let changed = false;
-    // Main keeps no results of her own memory tools, yet they repeat what was remembered: the results
-    // of a forgotten message's calls go with it.
-    const forgottenCalls = new Set<string>();
-    for (const entry of this.session.buildContextEntries()) {
-      const message = entry.type === "message" ? entry.message : undefined;
-      const forgottenResult = message?.role === "toolResult" && forgottenCalls.has(message.toolCallId);
-      if (message?.role === "assistant" && hidden.has(entry.id)) for (const block of message.content) if (block.type === "toolCall") forgottenCalls.add(block.id);
-      if ((!hidden.has(entry.id) && !forgottenResult) || edited.has(entry.id)) continue;
-      if (entry.type === "custom_message" || message?.role === "user") this.session.appendContextEdit(entry.id, { content: FORGOTTEN_NOTE });
-      else if (message?.role === "toolResult") this.session.appendContextEdit(entry.id, { content: [{ type: "text", text: FORGOTTEN_NOTE }] });
-      else if (message?.role === "assistant") {
-        // Her calls keep their place, so their results still belong to something; what they carried goes.
-        const calls = message.content.flatMap((block) => block.type === "toolCall" ? [{ ...block, arguments: {} }] : []);
-        this.session.appendContextEdit(entry.id, { content: [{ type: "text", text: FORGOTTEN_NOTE }, ...calls] });
-      } else continue;
-      changed = true;
-    }
-    const rewrite = await this.rewriteRecord(hidden);
-    if (rewrite === "rewritten") changed = true;
-    if (rewrite !== "failed") this.forgottenSeen = hidden;
-    if (!changed) return;
-    this.contextReady = false;
-    this.publish(this.checkpoint());
-  }
-
-  /** The hand-over record in use, when it was written before something in this conversation was forgotten, is rewritten without it. */
-  private async rewriteRecord(hidden: ReadonlySet<string>): Promise<"rewritten" | "unneeded" | "failed"> {
-    const record = this.session.buildContextEntries()[0];
-    if (record?.type !== "compaction" || !hidden.has(record.id)) return "unneeded";
-    try {
-      const since = Date.parse(record.timestamp);
-      let page = await this.port.call({ op: "memory_list", state: "forgotten", limit: 50 });
-      const memories = [...page.memories];
-      while (page.nextCursor !== undefined) {
-        page = await this.port.call({ op: "memory_list", state: "forgotten", limit: 50, cursor: page.nextCursor });
-        memories.push(...page.memories);
-      }
-      const texts = memories.filter((memory) => Date.parse(memory.updatedAt) > since).map((memory) => memory.text);
-      if (texts.length === 0) return "unneeded";
-      const { system, prompt } = rewriteWithoutPrompt(record.summary, texts);
-      const rewritten = (await this.complete(system, prompt, new AbortController().signal)).trim();
-      if (rewritten.length === 0) return "failed";
-      this.session.appendCompaction(rewritten, record.firstKeptEntryId, record.tokensBefore);
-      cleanupSessionResources(this.session.getSessionId());
-      return "rewritten";
-    } catch {
-      return "failed";
-    }
-  }
-
-  /** Her opening leads what the model is given; the conversation follows as the session holds it. */
-  private async leadWithOpening(): Promise<void> {
-    // A new reply sees new manuals without a prerequisite Reload or a file watcher. Unchanged
-    // metadata keeps the same leading context; full manuals enter only through the read tool.
-    this.refreshSkills();
-    const { text, changed } = await this.opening.text();
-    if (!changed && this.contextReady) return;
-    const opening = createInitialSystemMessage(text + this.skills.prompt, this.tools.map(toToolDeclaration));
-    // Older sessions keep Dock's retired step-limit instructions on disk, not in new model requests.
-    const conversation = this.session.buildSessionContext().messages.filter((message) =>
-      message.role !== "system" && !(message.role === "custom" && message.customType === DOCK_NOTE_TYPE));
-    this.agent.state.messages = opening === undefined ? conversation : [opening, ...conversation];
-    this.contextReady = true;
+    return memories.filter(memory => Date.parse(memory.updatedAt) > since).map(memory => memory.text);
   }
 
   /**
@@ -1029,53 +710,36 @@ class AssistantAgent implements WorkerAgent {
    * what the Works she handed things to are doing. It is saved with the conversation, hidden from
    * clients, and stays where it was written so the model's cached prefix does not change.
    */
-  private async noteStatus(wokenBy: string): Promise<void> {
+  private async noteStatus(wokenBy: string): Promise<string> {
     const lost = this.desk.takeLost();
-    const text = [
+    return [
       renderStatus({
         now: new Date(), wokenBy, dockTools: this.host.dockToolsEnabled(), works: this.host.dockToolsEnabled() ? await this.desk.list() : [], selfId: this.host.identity.instanceId,
         notes: this.desk.notes, followed: this.desk.following, reminders: this.reminders.list(),
       }),
       ...(lost.length === 0 ? [] : [`这个 Work 重新打开过，下面这些你派出去的子 Work 已经不在了，它们没交的结果不会再来：${lost.map((name) => `「${name}」`).join("、")}。有事叫醒你时再跟主人说，需要的话重新派。`]),
     ].join("\n");
-    this.session.appendCustomMessageEntry(STATUS_NOTE_TYPE, text, false);
-    this.agent.state.messages = [...this.agent.state.messages, customMessage(STATUS_NOTE_TYPE, text, false)];
   }
 
-  private lastAssistantMessage(): AssistantMessage | undefined {
-    const last = this.agent.state.messages.at(-1);
-    return last?.role === "assistant" ? last : undefined;
-  }
-
-  private passingFailure(message: AssistantMessage, model: Model<Api>): boolean {
-    return !isContextOverflow(message, model.contextWindow) && isRetryableAssistantError(message);
-  }
-
-  private leaveOutOfContext(failed: AssistantMessage): void {
-    const messages = this.agent.state.messages;
-    if (messages.at(-1) === failed) this.agent.state.messages = messages.slice(0, -1);
-    const entry = this.session.getLeafEntry();
-    if (entry?.type === "message" && entry.message.role === "assistant" && entry.message.stopReason === "error") this.session.appendContextEdit(entry.id, null);
-  }
-
-  private waitBeforeRetry(delayMs: number): Promise<boolean> {
-    const wait = new AbortController();
-    this.retryWait = wait;
-    return new Promise<boolean>((done) => {
-      const timer = setTimeout(() => done(true), delayMs);
-      wait.signal.addEventListener("abort", () => { clearTimeout(timer); done(false); }, { once: true });
-    }).finally(() => { if (this.retryWait === wait) this.retryWait = undefined; });
-  }
-
-  // ---- What her loop does, as the Host and Main see it -----------------------------------------
-
-  private observe(event: LoopEvent): void {
-    if (event.type === "tool_execution_start" && event.toolName === "assistant_memory" && (event.args as { action?: unknown } | undefined)?.action === "forget") this.forgetting = true;
-    if (event.type === "message_end") {
-      this.arrivals.delete(event.message);
-      this.keep(event.message);
+  private observe(event: AssistantSessionEvent): void {
+    if (event.type === "context_changed") return this.publish(this.checkpoint());
+    if (event.type === "auto_retry_start" || event.type === "auto_retry_end") return this.publish(event);
+    if (event.type === "agent_settled") {
+      const operationId = this.runOperationId;
+      this.runOperationId = undefined;
+      for (const item of this.projector.project({
+        type: "agent_settled", ...(operationId === undefined ? {} : { operationId }), ...(event.aborted ? { aborted: true } : {}),
+      })) {
+        this.publish(event.error === undefined ? item : { ...item, stopReason: "error", error: event.error });
+      }
+      this.publish(this.checkpoint());
+      return;
     }
-    const projected = projectAgentSessionEvents(event as never, this.publishedFiles).map((item) => {
+    if (event.type === "tool_execution_start" && event.toolName === "assistant_memory" && event.args?.action === "forget") {
+      this.engine.memoryChanged();
+    }
+    const source = event.type === "agent_end" ? { ...event, willRetry: false } : event;
+    const projected = projectAgentSessionEvents(source, this.publishedFiles).map((item) => {
       if (item.type !== "agent_start") return item;
       // The reply belongs to the message that starts it: the one sent, or the first that waited.
       this.runOperationId = this.projector.nextInputOperationId() ?? this.runOperationId;
@@ -1087,16 +751,6 @@ class AssistantAgent implements WorkerAgent {
     }
     // A Work's message or a reminder shows in clients as soon as it is in the conversation.
     if (event.type === "message_end" && event.message.role === "custom") this.publish(this.checkpoint());
-  }
-
-  /** Every message of the conversation is saved as it completes; prompt and tool changes are not conversation. */
-  private keep(message: AgentMessage): void {
-    if (message.role === "system") return;
-    if (message.role === "custom") {
-      this.session.appendCustomMessageEntry(message.customType, message.content, message.display, message.details);
-      return;
-    }
-    if (message.role === "user" || message.role === "assistant" || message.role === "toolResult") this.session.appendMessage(message);
   }
 
   private consumed(operationId: unknown): void {
@@ -1140,27 +794,22 @@ class AssistantAgent implements WorkerAgent {
   }
 
   private modelState(): AgentModelState {
-    return {
-      model: this.model === undefined ? undefined : { provider: this.model.provider, id: this.model.id },
-      thinkingLevel: this.thinkingLevel,
-      availableThinkingLevels: this.model === undefined ? ["off"] : getSupportedThinkingLevels(this.model) as ThinkingLevel[],
-    };
+    return projectPiModelState(this.model, this.thinkingLevel, this.model === undefined ? ["off"] : getSupportedThinkingLevels(this.model));
   }
 
-  private async selectModel(provider: string, modelId: string): Promise<AgentModelState> {
-    const model = this.models.getModel(provider, modelId);
-    if (!model || !(await this.models.checkAuth(provider))) throw new AgentModelNotFoundError(provider, modelId);
-    this.model = model;
-    this.thinkingLevel = clampThinkingLevel(model, this.thinkingLevel) as ThinkingLevel;
-    this.session.appendModelChange(model.provider, model.id);
-    void this.handoff.refresh();
-    return this.modelState();
-  }
-
-  private selectThinkingLevel(level: ThinkingLevel): AgentModelState {
-    this.thinkingLevel = this.model === undefined ? level : clampThinkingLevel(this.model, level) as ThinkingLevel;
-    this.session.appendThinkingLevelChange(this.thinkingLevel);
-    return this.modelState();
+  /** Record her choice for the next request, without changing the request in flight or Pi's defaults. */
+  private async applyModelChoice(choice: PiModelChoice): Promise<void> {
+    if (choice.key === "model") {
+      const previous = this.model;
+      this.model = choice.model;
+      this.thinkingLevel = clampThinkingLevel(this.model, this.thinkingLevel);
+      this.session.appendModelChange(this.model.provider, this.model.id);
+      void this.engine.handoff.refresh();
+      await this.engine.extensions.modelSelected(this.model, previous);
+    } else {
+      this.thinkingLevel = this.model === undefined ? choice.level : clampThinkingLevel(this.model, choice.level);
+      this.session.appendThinkingLevelChange(this.thinkingLevel);
+    }
   }
 
   // ---- Counts -----------------------------------------------------------------------------------
@@ -1231,16 +880,4 @@ class RecentConversation implements PiConversationSource {
 /** A message in the conversation that is neither her owner's nor hers, as Pi's sessions keep them. */
 function customMessage(customType: string, content: string, display: boolean, details?: unknown): AgentMessage {
   return { role: "custom", customType, content, display, ...(details === undefined ? {} : { details }), timestamp: Date.now() };
-}
-
-/** A file the Host can open this conversation from again: a real file of this user, not a link. */
-function isOwnRegularFile(path: string): boolean {
-  try {
-    const info = lstatSync(path);
-    const getuid = process.getuid;
-    const owned = typeof getuid === "function" ? info.uid === getuid() : process.platform === "win32";
-    return info.isFile() && !info.isSymbolicLink() && relative(realpathSync(path), resolve(path)) === "" && owned;
-  } catch {
-    return false;
-  }
 }

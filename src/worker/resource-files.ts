@@ -1,8 +1,9 @@
 import { createHash } from "node:crypto";
-import type { AgentResourceProjectionBody } from "../core/agent-worker.js";
+import type { AgentFileSource, AgentResourceProjectionBody, AgentWorkerControl } from "../core/agent-worker.js";
 import { compareDiagnosticDtos, compareResourceDtos, type DiagnosticDto, type ResourceDto, type SourceDto } from "../core/config-projection.js";
 import { ResourceContentError } from "../core/resource-content.js";
 import { MAX_SOURCE_FILE_PATH_CHARS } from "../core/source-file.js";
+import type { TransientFileRegistry } from "../pi/transient-file-registry.js";
 
 /** Existing Worker catalog limits, shared by the resource producers. */
 export const MAX_PROJECTION_ITEMS = 2_000;
@@ -17,9 +18,17 @@ export function documentResource(kind: ResourceDto["kind"], name: string, filePa
   };
 }
 
-/** Resolve against the same current list used by resource.get; the Host reads the file. */
-export function resolveResourceFile(resources: readonly ResourceDto[], ref: string): { kind: "resource"; path: string } {
-  const resource = resources.find(item => item.contentRef === ref);
+/** Accept only this Work's published handles or a document still visible in its resource.get list. */
+export function resolveFileSource(
+  request: Extract<AgentWorkerControl, { type: "resolve_file_source" }>,
+  publishedFiles: TransientFileRegistry,
+  documents: () => readonly ResourceDto[],
+): AgentFileSource {
+  if (request.kind === "published") {
+    const { dto: file, source } = publishedFiles.resolve(request.ref);
+    return { kind: "published", file, source };
+  }
+  const resource = documents().find(item => item.contentRef === request.ref);
   if (!resource?.path) throw new ResourceContentError("这份资源已不在当前列表中。请返回项目状态重新选择。");
   return { kind: "resource", path: resource.path };
 }

@@ -236,7 +236,7 @@ export default async function () {
 
   const instance = await createPiInstance({
     id: "pi-runtime-probe", hostEpoch: "pi-runtime-host", creationOperationId: "pi-runtime-create",
-    cwd, agentDir, sessionDir, projectTrusted: false, tools: [], workerEnvironment,
+    cwd, agentDir, sessionDir, projectTrusted: false, workerConfig: { tools: [] }, workerEnvironment,
   });
   try {
     const observed = JSON.parse(await readFile(probe, "utf8")) as Record<string, unknown>;
@@ -323,7 +323,7 @@ test("real Pi Worker projects persisted session entries into canonical conversat
   const instance = await createPiInstance({
     id: "canonical-records", hostEpoch: "canonical-records-host", creationOperationId: "canonical-records-create",
     cwd, agentDir, sessionDir, sessionFile,
-    projectTrusted: false, tools: [],
+    projectTrusted: false, workerConfig: { tools: [] },
   });
   try {
     const records = (await instance.getHistoryPage(undefined, 200)).entries;
@@ -423,7 +423,7 @@ test("dock_inspect reads and pages through user messages from before compaction 
   const registry = new DockRegistry(async (input) => createPiInstance({
     ...input, cwd, agentDir, sessionDir,
     ...(input.key === "target" ? { sessionFile: manager.getSessionFile()! } : {}),
-    projectTrusted: false, tools: [],
+    projectTrusted: false, workerConfig: { tools: [] },
     workerEnvironment: isolatedProcessEnvironment(root, { PI_CODING_AGENT_DIR: agentDir, XDG_RUNTIME_DIR: join(root, "run") }),
   }));
   context.after(async () => {
@@ -458,13 +458,13 @@ test("one crashed Worker leaves a saved diagnostic while other work continues", 
   const first = await createPiInstance({
     id: "worker-first", hostEpoch: "worker-host", creationOperationId: "create-first", name: "Windows migration",
     cwd: process.cwd(), agentDir: join(root, "agent-first"), sessionDir: join(root, "sessions-first"),
-    projectTrusted: false, tools: [], onWorkerSpawn: (pid) => pids.push(pid),
+    projectTrusted: false, workerConfig: { tools: [] }, onWorkerSpawn: (pid) => pids.push(pid),
     workerIncidentRecorder: incidentStore.recorder("Windows worker"),
   });
   const second = await createPiInstance({
     id: "worker-second", hostEpoch: "worker-host", creationOperationId: "create-second",
     cwd: process.cwd(), agentDir: join(root, "agent-second"), sessionDir: join(root, "sessions-second"),
-    projectTrusted: false, tools: [], onWorkerSpawn: (pid) => pids.push(pid),
+    projectTrusted: false, workerConfig: { tools: [] }, onWorkerSpawn: (pid) => pids.push(pid),
     workerIncidentRecorder: incidentStore.recorder("Windows worker"),
   });
   try {
@@ -545,7 +545,7 @@ export default function (pi) {
   let sourcePid = 0;
   const store = new FileCatalogStore(join(root, "state/catalog.json"));
   const registry = new DockRegistry((input) => createPiInstance({
-    ...input, agentDir: sourceAgentDir, sessionDir: join(root, "source-sessions"), tools: [],
+    ...input, agentDir: sourceAgentDir, sessionDir: join(root, "source-sessions"), workerConfig: { tools: [] },
     workerEnvironment: isolatedProcessEnvironment(join(root, "home"), { PI_CODING_AGENT_DIR: sourceAgentDir }),
     onWorkerSpawn: (pid) => { sourcePid = pid; },
   }), undefined, { catalogStore: store, trustPreflight: createPiProjectTrustCoordinator(sourceAgentDir),
@@ -591,7 +591,7 @@ test("accepted abort may outlive its old control deadline without killing a heal
   let workerPid = 0;
   const instance = await createPiInstance({
     id: "slow-abort", hostEpoch: "slow-abort-host", creationOperationId: "slow-abort-create",
-    cwd: process.cwd(), agentDir: join(tmpdir(), "slow-abort-agent"), projectTrusted: false, tools: [],
+    cwd: process.cwd(), agentDir: join(tmpdir(), "slow-abort-agent"), projectTrusted: false,
     workerEntry: fileURLToPath(new URL("./fixtures/slow-abort-pi-worker.js", import.meta.url)),
     workerTimeouts: { controlMs: 30, termMs: 200 },
     onWorkerSpawn: (pid) => { workerPid = pid; },
@@ -614,7 +614,7 @@ test("accepted Worker mutation loss is effect_unknown only after process reap an
   let workerPid = 0;
   const instance = await createPiInstance({
     id: "accepted-loss", hostEpoch: "accepted-loss-host", creationOperationId: "accepted-loss-create",
-    cwd: process.cwd(), agentDir: join(tmpdir(), "accepted-loss-agent"), projectTrusted: false, tools: [],
+    cwd: process.cwd(), agentDir: join(tmpdir(), "accepted-loss-agent"), projectTrusted: false,
     workerEntry: fileURLToPath(new URL("./fixtures/hanging-pi-worker.js", import.meta.url)),
     workerTimeouts: { mutationMs: 100, termMs: 200 },
     onWorkerSpawn: (pid) => { workerPid = pid; },
@@ -637,7 +637,7 @@ test("malformed success after Worker mutation acceptance remains effect_unknown 
   let workerPid = 0;
   const instance = await createPiInstance({
     id: "malformed-accepted", hostEpoch: "malformed-host", creationOperationId: "malformed-create",
-    cwd: process.cwd(), agentDir: join(tmpdir(), "malformed-accepted-agent"), projectTrusted: false, tools: [],
+    cwd: process.cwd(), agentDir: join(tmpdir(), "malformed-accepted-agent"), projectTrusted: false,
     workerEntry: fileURLToPath(new URL("./fixtures/hanging-pi-worker.js", import.meta.url)),
     workerTimeouts: { mutationMs: 1_000, termMs: 200 },
     onWorkerSpawn: (pid) => { workerPid = pid; },
@@ -686,7 +686,7 @@ export default function (pi) {
   let workerPid = 0;
   const instance = await createPiInstance({
     id: "worker-reap", hostEpoch: "worker-reap-host", creationOperationId: "create-reap",
-    cwd: process.cwd(), agentDir, sessionDir, projectTrusted: true, tools: [],
+    cwd: process.cwd(), agentDir, sessionDir, projectTrusted: true, workerConfig: { tools: [] },
     workerTimeouts: { controlMs: 200, gracefulShutdownMs: 200, termMs: 300 },
     onWorkerSpawn: (pid) => { workerPid = pid; },
   });
@@ -705,7 +705,7 @@ export default function (pi) {
   let disposeWorkerPid = 0;
   const disposeInstance = await createPiInstance({
     id: "worker-dispose", hostEpoch: "worker-reap-host", creationOperationId: "create-dispose",
-    cwd: process.cwd(), agentDir, sessionDir: join(root, "dispose-sessions"), projectTrusted: true, tools: [],
+    cwd: process.cwd(), agentDir, sessionDir: join(root, "dispose-sessions"), projectTrusted: true, workerConfig: { tools: [] },
     workerTimeouts: { controlMs: 200, gracefulShutdownMs: 200, termMs: 300 },
     onWorkerSpawn: (pid) => { disposeWorkerPid = pid; },
   });
@@ -723,7 +723,7 @@ export default function (pi) {
   const orphan = new WorkerProcess({
     identity: orphanIdentity,
     launch: piWorkerLaunch(
-      { cwd: process.cwd(), agentDir, sessionDir: join(root, "orphan-sessions"), projectTrusted: true, tools: [] },
+      { mode: "coding", cwd: process.cwd(), agentDir, sessionDir: join(root, "orphan-sessions"), projectTrusted: true, workerConfig: { tools: [] } },
       isolatedProcessEnvironment(root, { PI_CODING_AGENT_DIR: agentDir }),
     ),
   });

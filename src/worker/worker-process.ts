@@ -2,18 +2,8 @@ import { spawn, type ChildProcess } from "node:child_process";
 import { readdir, readFile } from "node:fs/promises";
 
 import { WORKER_INCIDENT_STDERR_MAX_BYTES } from "../core/worker-incident.js";
+import type { PiWorkerLaunch } from "../pi/pi-worker-launch.js";
 import type { WorkerIdentity } from "./worker-protocol.js";
-
-/** What one kind of Worker supplies to start its process. */
-export interface WorkerLaunch {
-  /** The kind's entry file. */
-  entry: string;
-  cwd: string;
-  /** The kind's own startup input; only its entry reads it. */
-  init: object;
-  /** The whole environment of the Worker process, before the two bootstrap variables Dock adds. */
-  environment: NodeJS.ProcessEnv;
-}
 
 export interface WorkerProcessTimeouts {
   startupMs: number;
@@ -37,7 +27,7 @@ export const DEFAULT_WORKER_TIMEOUTS: WorkerProcessTimeouts = {
 
 export interface WorkerProcessOptions {
   identity: WorkerIdentity;
-  launch: WorkerLaunch;
+  launch: PiWorkerLaunch;
   timeouts?: Partial<WorkerProcessTimeouts>;
   onSpawn?: (pid: number) => void;
 }
@@ -54,7 +44,7 @@ export class WorkerProcess {
   constructor(options: WorkerProcessOptions) {
     this.timeouts = { ...DEFAULT_WORKER_TIMEOUTS, ...options.timeouts };
     this.child = spawn(process.execPath, [options.launch.entry], {
-      cwd: options.launch.cwd,
+      cwd: options.launch.init.cwd,
       detached: true,
       // A detached Windows process otherwise receives its own visible console.
       // Keep the Worker process group while preventing background Work from

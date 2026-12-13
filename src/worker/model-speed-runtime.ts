@@ -2,7 +2,7 @@ import type { SimpleStreamOptions } from "@earendil-works/pi-ai";
 import { isDeepStrictEqual } from "node:util";
 
 import type { SettingsChangedData } from "../core/instance-dto.js";
-import { SETTING_DEFINITIONS, type SettingDto } from "../core/config-projection.js";
+import { SETTING_DEFINITIONS, type SettingDto, type SettingUpdate } from "../core/config-projection.js";
 import { DEFAULT_MODEL_SPEED_SUPPORT, parseModelSpeedSelection, supportedModelSpeeds, type ModelSpeedSupport, type ModelSpeedTier } from "../core/model-speed.js";
 
 type SpeedModel = { provider: string; id: string; api?: string };
@@ -42,15 +42,15 @@ export class ModelSpeedRuntime {
       .finally(() => { this.refreshing = undefined; });
   }
 
-  update(value: unknown): void {
-    const selection = parseModelSpeedSelection(value);
-    if (!selection || selection.scope !== "work") throw new Error("Worker 需要 Host 提供当前 Work 的实际模型速度。");
-    this.tier = selection.tier;
-  }
-
   supported(model: SpeedModel | undefined): ModelSpeedTier[] { return supportedModelSpeeds(this.support, model); }
 
-  setting(model: SpeedModel | undefined): SettingDto {
+  setting(model: SpeedModel | undefined, update?: Extract<SettingUpdate, { key: "modelSpeed" }>): SettingDto {
+    this.refresh();
+    if (update) {
+      const selection = parseModelSpeedSelection(update.value);
+      if (!selection || selection.scope !== "work") throw new Error("Worker 需要 Host 提供当前 Work 的实际模型速度。");
+      this.tier = selection.tier;
+    }
     const { sourcePath: _sourcePath, ...definition } = SETTING_DEFINITIONS.modelSpeed;
     return {
       ...definition, key: "modelSpeed", value: { tier: this.tier, scope: "work" }, source: "effective",

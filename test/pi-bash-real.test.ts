@@ -24,7 +24,7 @@ test("user runs shell commands from a client: output streams, abort stops them, 
   await chmod(root, 0o700);
 
   const registry = new DockRegistry(
-    (input) => createIsolatedPiInstance({ ...input, agentDir, sessionDir, tools: [] }),
+    (input) => createIsolatedPiInstance({ ...input, agentDir, sessionDir, workerConfig: { tools: [] } }),
     () => "bash-real-instance",
   );
   const host = new DockHost({ socketPath, registry });
@@ -161,7 +161,7 @@ test("user runs a shell command while the Agent is replying: it finishes now and
     }));
     await writeFile(join(cwd, "note.txt"), "a note\n");
     const registry = new DockRegistry((input) => createPiInstance({
-      ...input, agentDir, sessionDir, tools: ["read"],
+      ...input, agentDir, sessionDir, workerConfig: { tools: ["read"] },
       workerEnvironment: {
         HOME: home, USERPROFILE: home, PATH: process.env.PATH, LANG: process.env.LANG,
         XDG_CONFIG_HOME: join(home, ".config"), XDG_CACHE_HOME: join(home, ".cache"),

@@ -31,7 +31,7 @@ export async function resolvePiStartingModel(
   return requireModel(modelRuntime, provider, id);
 }
 
-async function requireModel(modelRuntime: Pick<ModelRuntime, "getModel" | "checkAuth">, provider: string, id: string) {
+export async function requireModel(modelRuntime: Pick<ModelRuntime, "getModel" | "checkAuth">, provider: string, id: string) {
   const model = modelRuntime.getModel(provider, id);
   // The same failure as `model.set`, so clients explain it the same way.
   if (!model || !(await modelRuntime.checkAuth(provider))) throw new AgentModelNotFoundError(provider, id);

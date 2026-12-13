@@ -28,7 +28,7 @@ Client / Agent-facing Dock capability
 - 一个存活的 Instance 同一时刻最多有一个有效 Worker generation；一个 Worker generation 只属于一个 Instance。
 - Worker 是 Instance 当前的执行载体，不是 Instance identity。Worker 意外丢失不代表用户结束 Work；可恢复的 Instance 可以安装新的 Worker generation。
 - 普通 Work 的显式 Stop 永久退役该 Instance identity，不得 Reopen；Host loss、Worker fault、runtime error 保留恢复身份。Main 唯一常驻助手的 Stop 是重启：保留同一身份和对话，细节见 [control](control.md#个人助手assistantv1)。
-- 当前有 Pi 与独立助手两种 Worker adapter。Pi runtime 和当前 Pi session 属于 Pi Worker；Pi session 不构成 Instance identity。切换 Pi session 不创建新的 Instance，从保存的 Pi session 创建 Work 也不恢复一个已经 Stop 的 Instance。
+- 编码和常驻助手是同一引擎的两种模式。引擎和当前会话属于各自的 Worker；Pi session 不构成 Instance identity。切换 Pi session 不创建新的 Instance，从保存的 Pi session 创建 Work 也不恢复一个已经 Stop 的 Instance。
 - 客户端只能使用 Main-authoritative `instanceId`。name、cwd、key、Agent session ID、native instance ID、Machine location 和文件路径都不能代替它。
 
 Instance identity 在存活期间不因客户端、临时断线、Worker generation 或本机/SubHost location 改变。

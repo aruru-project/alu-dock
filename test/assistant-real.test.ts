@@ -19,24 +19,22 @@ function toolText(tools: unknown, name: string): string {
   return [tool.description, ...Object.values(tool.parameters?.properties ?? {}).map((property) => property.description)].filter(Boolean).join("\n");
 }
 
-// Cards #295 and #667: a Work opened as the assistant runs her own Agent. It knows her persona and the
-// owner's notes, its conversation becomes hers and she can find it again; a Work not opened as her
-// neither knows nor records anything.
+// Cards #295 and #667: only the resident uses her persona, notes and memory, even when
+// a coding Work in the same directory includes assistant-like fields in its configuration.
 test("a Work opened as the assistant is her: it loads her persona and notes, answers with her own tools only, and her conversations can be searched later", { timeout: 60_000 }, async (context) => {
   const team = await startNativeTeam(context, ["coordinator"], { prefix: "alu-assistant-", assistant: true });
   const { coordinator } = team.providers;
-  const client = await team.startHost();
-  const notes = await client.assistantDocument("notes");
-  await client.setAssistantDocument("notes", "主人的猫叫团子。", notes.revision);
-
-  // The project has its own SYSTEM.md and AGENTS.md.
+  // The project's instructions already exist when Main starts the assistant.
   await mkdir(join(team.cwd, ".pi"));
   await writeFile(join(team.cwd, ".pi", "SYSTEM.md"), "PROJECT SYSTEM TEXT");
   await writeFile(join(team.cwd, "AGENTS.md"), "PROJECT RULES TEXT");
+  const client = await team.startHost();
+  const notes = await client.assistantDocument("notes");
+  await client.setAssistantDocument("notes", "主人的猫叫团子。", notes.revision);
   const alu = await team.assistantWork();
   assert.equal(alu.assistant, true);
   assert.equal(alu.executor.kind, "dock-assistant");
-  const plain = await trustOnce((trust) => client.create(team.cwd, "Plain", "plain-create", trust));
+  const plain = await trustOnce((trust) => client.create(team.cwd, "Plain", "plain-create", trust, undefined, { mode: "assistant", assistant: true }));
   assert.equal(plain.assistant, undefined);
 
   await client.prompt(alu.id, "我家猫叫什么来着？", "auto", "alu-ask");
@@ -61,6 +59,7 @@ test("a Work opened as the assistant is her: it loads her persona and notes, ans
   const plainAsked = await coordinator.request(1);
   assert.ok(/withContext[\s\S]*Usage guide/u.test(toolText(plainAsked.body.tools, "dock_spawn")), "A Pi Work's dock_spawn still offers a conversation copy and names its usage guide");
   // Card #295: a Work not opened as her neither reads nor writes her memory.
+  assert.ok(!plainAsked.toolNames.includes("assistant_search") && !plainAsked.toolNames.includes("assistant_memory"));
   assert.ok(!systemPrompt(plainAsked.body).includes("团子"), "A Work not opened as the assistant knows nothing of her");
   assert.ok(systemPrompt(plainAsked.body).includes("PROJECT SYSTEM TEXT"), "A Work not opened as her still uses the project's SYSTEM.md");
   plainAsked.text("晴。");

@@ -100,6 +100,11 @@ export function reconcileCatalogProjection(
   return { projection, normalizedCount };
 }
 
+/** Keep the existing client-visible engine labels for both live and saved Works. */
+export function projectWorkExecutor(assistant: boolean) {
+  return assistant ? { kind: ASSISTANT_EXECUTOR_KIND, version: DOCK_VERSION } : { kind: "pi-sdk", version: PI_SDK_VERSION };
+}
+
 export function catalogSnapshotFromRecord(
   record: CatalogInstanceRecord,
   currentHostEpoch: string,
@@ -126,8 +131,7 @@ export function catalogSnapshotFromRecord(
     ...(record.interruption === undefined ? {} : { interruption: structuredClone(record.interruption) }),
     pending: { steering: 0, followUp: 0, total: record.pendingCount },
     executor: {
-      // The catalog does not record which Agent ran a Work: one opened as the assistant ran hers, every other Pi.
-      ...(record.assistant ? { kind: ASSISTANT_EXECUTOR_KIND, version: DOCK_VERSION } : { kind: "pi-sdk", version: PI_SDK_VERSION }),
+      ...projectWorkExecutor(record.assistant === true),
       piSessionId: record.piSessionId,
       ...(sessionFile === undefined ? {} : { sessionFile }),
       ...(record.model === undefined ? {} : { model: { ...record.model } }),

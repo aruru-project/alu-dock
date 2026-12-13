@@ -144,7 +144,7 @@ test("Pi Worker receives only its captured environment plus explicit Dock bootst
       workerIncarnation: "environment-incarnation",
     },
     launch: piWorkerLaunch(
-      { cwd, agentDir, projectTrusted: true, tools: [] },
+      { mode: "coding", cwd, agentDir, projectTrusted: true },
       {
         HOME: root,
         PATH: "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",

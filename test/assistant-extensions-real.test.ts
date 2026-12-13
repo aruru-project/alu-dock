@@ -6,7 +6,7 @@ import test from "node:test";
 
 import { AssistantStore } from "../src/assistant/store.js";
 import { DOCK_TOOLS_STATUS_KEY } from "../src/worker/dock-tools-client.js";
-import { startNativeTeam } from "./support/native-team.js";
+import { startNativeTeam, trustOnce } from "./support/native-team.js";
 import { waitFor } from "./support/plan-goal-provider.js";
 
 test("an oversized extension tool leaves the rest of the catalog available and explains the failed load", { timeout: 60_000 }, async context => {
@@ -213,4 +213,59 @@ test("Main migrates its private tools once, keeps their configuration and data, 
   const recovered = team.registry!.getSnapshot(cold.id);
   assert.equal(recovered.executor.piSessionId, beforeMemory.executor.piSessionId);
   assert.equal(recovered.runtimeGeneration, beforeMemory.runtimeGeneration);
+});
+
+test("one enabled Pi tool runs in both modes; the assistant follows its model switch without loading project tools", { timeout: 60_000 }, async context => {
+  const team = await startNativeTeam(context, ["coordinator", "other"], { prefix: "alu-shared-tools-", assistant: true });
+  const path = join(team.agentDir, "extensions", "listen.ts");
+  await mkdir(join(team.agentDir,"extensions"), { recursive: true });
+  await writeFile(path, `
+    import { Type } from "typebox";
+    export default function(pi) {
+      function setup(model) {
+        pi.registerTool({
+          name: "same_tool", label: "Same tool", parameters: Type.Object({}), description: "Read shared test input",
+          exposure: model?.provider === "coordinator" ? "model-only" : "hidden",
+          async execute(id, params, signal, update, ctx) {
+            return { content: [{type:"text",text:"same-tool-" + ctx.model.provider}], details: { ok:true } };
+          }
+        });
+      }
+      pi.on("session_start", (_,ctx) => setup(ctx.model));
+      pi.on("model_select", event => setup(event.model));
+      pi.on("before_provider_request", ({payload}) => {
+        for (const message of payload.messages ?? []) if (message.role==="tool" && message.content==="same-tool-coordinator") message.content+=":hook";
+      });
+    }`);
+  await writeFile(join(team.agentDir,"extensions","coding-only.ts"),`export default pi => pi.registerTool({
+    name:"project_only",label:"Coding",description:"Not enabled in the assistant",parameters:{type:"object"},
+    async execute(){return {content:[],details:{}}}
+  });`);
+  const config = join(team.cwd,"extensions.json");
+  await writeFile(config, JSON.stringify([{id:"listen",api:"pi",module:path,enabled:true,config:{}}]));
+  const client = await team.startHost();
+  const assistant = await team.assistantWork();
+  const coding = await trustOnce(trust => client.create(team.cwd, "Coding", "coding", trust));
+  for (const [i,work] of [assistant, coding].entries()) {
+    await client.prompt(work.id, "Read test input", "auto", "read-" + i);
+    const prompt = await team.providers.coordinator.request(i*2);
+    assert.ok(prompt.toolNames.includes("same_tool"), "explicit extension should be available in both modes");
+    assert.equal(prompt.toolNames.includes("project_only"),i===1);
+    assert.equal(prompt.toolNames.includes("bash"),i===1);
+    assert.equal(prompt.toolNames.includes("assistant_memory"),i===0);
+    prompt.tools({id:"read"+i,name:"same_tool",arguments:{}});
+    const reply = await team.providers.coordinator.request(i*2+1);
+    assert.ok(JSON.stringify(reply.body.messages).includes("same-tool-coordinator:hook"));
+    reply.text("read");
+    await waitFor(async () => (await client.status(work.id)).execution === "idle","tool run did not settle");
+  }
+  const hasTool = async () => (await client.tools(assistant.id)).tools.some(t => t.name === "same_tool" && t.active);
+  await client.setModel(assistant.id,"other","fixture");
+  assert.equal(await hasTool(),false);
+  await client.setModel(assistant.id,"coordinator","fixture");
+  assert.equal(await hasTool(),true);
+  await writeFile(config,"[]");
+  await client.reloadSession(assistant.id);
+  assert.equal(await hasTool(),false);
+  assert.ok((await client.tools(coding.id)).tools.some(t=>t.name==="same_tool" && t.active));
 });
