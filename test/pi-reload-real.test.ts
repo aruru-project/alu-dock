@@ -193,7 +193,7 @@ export default function (pi) {
       ...input,
       agentDir,
       sessionDir,
-      tools: [],
+      workerConfig: { tools: [] },
       workerEnvironment,
       workerTimeouts: { mutationMs: 1_500, termMs: 300 },
     }),

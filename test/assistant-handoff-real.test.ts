@@ -242,6 +242,13 @@ test("manual compaction writes below the threshold, keeps chatting, and returns 
   await client.setAssistantSettings({ handoff });
   continued.text("查完了。");
   await settled(client, alu.id);
+
+  // After two hand-overs the assistant's visible history starts at the earlier record, not the start of the file.
+  const page = await client.conversationHistory(alu.id);
+  const first = page.entries[0]!;
+  assert.equal(first.entry.kind, "compaction_summary");
+  const { chunks } = await client.conversationContent(alu.id, first.contentRef);
+  assert.equal(chunks[0]?.type === "text" && chunks[0].text, "较早的资料已交接。");
 });
 
 // Card #667: what she is told to forget is no longer in front of her either: not where it was said

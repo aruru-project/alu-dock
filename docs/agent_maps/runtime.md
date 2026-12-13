@@ -2,7 +2,7 @@
 
 ## 这部分负责什么
 
-Agent Worker 负责运行真正的 Agent。当前有两种：Pi（除助手以外的每个 Work），和个人助手自己的 Agent（Main 自动打开的唯一常驻助手，见[个人助手](#个人助手)）。还可以增加其他 Agent adapter。
+每个 Work 使用独立进程运行 pi-dock。编码会话是 `AgentSession`，Main 的唯一常驻会话是 `AssistantSession`。两者共用引擎、消息格式、模型服务和工具调用机制。模式由 Host 在创建时决定，不由模型、插件或客户端提交的 `workerConfig` 决定。
 
 Agent runtime 在 Worker 中运行。客户端通过 Protocol V2 与 Dock 通话，Host 完成控制判断后把 Agent 会话流量路由给对应 Worker。
 
@@ -16,18 +16,16 @@ Dock Host Service
  private Worker transport
         │
         ▼
-Agent Worker
+ Worker（每个 Work 一个进程）
         │
-   Agent adapter
-        │
- Pi / future Agent
+ pi-dock：编码 / 助手
 ```
 
 ## Host 与 Worker 的边界
 
 Host 负责：
 
-- instance、catalog 与 runtime kind；
+- instance、catalog 和助手身份；
 - Worker 创建、停止、replacement 与 generation；
 - admission、Queue、operation 与 Extension UI 操作权；
 - 把请求和事件路由到正确的客户端与 Worker。
@@ -49,7 +47,7 @@ Windows 前台 Host 没有 POSIX login shell；Worker 继承启动 PowerShell �
 
 每个 Worker 独立取得一次环境，Host 不修改自己的 `process.env`，也不在 local install 时固化某个项目的语言版本或 PATH。Worker 只在结果之上显式加入 identity、IPC 和 bootstrap 所需的 Dock 私有变量。普通 Bash 命令自行 `cd` 到其他目录时不重新捕获；新的 Worker（包括 reopen）重新按其初始 workspace取得环境。
 
-Pi adapter 通过 SDK 嵌入 runtime 时，Host 必须在 fork 前把当前 Pi package、Node executable、标准 Pi 标记和只含 `pi`、`aludock` 两个 launcher 的私有 bin 注入 Worker 环境；私有 bin 不得把 Dock 的整套 `node_modules/.bin` 混入 workspace。`pi` 固定启动随 Alu Dock 安装的同一 Pi package，`aludock` 固定回到随包 Dock CLI。Worker 在加载 extension 前从同一 package authority 恢复 CLI process identity。Extension、workspace shell 和它们创建的 Pi 子进程因此与父 Worker 使用同一 package，不得从用户 PATH 猜测或回退到另一份全局 Pi。
+编码模式中，Host 在 fork 前把当前 Pi package、Node executable、标准 Pi 标记和只含 `pi`、`aludock` 两个 launcher 的私有 bin 注入 Worker 环境；私有 bin 不得把 Dock 的整套 `node_modules/.bin` 混入 workspace。`pi` 固定启动随 Alu Dock 安装的同一 Pi package，`aludock` 固定回到随包 Dock CLI。Worker 在加载 extension 前从同一 package authority 恢复 CLI process identity。Extension、workspace shell 和它们创建的 Pi 子进程因此与父 Worker 使用同一 package，不得从用户 PATH 猜测或回退到另一份全局 Pi。
 
 ## Pi 原生配置与身份
 
@@ -59,9 +57,9 @@ Pi 继续唯一拥有 `~/.pi/agent`（或 `PI_CODING_AGENT_DIR` 指定目录）�
 
 Work 的 `model.list` 与 Host 设置页使用的机器级可选模型列表共用 `src/pi/pi-model-list.ts` 的投影、排序和上限。后者由 Host 启动一个短命进程（`pi-model-catalog-entry.ts`），以和 Worker 相同的 login-shell 环境、`agentDir` 与启动身份（`enterPiWorkerRuntime`，extension 经 `process.argv[1]` 启动的是 Pi CLI）加载 Pi 的全局配置和 extensions，答复一次 `getAvailable()` 后保持存活，由 Host 结束它连同 extension 启动的整个进程树；extension 代码不进入 Host。隐藏列表由 Host 在返回前过滤，Worker 和 Pi 不知道它，见 [control.md](control.md#模型隐藏列表modelvisibilityv1)。
 
-每个 Pi Worker 的 resource prompt 会追加稳定的 Alu Dock 身份说明：它知道自身是由 Dock 管理、终端断开后 Work 仍可继续，并知道 Pi 原生配置与 Session 仍归 Pi。`ALU_DOCK_PI_WORKER=1` 只是私有进程 bootstrap marker，不是 Agent 的产品身份接口。
+编码模式的 resource prompt 会追加稳定的 Alu Dock 身份说明：它知道自身是由 Dock 管理、终端断开后 Work 仍可继续，并知道 Pi 原生配置与 Session 仍归 Pi。`ALU_DOCK_PI_WORKER=1` 只是私有进程 bootstrap marker，不是 Agent 的产品身份接口。
 
-`instance.create` 可携带 bounded JSON `workerConfig`。这个对象在 generic Protocol/Host/catalog 中保持 opaque，随 durable reopen 原样交给选中的 Worker adapter；Host 不枚举字段、不把 Pi option 提升为 Dock 语义。Pi adapter 把其中 JSON-safe create fields 交给 Pi 的 session constructor，Worker-owned services、SessionManager、identity 与 transport 不能由该对象替换。不同 Agent adapter 可以按自己的原生 contract 解释同一容器。
+`instance.create` 可携带 bounded JSON `workerConfig`，Protocol、Host 和 catalog 只负责验证容器、传递和恢复。编码会话把允许的创建选项交给引擎，Worker 自己的 services、SessionManager、identity 和 transport 不由这份配置指定。`mode` 和 `assistant` 写进这个对象不会改变模式或赋予权限。
 
 `workerConfig.model` 是 `{provider,id}`，不是 Pi 的 Model 对象；adapter（`src/pi/pi-starting-model.ts`）在每次构建 session 时按 Pi 的 `modelRuntime.getModel` + `checkAuth` 解析，语义同 `pi --model`：它是这个 Work 新会话的起始模型（创建、`/new` 都适用），不写入 Pi 的默认模型；会话已经记录自己的选择（model_change 或已有回答）时沿用会话，所以在 Work 里切过模型后 reopen 或 resume 不会被创建时的选择覆盖。模型不存在或未登录时以 `AgentModelNotFoundError`（wire `model_not_found`，与 `model.set` 同一失败）结束启动。Worker 构建 adapter 失败时先发 `fatal` envelope 再退出，Host 因此拿到真正的原因而不是退出码，选中 system 不可读等启动失败同样受益。
 
@@ -98,15 +96,15 @@ Adapter 在创建 resource loader 时注入 `systemPromptResolver`，每次加�
 - **时间线**（`timeline.ts`）：记忆之外的第二层，回答“那天我们在干嘛”。一行是一个会话里的一段，写那段时间他们在做什么、聊什么，工程上的事照实写（在哪个项目做什么、卡在哪、做完没有），不挑重要不重要；起止时间是它覆盖的第一句和最后一句说出的时间，不经模型判断；第一句的位置随行一起给出，她和客户端从那里读原话。提炼读一段对话时顺手写：把这个会话最新的几行给模型看，同一天同一件事就改写那行（时间范围只往外扩，不丢原来说的），换了一天或换了话题才加行。读过的每一段都要落在某一行上：模型要改写的行不能改时（主人改过的、没给它看过的），那一行保持原样，这次读到的另起一行；模型的回答一行都没写时按“看不懂”处理（重试，三次后跳过并记下）。它要改写的行在它读的期间被改过时，它是照着旧样子写的，这次回答整个不采纳，这一段按现在的时间线重读。状态只有在用和忘掉，忘掉只是不再列出、不再载入，覆盖的原话不动，能恢复；主人改过的行后台不再改；不留改动历史，改坏了主人重写，原话都在。做梦不碰时间线。一条记忆被忘掉时，覆盖它出处的行也跟着忘掉：行里可能说着同一件事，后台又不能不经模型改写它，所以整行收起，宁可多忘一行，也不让忘掉的事留在对话开头载入的时间线里；`episodes_forgotten_with` 记着是哪条记忆带走的，记忆恢复时，没有别的被忘掉的记忆还压着的行一起回来；期间主人或她手动恢复、忘掉过的行，按那次的决定。
 - **后台整理**（`extraction.ts`、`extraction-prompt.ts`、`model-access.ts`）：用助手设置里选的模型，在 Main 的助手服务里做，一次只做一件事，没选模型就不做。只读说过的话：主人的、她的、别的 Work 发给她的（`SPOKEN`），每句整句读，不读工具输出、她调了哪些工具、压缩摘要和插件提示（主人 2026-11-10 定：摘要只是把前面的原话换个时间再说一遍）；这些原文照样存着、能搜。等着读的字数也只算这三种。两步：一段对话 10 分钟没有新话（或者攒了很多）后，“提炼”按顺序一段段读它（一段最多约 24,000 字，再长的一句单独成一段；带前面最多 3,000 字做上文，太长时留结尾），新增、改写或作废记忆，每条注明出自哪几条，同一次回答里顺手写时间线（见上）；别的 Work 对她说的话标成“Work 消息”给模型读，可以写进时间线，但不当成主人的话或主人的情况记进记忆；会话上记着读到哪一行。几个对话都等着时，未读的话最早的那个先读，所以记忆按说话的先后形成。模型只拿到常驻记忆（和她载入对话开头时一样），别的记忆让它用 `search_memories` 自己查（按字面匹配，一次几组词，最多 3 轮），查到的和列出的才能改写或作废；不再把一大批记忆塞给它（主人 2026-11-10 定）。查的时候也看得到主人让她忘掉的、以及主人或她作废的记忆，标明“别再记”、不能改：否则重读旧对话（比如从头整理）会把主人不要的事再记一遍。模型仍然新加、改写或合并出一字不差的同样文字时不采纳。后台自己作废的（合并掉的、从头整理收起的）不在其中。人设和手写设定整份给。模型的回答看不懂时同一段最多试三次，然后跳过、记进 `skipped_parts` 并在状态里说明，换一个模型时用新模型重读这些段（重读时看到的时间线是那段时间的，不是之后的）。一段的调用失败后，立刻问模型一句几个字的话（只在调用失败后才问）：它答得出，说明现在连得通；同一段连续三次都这样，并且这期间模型读成过别的段，才认定问题在这一段（比如内容被服务商拦下、超出上下文），跳过并记下。它答不出就是模型服务本身不通；一段都读不成则是每次整理都带着的东西出了问题（模型、它的设置、人设的长度）。这两种都不算在哪一段头上，不跳过任何一段，只是越等越久地重试。一段调用失败后先读别的对话，轮到它再试，所以一段读不成不会让后面的对话排不上；几段都失败过时，等得最久的先重试，轮流来。所有地方 30 分钟没有新对话、且有 20 条以上记忆被提炼或她改过（或者距上次已过 12 小时）时，“做梦”把这些记忆连同全部出处原话（整句，一次最多约 40,000 字，放不下的下次再看）和常驻记忆再看一遍，别的记忆同样自己查：记错的改正，重复的合并（合并后的那条带上所有出处，旧的作废并指向它），把只是细节的从常驻里拿掉。提示词讲清记忆是为了什么、让模型自己判断什么值得记，只把不能越过的线写成规矩（不记密钥，不记要她忘掉的，手写设定优先，标明出处）；工程细节不进记忆，但主人这阵子在做什么项目算他生活的一部分，照常判断值不值得记，做了什么本身写在时间线里；这借鉴了 Anthropic《Components of agent memory》：给强模型定死“记什么”反而记得更差，每次载入的部分越精简越会被照做，事后对照原始对话能改正记错的。两步都不动主人最后改过的记忆，主人定过是否常驻的也不改这个设置；应用前核对每条记忆还是不是模型看到的那个版本，期间有人改过就跳过这一条（同一次回答里先后改同一条不算冲突）；等回答期间有东西被忘掉（一条记忆，或时间线的一行）时，模型看到的原话、时间线或记忆里可能正好有这件事，它写出的任何一行、任何一条都可能带着它：这次回答整个不采纳，按忘掉之后剩下的重做一遍（做梦同样）；这次调用失败或回答看不懂时，也不算在这一段头上。连续失败时下一次尝试按 1、5、15、30、60 分钟退避，状态和原因在 `assistant.info` 里；有一次成功就从头算。主人可以“从头整理”（`reorganize`）：后台整理出、没人碰过的记忆作废（记成后台作废的，重读时可以重新形成；主人自己作废或让她忘掉的不会被重读带回来），后台写的时间线行删掉，跳过的段清掉，所有对话从头按说话先后重读；正在进行的那次提炼或做梦结果作废，不会接着写；时间线行带“手动改过”标记（主人或她改过一次就一直算），从头整理只删没标记的，行号不复用。已开着的助手 Work 不受影响，下次 Reload、重新打开或交接记录换进去时载入最新的。模型调用和 Work 一样：助手服务通过 Host 向模型服务要模型设置和凭据（`service-supervisor.ts` 的 `askHost`），请求自己发出，用 Main 上 Pi 的代理设置。提炼和做梦都不指定固定的输出 token 上限。调提示词时用 `scripts/assistant-memory-cases.ts` 里编造的对话跑 `npm run eval:assistant-memory -- --model PROVIDER/MODEL`：它用本机的 Pi 登录真调模型、要花钱，只在主人同意后运行。
 - **路径**：只有助手 Work 的 Worker 被授予 `dock.assistant`。她只住在 Main，Worker 问 Main Host，由 Host 转给助手服务并标上 Work 和机器名。机器连接仍识别旧版本的助手问答，但新 SubHost 不创建助手 Worker。Worker 不能自报来源。客户端的 `assistant.*` 请求在 Main 上变成同一组问题，只有这条入口标明是主人问的（`owner`），改动才算主人的；其余一律算她的，包括 Main 一时对不上号的 SubHost Work，所以来源不全的问题不会带着主人的权限。
-- **她的 Agent**（`src/assistant-agent/`，card #667）：Main 的常驻助手不运行 Pi 的编码 agent。它的 Worker 用 Pi 的三样底层东西：`SessionManager` 保存对话（Pi 的会话文件格式，所以早先由 Pi 运行的助手会话照样能打开），`ModelRuntime` 取模型配置和凭据（与 Pi Work 相同，见上文），pi-agent-core 的 `Agent` 跑“问模型、执行工具、再问”的循环。不自动加载项目的 AGENTS.md、SYSTEM、Pi 扩展及其 MCP 配置，也不带 shell 工具；Skill 使用下面的独立发现入口，不读取 Pi package/settings 的技能配置；文件只读工具用 Pi public factories（read/ls/find/grep），不带写入或执行工具。对话交给 Host 用的是 Pi Work 的同一份投影（`src/pi/pi-conversation.ts`），送到 Main 用 `recorder.ts`。助手聊天、交接记录和 Main 的记忆整理共用 `src/core/assistant-identity.ts`：请求的自定义 User-Agent 为 `AluDock-Assistant/<Dock 版本> (<平台>; node/<Node 版本>; <架构>)`。Pi 为特定服务商固定的请求身份保持不变。
+- **她的会话**：`src/assistant-agent/assistant-agent.ts` 把 Main 的人设、记忆、提醒和工作消息接入 pi-dock 的 `AssistantSession`。它与编码模式共用 `session-agent.ts` 的模型请求和消息保存、`session-retry.ts` 的重试、`session-tool-hooks.ts` 的调用检查和图片处理。原会话可直接打开。不自动加载项目的 AGENTS.md、SYSTEM、Pi 扩展及其 MCP 配置，也不带 shell 工具；Skill 使用下面的独立发现入口，不读取 Pi package/settings 的技能配置；文件只读工具用 Pi public factories（read/ls/find/grep），不带写入或执行工具。对话交给 Host 用的是 Pi Work 的同一份投影（`src/pi/pi-conversation.ts`），送到 Main 用 `recorder.ts`。助手聊天、交接记录和 Main 的记忆整理共用 `src/core/assistant-identity.ts`：请求的自定义 User-Agent 为 `AluDock-Assistant/<Dock 版本> (<平台>; node/<Node 版本>; <架构>)`。Pi 为特定服务商固定的请求身份保持不变。
   - **开头**（`opening.ts`）：第一次回复前向 Main 取“她会读到什么”，原样作为这次请求的 leading system message；不再追加写死的角色或工作约定，这些仅作为可编辑 persona.md 的出厂内容，已有文件不覆盖；会话文件里不保存 system message，每次构建上下文都用当时的开头。取不到时仍可回复：有上次的开头就沿用，否则说明人设和记忆未载入；通知主人，之后每轮再取。Reload、Work 重新打开、交接记录换入或 Main 的遗忘版本变化时重新取。
   - **谁叫醒她**（`reminders.ts`）：主人的消息走 `command.submit`；子 Work 的消息（`work_message`）、`dock_watch` 通知（`observation_delivery`）和她自己定的提醒到点，都写成对话里的一条消息（前两种与 Pi Work 同一种 `dock-work-message` / `dock-tools-watch` 记录，提醒是 `assistant-reminder`）。她空闲时它开始一轮回复（还没有可用模型时只写进对话），正在回复时在下一步加入这一轮；Work 连续叫醒她多少次都照样回复，不设上限，也不等主人开口（card #684）。别的顶层 Work 用 `dock_send` 发来的消息仍是带来源行的用户消息。
   - **每轮的现状**（`status.ts`、`works.ts`）：每轮回复开头写入一条隐藏消息 `assistant-status`：时间、是什么叫醒了她、她派出去的子 Work 和她盯着或替主人开的 Work 各自的状态（来自 `dock_list` 的短状态，加上它们最近一次发来的话的第一行）、没到点的提醒；主人其余的 Work 只给个数。有空闲、不欠结果的子 Work 时加一句“活了结了就用 `dock_stop` 停掉”（每个子 Work 占一个进程，她又不会重开对话）。它留在对话里不再改动，客户端不显示，也不送到 Main，写交接记录时不给模型读。
-  - **工具**：四个只读文件工具、与 Pi 共用定义的 `dock_attachment_list/resolve`（`src/worker/dock-attachment-tools.ts`）、五个记忆工具（`memory-tools.ts`）、`assistant_remind`，以及顶层 Work 的 Dock 工具（参数和执行与 Pi 共用 `src/worker/dock-tool-definitions.ts`；给模型看的说明是她自己的 `dock-tool-text.ts`，按她的处境写，共享文件新增 Dock 工具而她没有说明时编译不过），不含 `dock_wait` 和 `dock_spawn` 的 `withContext`：她的回合总是结束后等消息叫醒，她和主人的对话也不抄给子 Work：`dock_spawn` 的任务就是她写的那份，程序不另附主人的原话（card #684）。保留 `dock_deliver_file`，让她验看并发布已有成果文件，不因此增加写文件或执行命令的权限。她不亲自干活（Worker 声明 `handsOn: false`），所以她派出的子 Work 默认是能再派一层的主 Work（card #674）；她的 `dock_spawn` 说明写明这一点，以及不给 `dock_spawn`（例如只读 reviewer）就不能再派。Dock tools 的开关和 Pi Work 是同一个：她的 Worker 用同一个状态键（`DOCK_TOOLS_STATUS_KEY`）报告开关状态，内置 `/dock-tools on|off|status` 与 `/retry-handoff`，扩展可追加自己的命令，统一走 `command.catalog/submit`，不进对话；关着时工具仍在声明里（提示缓存不变），调用由 Host 拒绝，现状里写明她现在派不了活。`tool.list` 如实列出已注册工具及说明、参数和可用状态，不提供逐个开关；关闭 Dock tools 不影响文件与附件只读能力。发来的图片继续直接转视觉输入，文本附件可 resolve 后 read，PDF/ZIP 仍派子 Work 提取。
-  - **工具扩展**（`tool-extensions.ts`、`assistant/extensions-config.ts`）：唯一运行配置为 Main 助手工作区的 `extensions.json`。旧 SQLite 配置原样一次迁移，已有文件优先，冲突时旧内容留私有备份；已有文件可在记忆服务离线时加载，文件缺失才等旧配置迁移就绪。启动和空闲 Reload 加载本机 ESM 工厂，工厂取得 cwd、自己的 dataDir/config、通知/确认入口，以及现有 SDK `Models` 的目录和认证读取子集 `context.models`。该子集绑定助手已有 Main-owned ModelRuntime 的公开方法，不交出运行时内部对象；按指定通道获取有效认证，续期仍在 Main，工具和命令共用，不依赖聊天模型，也不新增登录管理或供应商专属 Host 协议。工厂返回 `tools?`、`commands?`、`skills?`、`dispose?`。工具沿原 AgentTool 路径；命令沿现有目录、`extension_command` 回执及通知路径，不请求模型、不写聊天上下文，取消信号也取消待答确认。平台保留名来自 `src/shared/local-control-command-names.json`，冲突命令逐条拒绝，保留模块原工具和其他命令。启用的扩展在 `resource.get` 中列为资源，扩展的加载或注册问题列入 Diagnostics，正常加载不算诊断。工厂、工具、命令和 dispose 的未知异常在扩展边界替换为安全说明，日志也只记自有失败类别、扩展标识与处理建议，不保留原异常对象或 cause；正常业务结果和进度不改，由可信扩展作者保证可公开。`tool.list.source` 保留扩展标识。代码是用户信任的本机代码，不是沙箱；随包 `builtin:web` 仍由 Worker 内 `builtin-extensions.ts` 装配，不依赖用户的 Pi 扩展安装。API、迁移和最小示例见[助手扩展](../agent/assistant-tool-extensions.md)。
+  - **工具**：四个只读文件工具、与 Pi 共用定义的 `dock_attachment_list/resolve`（`src/worker/dock-attachment-tools.ts`）、五个记忆工具（`memory-tools.ts`）、`assistant_remind`，以及顶层 Work 的 Dock 工具（参数和执行与 Pi 共用 `src/worker/dock-tool-definitions.ts`；给模型看的说明是她自己的 `dock-tool-text.ts`，按她的处境写，共享文件新增 Dock 工具而她没有说明时编译不过），不含 `dock_wait` 和 `dock_spawn` 的 `withContext`：她的回合总是结束后等消息叫醒，她和主人的对话也不抄给子 Work：`dock_spawn` 的任务就是她写的那份，程序不另附主人的原话（card #684）。保留 `dock_deliver_file`，让她验看并发布已有成果文件，不因此增加写文件或执行命令的权限。Registry 按 Main 的常驻助手身份判断委派权限，她派出的子 Work 默认是能再派一层的主 Work（card #674）；她的 `dock_spawn` 说明写明这一点，以及不给 `dock_spawn`（例如只读 reviewer）就不能再派。Dock tools 的开关和 Pi Work 是同一个：她的 Worker 用同一个状态键（`DOCK_TOOLS_STATUS_KEY`）报告开关状态，内置 `/dock-tools on|off|status` 与 `/retry-handoff`，扩展可追加自己的命令，统一走 `command.catalog/submit`，不进对话；关着时工具仍在声明里（提示缓存不变），调用由 Host 拒绝，现状里写明她现在派不了活。`tool.list` 如实列出已注册工具及说明、参数和可用状态，不提供逐个开关；关闭 Dock tools 不影响文件与附件只读能力。发来的图片继续直接转视觉输入，文本附件可 resolve 后 read，PDF/ZIP 仍派子 Work 提取。
+  - **工具扩展**（`tool-extensions.ts`、`assistant/extensions-config.ts`）：唯一运行配置为 Main 助手工作区的 `extensions.json`。旧 SQLite 配置原样一次迁移，已有文件优先，冲突时旧内容留私有备份；已有文件可在记忆服务离线时加载，文件缺失才等旧配置迁移就绪。显式标注 `api: "pi"` 的本机模块使用引擎的扩展加载器和 `ExtensionRunner`，根据模型动态注册工具，支持请求与工具钩子；不扫描编码模式的扩展目录。未标注的条目在启动和空闲 Reload 加载原有本机 ESM 工厂，工厂取得 cwd、自己的 dataDir/config、通知/确认入口，以及现有 SDK `Models` 的目录和认证读取子集 `context.models`。该子集绑定助手已有 Main-owned ModelRuntime 的公开方法，不交出运行时内部对象；按指定通道获取有效认证，续期仍在 Main，工具和命令共用，不依赖聊天模型，也不新增登录管理或供应商专属 Host 协议。工厂返回 `tools?`、`commands?`、`skills?`、`dispose?`。工具沿原 AgentTool 路径；命令沿现有目录、`extension_command` 回执及通知路径，不请求模型、不写聊天上下文，取消信号也取消待答确认。平台保留名来自 `src/shared/local-control-command-names.json`，冲突命令逐条拒绝，保留模块原工具和其他命令。启用的扩展在 `resource.get` 中列为资源，扩展的加载或注册问题列入 Diagnostics，正常加载不算诊断。工厂、工具、命令和 dispose 的未知异常在扩展边界替换为安全说明，日志也只记自有失败类别、扩展标识与处理建议，不保留原异常对象或 cause；正常业务结果和进度不改，由可信扩展作者保证可公开。`tool.list.source` 保留扩展标识。代码是用户信任的本机代码，不是沙箱；随包 `builtin:web` 仍由 Worker 内 `builtin-extensions.ts` 装配，不依赖用户的 Pi 扩展安装。API、迁移和最小示例见[助手扩展](../agent/assistant-tool-extensions.md)。
   - **Skill**（`src/worker/agent-skills.ts`）：复用 SDK 纯 `loadSkills/formatSkillsForPrompt`，发现工作区 `.pi/skills`、向上至仓库根的 `.agents/skills`、Home 下 `.aludock/skills` 和 `.agents/skills`，以及工厂/配置显式声明的来源。本机扩展双方都未声明 `skills` 时，默认发现模块旁的 `skills/`；目录缺省正常，显式空数组可关闭默认发现。这里只发现手册，不扫描可执行模块。提示只放名称、用途与读取位置，正文按需 `read`；启动、正常新回复和 Reload 刷新，索引未变不重建 system。错误手册只进入资源诊断，不卸工具。`resource.get/content` 复用 `src/worker/resource-files.ts` 的同一引用与读取路径。普通 Pi 仍经原资源加载器，保留 noSkills、排除规则及项目信任，不把新增目录从旁路塞进它的加载入口。
   - **一轮回复**：pi-agent-core 执行工具并继续请求模型，助手不另设每轮请求次数上限。上游一时失败（pi-ai 的 `isRetryableAssistantError`）按 2、6、15 秒重试三次，失败的那次留在会话里、用 context edit 从上下文拿掉。回复期间到达的主人消息进她自己的队列（`queue_update` / `dock_queue_consumed`），`steer` 在下一步加入，`followUp` 等当前回答结束；Stop 之后队列里的消息照 Pi 的做法开始下一轮，「取回 Queue」把它们拿回去。
-  - **交接记录**（`handoff.ts`）：她的对话不重开。助手设置可改启动阈值、保留最近原话的量和完整写作提示词，Main 保存并返回唯一默认正文；Worker 不在后面追加不可编辑的写作规则，只另附原对话和旧记录。自动值是模型窗口的一半（最多 10 万 token）启动、保留启动值的 30%（最多 2 万 token）；等待阈值是启动值的 1.5 倍。实际保留预算取当前模型的自动启动值和所选启动值中较小的一个，留出较早内容（减 1）；手填保留量超过它时只收敛运行时目标，不改写 Main 的保存值。切点按完整轮次，实际留下的原话可能更多。所有计算只在 Worker。每次整理检查异步读取 Main 的设置，聊天和切模型不等读取；首次没成功读到不整理、保留完整对话，已有有效配置后读取失败则沿用它并提示，下次检查重读。写交接记录沿用当前聊天模型，不指定固定输出上限；开始后改设置只影响下一次。后台写时照常聊天，写好后在两轮回复之间采用；达到等待阈值时，在下次模型请求前等正在写的记录或当场写，并在该处采用；上次写失败、仍在退避期内且没有在写时不当场写，直接继续请求模型。采用时写入 Pi 会话的 compaction 记录，重新取开头。
+  - **交接记录**（pi-dock 的 `assistant-handoff.ts`）：她的对话不重开。助手设置可改启动阈值、保留最近原话的量和完整写作提示词，Main 保存并返回唯一默认正文；Worker 不在后面追加不可编辑的写作规则，只另附原对话和旧记录。自动值是模型窗口的一半（最多 10 万 token）启动、保留启动值的 30%（最多 2 万 token）；等待阈值是启动值的 1.5 倍。实际保留预算取当前模型的自动启动值和所选启动值中较小的一个，留出较早内容（减 1）；手填保留量超过它时只收敛运行时目标，不改写 Main 的保存值。切点按完整轮次，实际留下的原话可能更多。所有计算只在 Worker。每次整理检查异步读取 Main 的设置，聊天和切模型不等读取；首次没成功读到不整理、保留完整对话，已有有效配置后读取失败则沿用它并提示，下次检查重读。写交接记录沿用当前聊天模型，不指定固定输出上限；开始后改设置只影响下一次。后台写时照常聊天，写好后在两轮回复之间采用；达到等待阈值时，在下次模型请求前等正在写的记录或当场写，并在该处采用；上次写失败、仍在退避期内且没有在写时不当场写，直接继续请求模型。采用时写入 Pi 会话的 compaction 记录，重新取开头。
   - **失败与重试**：写失败保留完整对话，首次失败通知主人。常规后台检查按 5、15、30、60 分钟退避，之后保持 60 分钟；到时不会自行唤醒助手，有对话活动才检查。主人也可在助手设置或状态页点「立即重试」，或执行 `/retry-handoff` 跳过等待。对话上方黄条只显示「工具扩展」的加载情况和「滚动整理」的短状态（设置读取问题、失败或正在重试时）；具体问题由状态页的 Diagnostics 列出。
   - **手动整理**：`/compact`（命令中心「立即整理对话」）不等阈值或退避，立即整理较早的完整轮次，可为这次附加说明。已有整理在写或待采用时沿用该份记录，成功采用后才返回；没有可整理内容则说明原因。只有手动整理发 `compaction_start` / `compaction_end`，中止可取消尚未提交的手动整理。
   - **客户端看到的对话**：从倒数第二份交接记录开始往后（没有或只有一份时是全部）。更早的内容留在会话文件里，用助手页的搜索找。原因是 Host 在每个存档点都拿整段对话，而她的对话不会重开。
@@ -138,12 +136,12 @@ Pi adapter 直接从 `SessionManager.getTree()` 产生 Protocol V2 的 compact `
 
 ## 一个 Worker 要回答什么
 
-Host 不认识 Pi，只认下面这套约定。任何一种 Agent 的 Worker 照此回答，就是一个完整的 Work；`test/fixtures/plain-worker.ts` 是最小的例子（复述收到的话、把对话存成一个文件，Pi 特有的东西全部为空）。
+`WorkerAgent` 是同一个 Worker 进程中会话对接私有通信的接口，不是供不同引擎注册的服务。客户端继续看到原有 `pi-sdk` 和 `dock-assistant` 标识。
 
-**进程两头的公共部分**在 `src/worker/`，各种 Agent 共用，不在其中写 Agent 自己的规则：
+**两种模式共用一条启动路径**：
 
-- Host 侧 `createWorkerInstance`：一种 Agent 只交出两样东西，客户端看到的 `executor.kind/version`，以及怎样启动它的进程（入口文件、cwd、它自己的启动输入、要加进 workspace 环境的变量）。连接、身份核对、超时、事故记录、`ManagedInstance` 的组装都相同。Pi 的那一份是 `src/pi/create-pi-instance.ts` 和 `pi-worker-launch.ts`。
-- Worker 侧 `runAgentWorker`（`worker-shell.ts`）：读 `ALU_DOCK_WORKER_IDENTITY` 和 `ALU_DOCK_WORKER_INIT`，先用 `dock.identity` 向 Host 核对身份并取得“这个 Worker 可以向 Host 要什么”，再让这种 Agent 构建自己（`create(init, host)`）。构建失败发 `fatal`，成功发 `ready`；之后把 Host 的请求交给 Agent、把 Agent 的信号和答复带上当前状态发回 Host；Host 断开或发来 `dispose` 时收尾退出。Agent 实现 `WorkerAgent`：`dispatch`、`control`、`subscribe`、`state`、`dispose`。
+- Host 侧 `src/pi/create-pi-instance.ts` 在 `createPiInstance` 内构造启动参数。`AgentWorkerConnection` 用 `piWorkerLaunch` 启动进程，只有 Main 创建并授予助手服务端口的常驻 Work 才能使用 `dock.assistant`。
+- Worker 侧 `runAgentWorker`（`worker-shell.ts`）：读 `ALU_DOCK_WORKER_IDENTITY` 和 `ALU_DOCK_WORKER_INIT`，先用 `dock.identity` 向 Host 核对身份并取得“这个 Worker 可以向 Host 要什么”，再由 `src/pi/pi-worker-entry.ts` 建立共用的模型来源和速度设置，按 `coding` 或 `assistant` 打开会话。构建失败发 `fatal`，成功发 `ready`；之后把 Host 的请求交给 Agent、把 Agent 的信号和答复带上当前状态发回 Host；Host 断开或发来 `dispose` 时收尾退出。Agent 实现 `WorkerAgent`：`dispatch`、`control`、`subscribe`、`state`、`dispose`。
 
 **状态**（`AgentWorkerState`，随 `ready`、每个信号和每个答复带回）：会话 ID、会话文件、是否正在回复（`isStreaming`）、是否正在压缩、当前模型和 thinking、token 与费用统计。`durableSessionFile` 是这个 Work 之后能凭它重新打开的文件：Host 把它记进 catalog，Host 重启或 Worker 崩溃后用它再启动一个 Worker（启动输入里带着这个文件）。没有它的 Work 不能恢复。
 
@@ -246,7 +244,7 @@ Agent 通过 observation 已建立的 reverse-capability 形状访问 Host-owned
 2. Registry 在创建/reopen Worker 时注入 HostPort；
 3. `AgentWorkerConnection` 只从已认证连接上下文取得 `sourceInstanceId`，并继续使用 host epoch、runtime generation、worker incarnation 和 ordered private envelope fencing；Worker request 不能自行声明 caller identity；
 4. Worker bootstrap 只在 Host 授予对应 `dock.*` capability 时建立一个小型 bridge；
-5. Agent adapter 用 inline extension/tool 或其他 runtime-native API 暴露能力；使用说明可随包提供为 Skill 或按需阅读的工具手册。
+5. Worker 用引擎工具或显式启用的扩展提供能力；说明可随包提供为 Skill 或按需阅读的手册。
 
 每项能力保留自己的 closed request/result、bounds 和开关规则。公开业务 DTO 统一在 Protocol V2 定义一次；private envelope 只验证 source binding、路径等 Host-private fact 和跨进程边界。
 
@@ -297,21 +295,17 @@ Extension component 和 Promise 留在 Worker。Worker 负责 component render�
 
 Extension command 仍通过完整 Agent input 语义执行，不另建第二条命令通道。Worker 在执行前确认当前输入确实命中已注册的 Extension command，并只在该 handler 尚未结束时，把同一次提交已有的 `operationId` 附到 `extension.notification`。它只表达来源关联：通知仍不是 conversation record。handler 返回后遗留的 timer、后台任务以及其他被动 Extension 通知不携带该 ID；Host 不按文本、时间或命令名称猜测来源。
 
-## 新增 Agent 或能力
+## 引擎能力与验证
 
-新增使用现有 Dock 能力的 Agent时，只增加 Worker adapter 和 runtime kind 注册，不修改 Pi adapter和不相关客户端：照[一个 Worker 要回答什么](#一个-worker-要回答什么)实现 `WorkerAgent`，用 `runAgentWorker` 做入口、`createWorkerInstance` 做 Host 侧创建。
+新能力由实际用途决定。共用的请求、会话或工具能力改在 pi-dock；权限、记忆和 Work 协作仍以 Dock 的事实为准。需要对客户端暴露的新能力在 Protocol V2 定义一次。
 
-Agent 出现新的真实能力时，在 Protocol V2 定义一次，由提供该能力的 Worker adapter 产生，再由需要它的客户端实现。Host 只有在这项能力确实增加新的控制或生命周期规则时才需要变化。
-
-## Pi SDK 升级
-
-频繁的 Pi 版本升级使用独立的[兼容性准入门](../pi-sdk-upgrades.md)，不混入普通测试套件。入口是 `npm run test:sdk-upgrade`，场景实现在 `test/pi-sdk-compat/`；它经过真实 Dock/Worker/Pi public SDK 边界，但只连接本机确定性 transport，不访问外部模型。
+pi-dock 依赖变动使用独立的[兼容性准入门](../pi-sdk-upgrades.md)，不混入普通测试套件。入口是 `npm run test:sdk-upgrade`，场景实现在 `test/pi-sdk-compat/`；它经过真实 Dock/Worker/Pi public SDK 边界，但只连接本机确定性 transport，不访问外部模型。
 
 ## 代码范围
 
-- `src/worker/`：各种 Agent 共用的 Worker 两头：私有通信（`worker-protocol.ts`）、进程监管（`worker-process.ts`）、Host 侧连接与创建（`agent-worker-connection.ts`、`create-worker-instance.ts`）、Worker 侧外壳（`worker-shell.ts`），顶层 Work 给模型的 Dock 工具的名称、说明、参数和每次调用向 Host 问什么（`dock-tool-definitions.ts`，Pi 扩展从这里注册），以及把 Dock 工具结果写成给模型看的文字（`dock-tools-client.ts`、`child-messages.ts`）。不依赖 Pi。
-- `src/pi/`：Pi Worker 的入口、Pi adapter 与 Dock capability extensions。`pi-conversation.ts` 是 Pi 格式会话交给 Host 的对话，不依赖 Pi agent runtime。
-- `src/assistant-agent/`：个人助手自己的 Agent 和它的 Worker 入口；`src/assistant/` 是 Main 上保管她的人设和记忆的服务。
+- `src/worker/`：通信（`worker-protocol.ts`）、进程监管（`worker-process.ts`）、Host 侧连接（`agent-worker-connection.ts`）、Worker 侧外壳（`worker-shell.ts`）和 Dock 工具（`dock-tool-definitions.ts`、`dock-tools-client.ts`、`child-messages.ts`）。
+- `src/pi/`：创建和启动 Worker、接入编码会话与 Dock 扩展。`pi-model-commands.ts` 与 `pi-conversation.ts` 共用模型操作和对话读取；模式决定保存偏好与可见历史范围。
+- `src/assistant-agent/`：接入助手会话、工具与 Main 的能力。`src/assistant/` 是 Main 上保管人设和记忆的服务。
 - `skills/dock-attachments/`、`docs/agent/dock-tools.md`：随包发布的附件 Skill 与 Dock tools 使用手册。
 - `src/control/`：Host control、Worker supervision 与 session routing。
 - `src/core/`：Dock 自己的协议数据与跨实现概念，不依赖 Pi runtime。

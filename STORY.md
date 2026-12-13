@@ -23,23 +23,17 @@ Dock 分为 host 和 worker。
 - 对外提供统一接口，上面可以有很多 UI 实现：WebUI、TUI、远端 App。
 - 组建 host 集群，管理客户端配对。
 
-理想中 Host 管理 agent 的工作身份与生命周期，各 agent 保留自己的能力和运行方式。每个客户端按需实现界面；某个入口尚未支持的能力，在 agent 和其他支持它的入口中继续可用。
+Host 管理每份工作的身份与生命周期。各个 Work 有自己的进程、会话、工具权限和运行状态。每个客户端按需实现界面；某个入口尚未支持的能力，在 agent 和其他支持它的入口中继续可用。
 
 **Worker 是 agent 的运行环境。**一份工作实例对应一个由 host 管理的 worker。
 
 **自带 Client 是 AluDock 的第一方自维护的客户端入口。**Desktop 与 Android Client 和 Hub/Work TUI 一样属于同一个 AluDock 产品，统一通过 Protocol V2 连接 Host，不直连 Worker。其他自定义 Client 也通过同一协议独立实现和维护。
 
-worker 可以由不同的 agent 实现。Pi 提供完整的编码工作环境；阿露使用独立的助手 Worker，不依赖 Pi 的编码 agent。
+**一套引擎，两种模式，多份独立的工作。** pi-dock 是 Alu Dock 自己的 Agent 引擎。编码模式提供完整的项目开发环境；助手模式服务常驻的阿露。两者共用模型调用、会话、工具执行与扩展机制，按各自的用途组织上下文和开放工具。助手不会因为共用引擎而加载项目指令、获得命令执行权或把私人记忆带进编码 Work。
 
-另外要实现的还有：
+每份工作仍在自己的 Worker 进程中运行。可以同时有很多 Work、互相协作、单独中止和恢复。这里的多实例不要求支持多套异构 Agent 引擎。语音、QQ Bot 和新的模型接口等真正需要时再决定怎么接，不为它们预留整套运行环境。
 
-- 给语音助手用的简化 agent 环境；
-- 给 QQ 等 bot 用的简化 agent 环境；
-- 自己的 LLM API 接入；
-
-多 agent 是 Dock 的基础架构。Pi 在其中提供一个重要且完整的 worker 实现，其他 agent 按各自运行需求接入。
-
-Pi Worker 有一套自己专属的 TUI，配色来自阿露的角色立绘。它负责 Pi Worker 的使用界面；host 和其他 worker 按各自职责发展。官方 Desktop/Android Client 是跨 Agent 的 Dock Client，按 Host、Worker 和 Protocol V2 提供的能力实现界面。
+官方 Desktop/Android Client、Hub/Work TUI 和自定义 Client 通过同一套 Protocol V2 使用这些工作。
 
 ## 使用者
 
@@ -74,15 +68,11 @@ Host 崩溃或被系统强制终止，算工作中断，不算叫停。重启后
 
 以上是已定体验要求，未达到时直接按 bug 修复。界面文案说清用户遇到的状态和可执行动作；admission、projection、controller、lease、cursor、generation、mutation、UUID 和异常类名留在工程诊断中，不出现在用户界面。
 
-## 接入已有 agent 的规矩
+## 引擎怎么演进
 
-接入已有 agent 时，保留它完整的功能。使用体验上该对齐的地方要对齐。
+以 Alu Dock 的使用体验和维护成本决定引擎的演进。上游 Pi 是可选的技术来源，按需吸收安全修复、缺陷修复和有用的新功能。与上游整版同步的便利性不优先于产品需求。
 
-能力可以暂缓接入，并明确列出未接入项。
-
-做简化版之前，先看原有实现（比如 stock Pi 是怎么做的），然后写清楚三件事：省略了哪些能力、原因是什么、哪些用户和使用场景会受影响。
-
-我上手用一段时间后会指出哪些必须补齐，届时按我的决定对齐。
+保留已有 Work、会话、配置、凭据、助手的记忆和私人扩展。共用能力只实现一次，真正不同的行为由各模式负责。需要调整既有能力时，先说明影响和理由，再决定如何迁移。
 
 Dock 不审查、不猜测、不改写 agent 的内容，也不根据文本长相替我或替 agent 做决定。
 

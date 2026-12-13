@@ -1,7 +1,7 @@
 import { childTaskOperation } from "../core/dock-tools.js";
 import { unconfirmedDelivery, type RecoveredChildReceipt, type WorkRecovery } from "../core/work-progress.js";
 import { randomUUID } from "node:crypto";
-import { DEFAULT_ASSISTANT_DISPLAY_NAME } from "../core/assistant.js";
+import { ASSISTANT_EXECUTOR_KIND, DEFAULT_ASSISTANT_DISPLAY_NAME } from "../core/assistant.js";
 import type { SystemService } from "./system-service.js";
 import { mkdir, realpath, stat } from "node:fs/promises";
 import { resolve } from "node:path";
@@ -392,10 +392,7 @@ export class DockRegistry implements LocalDockToolsHostPort {
     }
   }
 
-  /**
-   * Card #674: the Works that do the work themselves count, and they get one level of helpers. A top-level
-   * Work may start child Works; so may a lead, the child of a Work that only coordinates.
-   */
+  /** A top-level Work and a lead delegated by the resident assistant can each start helpers. */
   private mayStartChildren(instance: ManagedInstance): boolean {
     return instance.parentId === undefined || this.childGrants.get(instance)?.role === "lead";
   }
@@ -421,7 +418,7 @@ export class DockRegistry implements LocalDockToolsHostPort {
       const extra = allowedTools.filter((name) => !ceiling.includes(name) && name !== DOCK_REPORT_TOOL);
       if (extra.length > 0) throw new Error(`A child Work cannot use tools you were not given: ${extra.join(", ")}.`);
     }
-    const lead = !parent.handsOn && (allowedTools === undefined || allowedTools.includes(DOCK_SPAWN_TOOL));
+    const lead = this.isResidentAssistant(parent.id) && (allowedTools === undefined || allowedTools.includes(DOCK_SPAWN_TOOL));
     return { parentId: parent.id, ...(allowedTools === undefined ? {} : { allowedTools }), role: lead ? "lead" : "helper" };
   }
 
@@ -945,7 +942,7 @@ export class DockRegistry implements LocalDockToolsHostPort {
     const resident = this.catalog.current().instances.find((record) => record.assistant && record.parentId === undefined);
     if (resident?.id !== instanceId) return false;
     const snapshot = this.instances.get(instanceId)?.snapshot();
-    return snapshot?.lifecycle === "active" && snapshot.parentId === undefined && snapshot.executor.kind === "dock-assistant";
+    return snapshot?.lifecycle === "active" && snapshot.parentId === undefined && snapshot.executor.kind === ASSISTANT_EXECUTOR_KIND;
   }
 
   dockToolsEnabled(sourceInstanceId: string): boolean {

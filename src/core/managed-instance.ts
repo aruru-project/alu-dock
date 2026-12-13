@@ -1,5 +1,6 @@
 import { createHash, randomUUID } from "node:crypto";
 
+import { ASSISTANT_EXECUTOR_KIND } from "./assistant.js";
 import { truncateWithEllipsis as truncate } from "./bounded-text.js";
 import { InstanceEventJournal } from "./instance-event-journal.js";
 import { InstanceCommandScheduler, type InstanceCommandDecision, type InstanceCommandLease, type InstanceProjectionReadReservation } from "./instance-command-scheduler.js";
@@ -236,8 +237,6 @@ export interface ManagedInstanceOptions {
   modelSpeed?: ModelSpeedSelection;
   /** Opened as the personal assistant (card #295); fixed at creation. */
   assistant?: true;
-  /** Declared by the kind of Agent; default true. See `handsOn`. */
-  handsOn?: boolean;
 }
 
 interface AssistantOutcome {
@@ -411,12 +410,6 @@ export class ManagedInstance {
   get modelSpeed(): ModelSpeedSelection | undefined { return this.modelSpeedValue && { ...this.modelSpeedValue }; }
   readonly parentId: string | undefined;
   readonly assistant: boolean;
-  /**
-   * Its Agent does the work itself, editing files and running commands, as Pi does. A child Work under
-   * it is its helper and starts none of its own; under an Agent that only coordinates, such as the
-   * resident assistant, a child Work does the work and may hand parts of it out (card #674).
-   */
-  readonly handsOn: boolean;
   // Retained only for this Work and its canonical cwd, never written to Pi's directory trust store.
   private projectTrustedValue: boolean | undefined;
   private readonly deliverables = new InstanceDeliverables();
@@ -490,7 +483,6 @@ export class ManagedInstance {
     this.parentId = options.parentId;
     this.modelSpeedValue = options.modelSpeed && { ...options.modelSpeed };
     this.assistant = options.assistant === true;
-    this.handsOn = options.handsOn ?? true;
     this.projectTrustedValue = options.projectTrusted;
     this.workerConfigValue = options.workerConfig === undefined
       ? undefined
@@ -857,7 +849,7 @@ export class ManagedInstance {
   }
 
   setAssistantDisplayName(name: string): void {
-    if (!this.assistant || this.executorIdentity.kind !== "dock-assistant" || this.assistantDisplayName === name) return;
+    if (!this.assistant || this.executorIdentity.kind !== ASSISTANT_EXECUTOR_KIND || this.assistantDisplayName === name) return;
     this.assistantDisplayName = name;
     if (this.committedSnapshotValue) this.committedSnapshotValue = { ...this.committedSnapshotValue, displayName: name };
     this.appendEvent("session.info_changed", { name: this.name, displayName: name });

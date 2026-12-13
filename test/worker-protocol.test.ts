@@ -377,7 +377,8 @@ test("a cancelled image reply cannot kill the replacement Worker or overwrite it
     for (const mode of ["late", "future", "noncanonical", "unknown", "pending-nonimage"]) {
       const { session } = await AgentWorkerConnection.create({
         identity: { hostEpoch: "host-test", instanceId: "instance-test", runtimeGeneration: 1 },
-        cwd: root, launch: (environment) => ({ entry, cwd: root, init: {}, environment }),
+        init: { mode: "coding", cwd: root, agentDir: join(root, "agent"), projectTrusted: false },
+        workerEntry: entry,
         extensionUiBroker: new ExtensionUiBroker(),
         workerEnvironment: { PATH: process.env.PATH, HOME: root, USERPROFILE: root, PI_OFFLINE: "1",
           XDG_CONFIG_HOME: join(root, "config"), XDG_DATA_HOME: join(root, "data"), XDG_STATE_HOME: join(root, "state"),

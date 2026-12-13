@@ -3,11 +3,11 @@ import { resolvePiStartingModel } from "./pi-starting-model.js";
 import { workerToolSelection } from "./worker-tool-policy.js";
 import { ModelSpeedRuntime } from "../worker/model-speed-runtime.js";
 import { bundledDockSkillPath } from "../worker/agent-skills.js";
-import { capJsonItems, documentResource, MAX_PROJECTION_ITEMS, projectResources, resolveResourceFile } from "../worker/resource-files.js";
+import { capJsonItems, documentResource, MAX_PROJECTION_ITEMS, projectResources, resolveFileSource } from "../worker/resource-files.js";
 import { createHash, randomUUID } from "node:crypto";
-import { existsSync, lstatSync, realpathSync } from "node:fs";
+import { existsSync } from "node:fs";
 import { realpath } from "node:fs/promises";
-import { basename, join, relative, resolve } from "node:path";
+import { basename, join, resolve } from "node:path";
 
 import {
   type AgentSession,
@@ -42,7 +42,6 @@ import {
   MAX_STOP_CLEANUP_ERROR_CHARS,
   MAX_TEXT_CHARS,
   type ConversationFrame,
-  type ConversationImageBody,
   type ImagePathDto,
   type TreeNodeDto,
 } from "../core/instance-dto.js";
@@ -62,17 +61,13 @@ import type {
   AgentCleanupResult,
   AgentCommandPreflightResult,
   AgentCompactionResult,
-  AgentConversationContentPage,
-  AgentConversationHistoryPage,
   AgentEvent,
   AgentForkResult,
-  AgentHistoryEntry,
   AgentCommandCatalogBody,
   AgentCommandCompletionsBody,
   AgentCommandContentBody,
   AgentInputKind,
   AgentInvokeContext,
-  AgentModelListBody,
   AgentModelState,
   AgentResourceProjectionBody,
   AgentSessionListBody,
@@ -109,9 +104,9 @@ import {
   compareToolDtos,
 } from "../core/config-projection.js";
 import { parseSessionTreeResult, type SessionTreeResult } from "../control/protocol.js";
-import { AgentModelNotFoundError, AgentSettingsWriteError, AgentUnknownToolError } from "../core/agent-worker.js";
+import { AgentSettingsWriteError, AgentUnknownToolError } from "../core/agent-worker.js";
 import { configurePiNetwork } from "./configure-pi-network.js";
-import { projectPiModelList } from "./pi-model-list.js";
+import { dispatchPiModel, projectPiModelState, type PiModelChoice } from "./pi-model-commands.js";
 import { GitBranchObserver, type GitBranchObserverPort } from "./git-branch-observer.js";
 import { createPiExtensionUiContext } from "./pi-extension-ui-adapter.js";
 import { piToolResultNormalizerExtension } from "./pi-tool-result-normalizer.js";
@@ -134,7 +129,6 @@ import {
   safeRequiredText,
   trimTokenMap,
   unicodeSafeEnd,
-  type PiConversationSource,
   type PiImageContent,
 } from "./pi-conversation.js";
 import { ownCanonicalShowImage, showImageExtension } from "./show-image-extension.js";
@@ -196,7 +190,6 @@ export interface PiAgentAdapterOptions {
   prepareSystemReload?: (config: JsonObject | undefined, services: AgentSessionServices) => Promise<(success: boolean) => void>;
   commitReplacement?: (change: { operationId: string; kind: ReplacementKind; previousSessionFile?: string; sessionFile?: string }) => Promise<void>;
   commitRuntimeError?: (failure: { operationId: string; kind: ReplacementKind; error: unknown; recoverySessionFile?: string }) => Promise<void>;
-  isSessionFileDurable?: (path: string) => boolean;
   extensionUiBroker?: PiExtensionUiLifecyclePort;
   uiContext?: ExtensionUIContext;
   uiContextFactory?: () => ExtensionUIContext;
@@ -221,8 +214,6 @@ export interface CreatePiAgentAdapterOptions {
   cwd: string;
   agentDir: string;
   sessionDir?: string;
-  tools?: string[];
-  excludeTools?: string[];
   /** Pi owns the meaning of these JSON-safe createAgentSession fields. */
   workerConfig?: JsonObject;
   /** A child Work, which reports only to the Work that created it; a lead also manages child Works of its own. */
@@ -365,24 +356,6 @@ export class PiAgentAdapter {
   get isStreaming(): boolean { return this.active?.session.isStreaming ?? false; }
   get isPreparing(): boolean { return this.active !== undefined && piIsPreparing(this.active); }
   get isCompacting(): boolean { return this.active?.session.isCompacting ?? false; }
-  getDurableSessionFile(): string | undefined {
-    const path = this.active?.session.sessionFile;
-    if (path === undefined) return undefined;
-    try {
-      if (this.options.isSessionFileDurable) return this.options.isSessionFileDurable(path) ? path : undefined;
-      const info = lstatSync(path);
-      const getuid = process.getuid;
-      const owned = typeof getuid === "function" ? info.uid === getuid() : process.platform === "win32";
-      return info.isFile()
-        && !info.isSymbolicLink()
-        && relative(realpathSync(path), resolve(path)) === ""
-        && owned
-        ? path
-        : undefined;
-    } catch {
-      return undefined;
-    }
-  }
   get diagnostics(): readonly unknown[] { return this.options.runtime.diagnostics; }
   get modelFallbackMessage(): string | undefined { return this.options.runtime.modelFallbackMessage; }
   getGitBranch(): string | undefined { return this.requireActive().gitBranchObserver?.branch; }
@@ -533,9 +506,15 @@ export class PiAgentAdapter {
       case "bash.run": return this.runBash(request.params.operationId, request.params.command, request.params.excludeFromContext);
       case "bash.abort": this.requireActive().session.abortBash(); return null;
       case "queue.dequeue": return this.clearQueue();
-      case "model.list": return this.listModels();
-      case "model.set": return this.selectModel(request.params.provider, request.params.modelId);
-      case "thinking.set": return this.setThinkingLevel(request.params.level);
+      case "model.list": case "model.set": case "thinking.set": {
+        if (request.type === "model.list") this.modelSpeed.refresh();
+        const binding = this.requireActive();
+        return dispatchPiModel(request, {
+          models: binding.services.modelRuntime, speed: this.modelSpeed,
+          current: () => this.getModelState(),
+          apply: choice => this.applyModelChoice(binding, choice),
+        });
+      }
       case "tool.list": return this.listTools();
       case "tool.set_active": return this.setActiveTools(request.params.names);
       case "settings.get": return this.getSettings();
@@ -544,10 +523,6 @@ export class PiAgentAdapter {
       case "command.catalog": return this.getCommands(request.params.prefix);
       case "command.content": return this.getCommandContent(request.params.command, request.params.cursor);
       case "command.complete": return this.getCommandCompletions(request.params.command, request.params.argumentPrefix);
-      case "session.history": return this.getHistory();
-      case "conversation.history": return this.getConversationHistory(request.params.cursor, request.params.limit, request.params.view);
-      case "conversation.content": return this.getConversationContent(request.params.contentRef, request.params.cursor, request.params.view);
-      case "conversation.image": return this.getConversationImage(request.params.contentRef);
       case "session.list": return this.listSessions(request.params.scope);
       case "session.switch": {
         if (context?.type !== "session_switch") throw new Error("Session switch requires resolved Host trust context");
@@ -568,6 +543,7 @@ export class PiAgentAdapter {
       case "session.fork": return this.fork(request.params.operationId, request.params.entryId, "before", "fork");
       case "session.clone": return this.fork(request.params.operationId, request.params.entryId, "at", "clone");
     }
+    return this.conversationReader.read(request, () => this.requireActive().session.sessionManager);
   }
 
   /** A copy of this conversation so far, saved as a new session for a child working in `cwd`. */
@@ -587,13 +563,7 @@ export class PiAgentAdapter {
     switch (request.type) {
       case "activate": this.activateInitial(); return null;
       case "resolve_session_target": return this.resolveSessionTarget(request.sessionFile);
-      case "resolve_file_source": {
-        if (request.kind === "published") {
-          const { dto: file, source } = this.options.publishedFiles.resolve(request.ref);
-          return { kind: "published", file, source };
-        }
-        return resolveResourceFile(this.getDocumentResources(), request.ref);
-      }
+      case "resolve_file_source": return resolveFileSource(request, this.options.publishedFiles, () => this.getDocumentResources());
       case "wait_for_idle": await this.waitForIdle(); return null;
       case "observation_delivery": throw new Error("Observation delivery must be handled by the Worker bridge");
       case "work_message": throw new Error("Work messages must be handled by the Worker bridge");
@@ -651,15 +621,6 @@ export class PiAgentAdapter {
     }
   }
 
-  async listModels(): Promise<AgentModelListBody> {
-    this.modelSpeed.refresh();
-    const binding = this.requireActive();
-    return {
-      ...projectPiModelList(await binding.services.modelRuntime.getAvailable(), model => this.modelSpeed.supported(model)),
-      availableThinkingLevels: [...binding.session.getAvailableThinkingLevels()],
-    };
-  }
-
   async listTools(): Promise<AgentToolProjection> {
     const session = this.requireActive().session;
     return projectVisibleTools(session);
@@ -687,17 +648,12 @@ export class PiAgentAdapter {
   }
 
   async getSettings(): Promise<SettingDto[]> {
-    this.modelSpeed.refresh();
     const { session, services } = this.requireActive();
     return [...projectPiSettings(services.settingsManager), this.modelSpeed.setting(session.model)];
   }
 
   async updateSetting(update: SettingUpdate): Promise<SettingDto> {
-    if (update.key === "modelSpeed") {
-      this.modelSpeed.refresh();
-      this.modelSpeed.update(update.value);
-      return this.modelSpeed.setting(this.active?.session.model);
-    }
+    if (update.key === "modelSpeed") return this.modelSpeed.setting(this.active?.session.model, update);
     assertPiSettingUpdate(update);
     const binding = this.requireActive();
     const key = update.key;
@@ -869,35 +825,6 @@ export class PiAgentAdapter {
     return { sessions: projected, total: sessions.length, truncated: projected.length < sessions.length };
   }
 
-  getHistory(): AgentHistoryEntry[] {
-    return this.conversationReader.entries(this.requireActive().session.sessionManager);
-  }
-
-  async getConversationHistory(cursor?: string, limit?: number, view?: "references"): Promise<AgentConversationHistoryPage> {
-    return this.conversationReader.history(this.requireActive().session.sessionManager, cursor, limit, view);
-  }
-
-  getConversationImage(contentRef: string): ConversationImageBody {
-    return this.conversationReader.image(this.conversationSource(), contentRef);
-  }
-
-  async getConversationContent(contentRef: string, cursor?: string, view?: "references"): Promise<AgentConversationContentPage> {
-    return this.conversationReader.content(this.conversationSource(), contentRef, cursor, view);
-  }
-
-  /**
-   * The active session, for a read that may not need it: an image the registry still holds is
-   * returned without one, so the lack of a session fails the read only when it asks for the session.
-   */
-  private conversationSource(): PiConversationSource {
-    try {
-      return this.requireActive().session.sessionManager;
-    } catch (error) {
-      const unavailable = (): never => { throw error; };
-      return { getSessionId: unavailable, getLeafId: unavailable, getLeafEntry: unavailable, getBranch: unavailable };
-    }
-  }
-
   getTree(): SessionTreeResult {
     const manager = this.requireActive().session.sessionManager;
     const nodes: TreeNodeDto[] = [];
@@ -938,36 +865,23 @@ export class PiAgentAdapter {
     return tracked;
   }
 
-  async selectModel(provider: string, modelId: string): Promise<AgentModelState> {
-    const binding = this.requireActive();
-    const model = binding.services.modelRuntime.getModel(provider, modelId);
-    if (!model || !(await binding.services.modelRuntime.checkAuth(provider))) throw new AgentModelNotFoundError(provider, modelId);
-    this.assertCleanSettingsBaseline(binding, "model");
+  private async applyModelChoice(binding: Binding, choice: PiModelChoice): Promise<void> {
+    this.assertCleanSettingsBaseline(binding, choice.key);
     const previousThinking = binding.session.thinkingLevel;
-    await binding.session.setModel(model, { preserveThinkingLevel: true });
-    binding.services.settingsManager.setDefaultModelAndProvider(model.provider, model.id);
+    if (choice.key === "model") {
+      const { model } = choice;
+      await binding.session.setModel(model, { preserveThinkingLevel: true });
+      binding.services.settingsManager.setDefaultModelAndProvider(model.provider, model.id);
+    } else {
+      binding.session.setThinkingLevel(choice.level);
+    }
     this.saveChangedThinkingPreference(binding, previousThinking);
-    await this.persistSettings(binding, "model");
-    return this.getModelState();
-  }
-
-  async setThinkingLevel(level: ThinkingLevel): Promise<AgentModelState> {
-    const binding = this.requireActive();
-    this.assertCleanSettingsBaseline(binding, "thinking");
-    const previousThinking = binding.session.thinkingLevel;
-    binding.session.setThinkingLevel(level);
-    this.saveChangedThinkingPreference(binding, previousThinking);
-    await this.persistSettings(binding, "thinking");
-    return this.getModelState();
+    await this.persistSettings(binding, choice.key);
   }
 
   getModelState(): AgentModelState {
     const session = this.requireActive().session;
-    return {
-      model: session.model ? { provider: session.model.provider, id: session.model.id } : undefined,
-      thinkingLevel: session.thinkingLevel,
-      availableThinkingLevels: [...session.getAvailableThinkingLevels()],
-    };
+    return projectPiModelState(session.model, session.thinkingLevel, session.getAvailableThinkingLevels());
   }
 
   getMetrics(): AgentSessionMetrics {
@@ -2156,18 +2070,14 @@ export async function createPiAgentAdapter(options: CreatePiAgentAdapterOptions)
       ...piCreateOptions,
       ...(startingNew && thinkingLevel !== undefined ? { thinkingLevel } : {}),
       ...(startingModel === undefined ? {} : { model: startingModel }),
-      ...(options.tools === undefined ? {} : { tools: options.tools }),
-      ...workerToolSelection(allowedTools, options.excludeTools ?? piCreateOptions.excludeTools),
+      ...workerToolSelection(allowedTools, piCreateOptions.excludeTools),
       // Worker-owned services and Session continuity cannot be replaced by wire JSON.
       services,
       sessionManager,
       sessionStartEvent,
       // Preserve existing plugin preferences; wire JSON cannot disable this contract.
       extensionModelMutationPolicy: "legacy-defaults",
-    });
-    const stream = result.session.agent.streamFunction;
-    result.session.agent.streamFunction = (model, context, options) => stream(model, context, {
-      ...options, onPayload: modelSpeed.wrap(options?.onPayload),
+      wrapPayload: hook => modelSpeed.wrap(hook),
     });
     // Pi already recorded settings for an empty session. On a copy, persist only this spawn's overrides.
     if (startingCopy && model !== undefined && result.session.model) sessionManager.appendModelChange(result.session.model.provider, result.session.model.id);

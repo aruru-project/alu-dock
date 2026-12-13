@@ -9,7 +9,8 @@ import type { WorkerIncidentRecorder } from "../core/worker-incident.js";
 import { parseAssistantRequest, type AssistantHostPort } from "../core/assistant.js";
 import { answerModelQuestion, type ModelHostPort } from "../model-service/service-process.js";
 import { AgentMutationEffectUnknownError, AgentQueryTimeoutError, AgentStartupTimeoutError, AgentUnavailableBeforeEffectError, survivesSessionReplacement } from "../core/agent-worker.js";
-import { WorkerProcess, type WorkerLaunch, type WorkerProcessTimeouts } from "./worker-process.js";
+import { piWorkerLaunch, type PiWorkerInitOptions } from "../pi/pi-worker-launch.js";
+import { WorkerProcess, type WorkerProcessTimeouts } from "./worker-process.js";
 import { captureWorkspaceShellEnvironment } from "../platform/workspace-shell-environment.js";
 import {
   ORDINARY_REVERSE_WORKER_CAPABILITIES, OrderedWorkerSender, WorkerFrameReceiver, decodeWorkerError, encodeWorkerError, validateAgentWorkerResult,
@@ -31,9 +32,9 @@ interface PendingCall {
 
 export interface CreateAgentWorkerConnectionOptions {
   identity: Omit<WorkerIdentity, "workerIncarnation">;
-  cwd: string;
-  /** The Worker kind's process, started in the workspace's environment. */
-  launch: (workspaceEnvironment: NodeJS.ProcessEnv) => WorkerLaunch;
+  init: PiWorkerInitOptions;
+  /** Test-only replacement for the Worker process entry. */
+  workerEntry?: string;
   extensionUiBroker: ExtensionUiBroker;
   workerTimeouts?: Partial<WorkerProcessTimeouts>;
   /** Test-only deterministic environment seam; production captures the workspace login shell. */
@@ -84,10 +85,13 @@ export class AgentWorkerConnection implements AgentWorkerConnectionPort {
     this.expectedGeneration = identity.runtimeGeneration;
     if (!options.initialDockToolsEnabled) this.reverseCapabilities.delete("dock.tools");
     if (options.modelHostPort) this.reverseCapabilities.add("dock.models");
-    if (options.assistantHostPort) this.reverseCapabilities.add("dock.assistant");
+    if (options.init.mode === "assistant") {
+      if (!options.assistantHostPort) throw new Error("This Host cannot reach the assistant, so the Work cannot be opened as her");
+      this.reverseCapabilities.add("dock.assistant");
+    }
     this.process = new WorkerProcess({
       identity,
-      launch: options.launch(workerEnvironment),
+      launch: piWorkerLaunch(options.init, workerEnvironment, options.workerEntry),
       timeouts: options.workerTimeouts,
       onSpawn: options.onWorkerSpawn,
     });
@@ -120,7 +124,7 @@ export class AgentWorkerConnection implements AgentWorkerConnectionPort {
   static async create(options: CreateAgentWorkerConnectionOptions): Promise<WorkerReady & { session: AgentWorkerConnection }> {
     const identity = { ...options.identity, workerIncarnation: randomUUID() };
     const workerEnvironment = options.workerEnvironment === undefined
-      ? await captureWorkspaceShellEnvironment(options.cwd)
+      ? await captureWorkspaceShellEnvironment(options.init.cwd)
       : { ...options.workerEnvironment };
     const session = new AgentWorkerConnection(options, identity, workerEnvironment);
     const startup = session.process.timeouts.startupMs;

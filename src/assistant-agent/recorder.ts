@@ -1,4 +1,4 @@
-import type { SessionEntry, SessionManager } from "@earendil-works/pi-coding-agent";
+import { ASSISTANT_DOCK_NOTE, ASSISTANT_STATUS_NOTE, type SessionEntry, type SessionManager } from "@earendil-works/pi-coding-agent";
 
 import {
   ASSISTANT_TOOL_NAMES,
@@ -14,7 +14,6 @@ import {
 import { isDockMessageText } from "../core/dock-tools.js";
 import { extractDockAttachmentContext } from "../pi/dock-attachment-context.js";
 import { WATCH_NOTICE_TYPE, WORK_MESSAGE_TYPE, WORK_WAKE_TYPE } from "../worker/dock-tools-client.js";
-import { DOCK_NOTE_TYPE, STATUS_NOTE_TYPE } from "./status.js";
 
 /** How her Worker asks the assistant service on Main; the Host names the Work that asks. */
 export interface AssistantCallPort {
@@ -129,7 +128,7 @@ type Block = { type: string; text?: string; name?: string; arguments?: unknown; 
 const WORK_SPEAKS = new Set<string>([WORK_MESSAGE_TYPE, WATCH_NOTICE_TYPE]);
 
 /** What Dock itself puts into her conversation for the model alone: not part of what was said. */
-const DOCK_ONLY = new Set<string>([WORK_WAKE_TYPE, STATUS_NOTE_TYPE, DOCK_NOTE_TYPE]);
+const DOCK_ONLY = new Set<string>([WORK_WAKE_TYPE, ASSISTANT_STATUS_NOTE, ASSISTANT_DOCK_NOTE]);
 
 /** A message that is neither the owner's nor hers: another Work's words, or another notice; undefined for Dock's own notes to the model. */
 function extensionEntry(base: { entryId: string; at: string }, customType: unknown, content: string | readonly Block[] | undefined): Omit<AssistantEntry, "parentId"> | undefined {

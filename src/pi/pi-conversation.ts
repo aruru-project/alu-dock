@@ -20,6 +20,7 @@ import type {
   AgentConversationHistoryPage,
   AgentEvent,
   AgentHistoryEntry,
+  AgentRequest,
   ClearedAgentQueue,
 } from "../core/agent-worker.js";
 import { sliceSemanticHistory, slimSemanticHistoryBlock, slimSemanticHistoryEntry } from "../core/history-pagination.js";
@@ -99,15 +100,27 @@ export class PiSessionConversation {
 
   constructor(private readonly options: { attachmentContextKey: Uint8Array; publishedFiles: TransientFileRegistry }) {}
 
+  /** Read only the branch shown by this mode. Already published images need no active session. */
+  read(
+    request: Extract<AgentRequest, { type: "session.history" | "conversation.history" | "conversation.content" | "conversation.image" }>,
+    session: () => PiConversationSource,
+  ) {
+    switch (request.type) {
+      case "session.history": return this.entries(session());
+      case "conversation.history": return this.history(session(), request.params.limit, request.params.cursor, request.params.view);
+      case "conversation.content": return this.content(session, request.params.contentRef, request.params.cursor, request.params.view);
+      case "conversation.image": return this.image(session, request.params.contentRef);
+    }
+  }
+
   /** Every record of the current branch, as the Host's checkpoint and `session.history` carry them. */
   entries(session: PiConversationSource): AgentHistoryEntry[] {
     const state = this.conversationState(session);
     return state.entries.map(({ source }) => this.conversationProjection(state, source));
   }
 
-  async history(session: PiConversationSource, cursor?: string, limit = 50, view?: "references"): Promise<AgentConversationHistoryPage> {
+  private history(session: PiConversationSource, limit: number, cursor?: string, view?: "references"): AgentConversationHistoryPage {
     const state = this.conversationState(session);
-    const boundedLimit = Math.max(1, Math.min(200, Math.floor(limit)));
     let end = state.entries.length;
     if (cursor !== undefined) {
       const continuation = this.conversationHistoryCursors.get(cursor);
@@ -116,7 +129,7 @@ export class PiSessionConversation {
     }
     // A continuation reads its accepted prefix, not tool results appended after
     // that page boundary (which could otherwise move an old semantic range).
-    const page = sliceSemanticHistory(state.entries.slice(0, end).map(({ semantic }) => semantic), end, boundedLimit);
+    const page = sliceSemanticHistory(state.entries.slice(0, end).map(({ semantic }) => semantic), end, limit);
     const selected = state.entries.slice(page.start, page.end);
     let entries = selected.map((item) => {
       const projected = this.conversationProjection(state, item.source);
@@ -154,17 +167,17 @@ export class PiSessionConversation {
     return bounded;
   }
 
-  image(session: PiConversationSource, contentRef: string): ConversationImageBody {
+  private image(session: () => PiConversationSource, contentRef: string): ConversationImageBody {
     const image = this.options.publishedFiles.image(contentRef)
-      ?? this.options.publishedFiles.image(contentRef, this.conversationState(session).imageSources.get(contentRef));
+      ?? this.options.publishedFiles.image(contentRef, this.conversationState(session()).imageSources.get(contentRef));
     if (image === undefined) throw new AgentConversationCursorError("Conversation image reference is stale");
     return image;
   }
 
-  async content(session: PiConversationSource, contentRef: string, cursor?: string, view?: "references"): Promise<AgentConversationContentPage> {
+  private content(session: () => PiConversationSource, contentRef: string, cursor?: string, view?: "references"): AgentConversationContentPage {
     const nativeImage = view === undefined ? this.options.publishedFiles.readImageContent(contentRef, cursor) : undefined;
     if (nativeImage !== undefined) return nativeImage;
-    const state = this.conversationState(session);
+    const state = this.conversationState(session());
     const image = this.options.publishedFiles.image(contentRef, state.imageSources.get(contentRef));
     if (image !== undefined) {
       if (view === "references") {

@@ -1,3 +1,4 @@
+import { lstatSync, realpathSync } from "node:fs";
 import { open, lstat, realpath } from "node:fs/promises";
 import { isAbsolute, relative, resolve } from "node:path";
 
@@ -6,6 +7,18 @@ import { SessionManager } from "@earendil-works/pi-coding-agent";
 import { isNativeAbsoluteLocalPath } from "../core/local-path.js";
 
 const MAX_SESSION_HEADER_BYTES = 64 * 1024;
+
+/** A file the Host can open this conversation from again: a real file of this user, not a link. */
+export function isDurableSessionFile(path: string): boolean {
+  try {
+    const info = lstatSync(path);
+    const getuid = process.getuid;
+    const owned = typeof getuid === "function" ? info.uid === getuid() : process.platform === "win32";
+    return info.isFile() && !info.isSymbolicLink() && relative(realpathSync(path), resolve(path)) === "" && owned;
+  } catch {
+    return false;
+  }
+}
 
 /** Trust preflight probe: bounded plain JSONL header reading, no Pi construction. */
 export async function resolvePiReopenTarget(sessionFile: string): Promise<{ cwd: string }> {

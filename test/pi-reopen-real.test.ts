@@ -18,7 +18,7 @@ test("real Pi reopens a persisted session as a fresh Dock generation without a m
     sessionDir,
     projectTrusted: true,
     name: "Persisted reopen fixture",
-    tools: [],
+    workerConfig: { tools: [] },
   });
   const originalSnapshot = original.snapshot();
   const sessionFile = originalSnapshot.executor.sessionFile;
@@ -45,7 +45,7 @@ test("real Pi reopens a persisted session as a fresh Dock generation without a m
     initialRuntimeGeneration: 2,
     createdAt,
     reopenedFrom: "host_lost",
-    tools: [],
+    workerConfig: { tools: [] },
   });
   try {
     const snapshot = reopened.snapshot();

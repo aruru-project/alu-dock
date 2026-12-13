@@ -2,6 +2,8 @@ import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
 
 import { controlRequestDescriptor } from "../control/protocol.js";
+import { parsePiWorkerInit, type PiWorkerInitOptions } from "../pi/pi-worker-launch.js";
+import { WorkerUiLifecycleCancelledError } from "../pi/worker-extension-ui.js";
 import { survivesSessionReplacement } from "../core/agent-worker.js";
 import type {
   AgentCommandPreflightResult, AgentEvent, AgentInvokeContext, AgentRequest, AgentWorkerControl, AgentWorkerState,
@@ -26,16 +28,13 @@ import {
   type WorkerIdentity,
 } from "./worker-protocol.js";
 
-/**
- * The Agent inside a Worker, of any kind. The shell carries the Host's requests to it and its events
- * and answers back; `docs/agent_maps/runtime.md` says what each must be.
- */
+/** One running session. The shell carries the Host's requests to it and its events and answers back. */
 export interface WorkerAgent {
   /** Answers one Protocol V2 Agent request; a submission reports how it was taken through `preflight` first. */
   dispatch(request: AgentRequest, context: AgentInvokeContext | undefined, preflight: (result: AgentCommandPreflightResult) => void): Promise<unknown>;
   /** Answers one of the Host's private controls. */
   control(control: AgentWorkerControl): Promise<unknown>;
-  /** The Host's own calls into the Worker's extension UI, for a kind that has one. */
+  /** The Host's own calls into a coding Work's extension UI. */
   hostCall?(capability: UiCapability, args: Record<string, unknown>): unknown;
   subscribe(listener: (event: AgentEvent) => void): () => void;
   state(): AgentWorkerState;
@@ -65,15 +64,6 @@ export interface WorkerHost {
   assistant?: <R extends AssistantRequest>(request: R) => Promise<AssistantResultFor<R>>;
 }
 
-export interface AgentWorkerOptions<Init> {
-  /** Reads the kind's own startup input. */
-  parseInit(raw: unknown): Init;
-  /** Builds the Agent, after the Host has proven its identity and said what this Worker may call. */
-  create(init: Init, host: WorkerHost): Promise<WorkerAgent>;
-  /** What a call to the Host is rejected with when the conversation it was made for is replaced. */
-  replacedCallError?: () => Error;
-}
-
 interface PendingHostCall {
   capability: UiCapability | DockCapability;
   resolve(value: unknown): void;
@@ -81,9 +71,9 @@ interface PendingHostCall {
 }
 
 /** Runs this process as one Work's Worker until the Host disposes it or goes away. */
-export async function runAgentWorker<Init>(options: AgentWorkerOptions<Init>): Promise<void> {
+export async function runAgentWorker(create: (init: PiWorkerInitOptions, host: WorkerHost) => Promise<WorkerAgent>): Promise<void> {
   const identity = parseWorkerIdentity(parseEnvJson("ALU_DOCK_WORKER_IDENTITY"));
-  const init = options.parseInit(parseEnvJson("ALU_DOCK_WORKER_INIT"));
+  const init = parsePiWorkerInit(parseEnvJson("ALU_DOCK_WORKER_INIT"));
   let generation = identity.runtimeGeneration;
   let hostGenerationSeen = generation;
   const sender = new OrderedWorkerSender(identity, (message, callback) => process.send!(message, undefined, undefined, callback));
@@ -182,7 +172,7 @@ export async function runAgentWorker<Init>(options: AgentWorkerOptions<Init>): P
   };
 
   try {
-    agent = await options.create(init, host);
+    agent = await create(init, host);
   } catch (error) {
     // The Host learns why this Work could not start (an unavailable chosen model, an
     // unreadable selected system) instead of only seeing the exit code.
@@ -196,8 +186,7 @@ export async function runAgentWorker<Init>(options: AgentWorkerOptions<Init>): P
     if (event.type === "dock_session_replaced") {
       generation += 1;
       sender.updateRuntimeGeneration(generation);
-      const replaced = options.replacedCallError ?? (() => new Error("The conversation this call was made for was replaced"));
-      for (const pending of hostCalls.values()) pending.reject(replaced());
+      for (const pending of hostCalls.values()) pending.reject(new WorkerUiLifecycleCancelledError());
       hostCalls.clear();
     }
   });

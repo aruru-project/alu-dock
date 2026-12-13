@@ -120,7 +120,7 @@ Client 发给 Host 的 hello/request 使用 closed JSON-safe shape，未知字�
 
 Protocol V2 是外部合同。Host 与 Worker 的内部重构不应要求现有 TUI 或 Web 客户端重写。
 
-`instance.worker-config.v1` 允许 `instance.create` 增加可选 `workerConfig` bounded JSON object。Generic Host 只在 wire、operation 和 durable catalog 边界验证 JSON 大小/深度并原样路由、恢复；字段名称和含义完全属于目标 Worker adapter，Host、Main/SubHost identity mapper 与客户端通用 DTO 不解释 Pi option。使用该字段的客户端必须在 hello 中要求 capability；不使用时 `instance.create` 保持既有 shape。`instance.ensure` 和 adopt 不接受该创建配置；Agent-facing `dock_create` 只允许选择 system ID 和起始模型（`model: {provider,id}`），不开放 generic workerConfig 编辑。
+`instance.worker-config.v1` 允许 `instance.create` 增加可选 `workerConfig` bounded JSON object。Generic Host 只在 wire、operation 和 durable catalog 边界验证 JSON 大小/深度并原样路由、恢复；会话选项由 Worker 解释，不能指定助手身份，Host、Main/SubHost identity mapper 与客户端通用 DTO 不解释 Pi option。使用该字段的客户端必须在 hello 中要求 capability；不使用时 `instance.create` 保持既有 shape。`instance.ensure` 和 adopt 不接受该创建配置；Agent-facing `dock_create` 只允许选择 system ID 和起始模型（`model: {provider,id}`），不开放 generic workerConfig 编辑。
 
 `workspace.list.v1` 是创建实例前唯一的目录发现能力。客户端明确传入 Host 文件系统中的绝对路径；Host 返回规范当前路径、上级路径、目录/目录符号链接和分页事实。它只使用 Host 运行用户已有的文件系统权限，不设置额外根目录或白名单，不读取文件正文、不执行 shell，也不改变任何 Host 或 Worker 的进程 cwd。浏览不创建目录，也不产生信任。`instance.create` 默认要求目录已经存在；只有明确传 `createDirectory: true`（`instance.create.directory.v1`）才在目标机器递归创建缺少的目录，然后执行原有 cwd 校验；这次新建的目录里没有项目资源，Work 直接以已信任打开，不发信任挑战（card #674），已存在的目录照常走 project trust。已存在的目录照常使用，已有文件不替换；后续创建未成功也不删除已建目录。`instance.ensure` 和 adopt 不提供这个选项。
 
@@ -331,7 +331,7 @@ Host 的 `SystemService` 由 Registry 持有，Host 的 system API 复用同一�
 
 ## 个人助手（`assistant.v1`）
 
-个人助手在 Main 上唯一常驻（#667、#670），出厂人设是阿露，名字和提示词都可编辑。人设、手写设定、对话与记忆由 Main 的助手服务保管，Worker 运行独立助手 Agent，snapshot 保留 `assistant: true` 和 `executor.kind: dock-assistant`。普通 Work 不带她的私人记忆。
+个人助手在 Main 上唯一常驻（#667、#670），出厂人设是阿露，名字和提示词都可编辑。人设、手写设定、对话与记忆由 Main 的助手服务保管，独立的 Worker 进程运行 pi-dock 助手模式，snapshot 保留 `assistant: true` 和 `executor.kind: dock-assistant`。普通 Work 不带她的私人记忆。
 
 - Main 启动后由 Registry 自动确保她在 `~/.aludock/assistant`。全局显示名来自 `assistant.settings.displayName`，默认 `alu`，独立于 Work 的会话标题；Host 经既有 `session.info_changed` 发布显示名，所有客户端读同一事实。名字读取不阻塞 Worker 启动：助手服务的 ready/自然恢复通知触发一次后台读取，失败保留已知名，Host 停止时退订并取消读取。常驻本身不调用模型；仅消息、提醒等实际事件叫醒她。
 - 升级时 Main 选择本机 catalog 中最近使用的助手对话，其余旧助手改为普通 Pi Work；SubHost 的旧助手全部改为普通 Pi Work。原会话文件与 Main 记忆库不删除。
@@ -379,7 +379,7 @@ Host 的 `SystemService` 由 Registry 持有，Host 的 system API 复用同一�
 Capability 表示当前 Host、Agent Worker 或客户端是否实现某项能力。
 
 - Agent 提供但客户端未实现的能力，只在该客户端不可用；
-- 新 Agent 实现现有能力时，不修改 Protocol V2 和其他客户端；
+- 编码和助手模式复用已有能力时，沿用同一份协议；
 - 真正的新 Agent 能力在 Protocol V2 定义一次，再由需要它的客户端实现；
 - capability 是客户端对 Host 的 fail-fast 功能探测。Host 按同一 canonical shape 完整返回内容；客户端使用既有能力无需预先申报，其他客户端的能力保持独立。兼容门和响应形状的扩展以真实客户端需求为依据。
 
