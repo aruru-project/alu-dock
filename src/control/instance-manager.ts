@@ -1,7 +1,6 @@
 import type { WorkDelivery, WorkDeliveryReceipt } from "../core/dock-tools.js";
 import type { WatchOnOwner } from "./instance-observation-service.js";
 import type { AttachmentService } from "./attachment-service.js";
-import type { ImagePathDto } from "../core/instance-dto.js";
 import type { InstanceSnapshot } from "../core/managed-instance.js";
 import type { MachineDto } from "../core/machine-dto.js";
 import { InstanceNotFoundError, type DockRegistry } from "./dock-registry.js";
@@ -52,14 +51,7 @@ export interface RemoteInstanceDirectory {
 
 export type CreateInstanceMutation = Omit<Extract<ControlRequest, { type: "instance.create" }>["params"], "hostId">;
 
-export interface SubmitCommandMutation {
-  operationId: string;
-  instanceId: string;
-  message: string;
-  images?: ImagePathDto[];
-  attachments?: string[];
-  delivery: "auto" | "prompt" | "steer" | "followUp";
-}
+export type SubmitCommandMutation = Extract<ControlRequest, { type: "command.submit" }>["params"];
 
 /**
  * The sole Host application authority for Instance identity and location.
@@ -195,7 +187,7 @@ export class InstanceManager {
       if (input.attachments !== undefined && attachments === undefined) {
         throw new ProtocolValidationError("capability_missing", "Attachment storage is unavailable");
       }
-      const receipt = await instance.submit(input.message, input.delivery, input.operationId, input.images, attachments);
+      const receipt = await instance.submit(input.message, input.delivery, input.operationId, input.images, attachments, input.expectedRuntimeGeneration);
       return { receipt, instance: instance.snapshot() };
     });
   }

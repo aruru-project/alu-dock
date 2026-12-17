@@ -265,6 +265,8 @@ export const COLLABORATION_CAPABILITY = "instance.collaboration.v1" as const;
 export const CREATE_DIRECTORY_CAPABILITY = "instance.create.directory.v1" as const;
 export const WORKER_CONFIG_CAPABILITY = "instance.worker-config.v1" as const;
 export const PERSISTENT_CAPABILITY = "persistent.v1" as const;
+/** Target a conversation, rather than whatever happens to be open at delivery. */
+export const SESSION_TARGET_CAPABILITY = "session.target.v1" as const;
 /** `session.inventory` accepts the `nextCursor` of an earlier page to continue the same listing. */
 export const SESSION_INVENTORY_PAGES_CAPABILITY = "session.inventory.pages.v1" as const;
 export const MAX_SESSION_INVENTORY_CURSOR_CHARS = 256;
@@ -333,6 +335,7 @@ export const IMPLEMENTED_CAPABILITIES = [
   INSTANCE_DISPLAY_NAME_CAPABILITY,
   "models.v1",
   PERSISTENT_CAPABILITY,
+  SESSION_TARGET_CAPABILITY,
   "projection.completeness.v1",
   "queue.control.v1",
   "resources.v1",
@@ -399,6 +402,7 @@ export type HelloError = {
 };
 
 type Request<T extends string, P> = { kind: "request"; version: 2; requestId: string; type: T; params: P };
+type SessionCommandTarget = { operationId: string; instanceId: string; expectedRuntimeGeneration?: number };
 export type ControlRequest =
   | Request<"host.info", Record<string, never>>
   | Request<"machine.list", Record<string, never>>
@@ -425,22 +429,22 @@ export type ControlRequest =
   | Request<"interaction.respond", { operationId: string; instanceId: string; leaseToken?: string; interactionId: string; response: InteractionResponse }>
   | Request<"extension.tools_expanded.set", { operationId: string; instanceId: string; expectedRuntimeGeneration: number; expanded: boolean }>
   | Request<"extension.widget_viewport.set", { instanceId: string; leaseToken?: string; expectedRuntimeGeneration: number; width: number; height: number }>
-  | Request<"command.submit", { operationId: string; instanceId: string; message: string; images?: ImagePathDto[]; attachments?: string[]; delivery: DeliveryMode }>
+  | Request<"command.submit", SessionCommandTarget & { message: string; images?: ImagePathDto[]; attachments?: string[]; delivery: DeliveryMode }>
   | Request<"command.abort", { operationId: string; instanceId: string }>
   | Request<"queue.dequeue", { operationId: string; instanceId: string }>
   | Request<"command.abort_restore_queue", { operationId: string; instanceId: string }>
   | Request<"bash.run", { operationId: string; instanceId: string; command: string; excludeFromContext: boolean }>
   | Request<"bash.abort", { operationId: string; instanceId: string }>
   | Request<"model.list", { instanceId: string }>
-  | Request<"model.set", { operationId: string; instanceId: string; provider: string; modelId: string }>
-  | Request<"persistent.set", { operationId: string; instanceId: string; enabled: boolean; expectedRuntimeGeneration?: number }>
-  | Request<"thinking.set", { operationId: string; instanceId: string; level: ThinkingLevel }>
+  | Request<"model.set", SessionCommandTarget & { provider: string; modelId: string }>
+  | Request<"persistent.set", SessionCommandTarget & { enabled: boolean }>
+  | Request<"thinking.set", SessionCommandTarget & { level: ThinkingLevel }>
   | Request<"model.visibility.get", { hostId?: string }>
   | Request<"model.visibility.set", { operationId: string; hostId?: string; hidden: ModelRef[] }>
   | Request<"model.children.get", Record<string, never>>
   | Request<"model.children.set", { operationId: string; models: ModelRef[] }>
   | Request<"tool.list", { instanceId: string }>
-  | Request<"tool.set_active", { operationId: string; instanceId: string; names: string[] }>
+  | Request<"tool.set_active", SessionCommandTarget & { names: string[] }>
   | Request<"settings.get", { instanceId: string }>
   | Request<"settings.update", { operationId: string; instanceId: string; update: SettingUpdate }>
   | Request<"resource.get", { instanceId: string }>
@@ -952,6 +956,8 @@ export type ConfigurationResult = ModelConfigurationResult | ThinkingConfigurati
 export function implementedCapabilities(): string[] { return [...IMPLEMENTED_CAPABILITIES].sort(); }
 /** Explicit request options, not hello advertisement, select additional delivery contracts. */
 export function requestOptionCapabilities(request: ControlRequest): string[] {
+  if ((request.type === "command.submit" || request.type === "model.set" || request.type === "thinking.set" || request.type === "tool.set_active")
+    && request.params.expectedRuntimeGeneration !== undefined) return [SESSION_TARGET_CAPABILITY];
   if (request.type === "instance.read" || request.type === "instance.follow") {
     return [
       ...(usesInstanceRecords(request) ? [INSTANCE_RECORDS_CAPABILITY] : []),
@@ -1185,6 +1191,13 @@ export function parseControlRequest(input: unknown): ControlRequest {
   const instanceId = (): string => string(params.instanceId, "params.instanceId", MAX_INSTANCE_ID_CHARS, "invalid_request");
   const operationId = (): string => string(params.operationId, "params.operationId", MAX_CONTROL_REQUEST_ID_CHARS, "invalid_request");
   const hostId = (): string | undefined => optionalString(params.hostId, "params.hostId", 128, "invalid_request");
+  const sessionTarget = (...fields: string[]): SessionCommandTarget => {
+    exact(params, ["operationId", "instanceId", "expectedRuntimeGeneration", ...fields], "invalid_request");
+    return {
+      operationId: operationId(), instanceId: instanceId(),
+      ...(params.expectedRuntimeGeneration === undefined ? {} : { expectedRuntimeGeneration: positive(params.expectedRuntimeGeneration, "params.expectedRuntimeGeneration", "invalid_request") }),
+    };
+  };
   switch (type) {
     case "host.info": exact(params, [], "invalid_request"); return { ...base, type, params: {} };
     case "machine.list": exact(params, [], "invalid_request"); return { ...base, type, params: {} };
@@ -1340,7 +1353,7 @@ export function parseControlRequest(input: unknown): ControlRequest {
       } };
     }
     case "command.submit": {
-      exact(params, ["operationId", "instanceId", "message", "images", "attachments", "delivery"], "invalid_request");
+      const target = sessionTarget("message", "images", "attachments", "delivery");
       const message = boundedString(params.message, "params.message", MAX_PROMPT_CHARS, "invalid_request");
       const images = params.images === undefined ? undefined : parseImagePaths(params.images, "params.images", "invalid_request");
       const attachments = params.attachments === undefined
@@ -1348,7 +1361,7 @@ export function parseControlRequest(input: unknown): ControlRequest {
         : strings(params.attachments, "params.attachments", MAX_ATTACHMENT_IDS_PER_COMMAND, MAX_ATTACHMENT_FILE_ID_CHARS, "invalid_request");
       if (attachments !== undefined && (attachments.length === 0 || new Set(attachments).size !== attachments.length)) throw validation("invalid_request", "params.attachments must be a nonempty unique fileId array");
       if (message.trim().length === 0 && (images === undefined || images.length === 0) && attachments === undefined) throw validation("invalid_request", "command.submit requires message text, an image, or an attachment");
-      return { ...base, type, params: { operationId: operationId(), instanceId: instanceId(), message, ...(images === undefined ? {} : { images }), ...(attachments === undefined ? {} : { attachments }), delivery: enumeration(params.delivery, "params.delivery", ["auto", "prompt", "steer", "followUp"], "invalid_request") } };
+      return { ...base, type, params: { ...target, message, ...(images === undefined ? {} : { images }), ...(attachments === undefined ? {} : { attachments }), delivery: enumeration(params.delivery, "params.delivery", ["auto", "prompt", "steer", "followUp"], "invalid_request") } };
     }
     case "command.abort": exact(params, ["operationId", "instanceId"], "invalid_request"); return { ...base, type, params: { operationId: operationId(), instanceId: instanceId() } };
     case "queue.dequeue": exact(params, ["operationId", "instanceId"], "invalid_request"); return { ...base, type, params: { operationId: operationId(), instanceId: instanceId() } };
@@ -1361,20 +1374,28 @@ export function parseControlRequest(input: unknown): ControlRequest {
     }
     case "bash.abort": exact(params, ["operationId", "instanceId"], "invalid_request"); return { ...base, type, params: { operationId: operationId(), instanceId: instanceId() } };
     case "model.list": exact(params, ["instanceId"], "invalid_request"); return { ...base, type, params: { instanceId: instanceId() } };
-    case "model.set": exact(params, ["operationId", "instanceId", "provider", "modelId"], "invalid_request"); return { ...base, type, params: { operationId: operationId(), instanceId: instanceId(), provider: string(params.provider, "params.provider", MAX_MODEL_PROVIDER_CHARS, "invalid_request"), modelId: string(params.modelId, "params.modelId", MAX_MODEL_ID_CHARS, "invalid_request") } };
-    case "persistent.set":
-      exact(params, ["operationId", "instanceId", "enabled", "expectedRuntimeGeneration"], "invalid_request");
-      return { ...base, type, params: {
-        operationId: operationId(), instanceId: instanceId(), enabled: boolean(params.enabled, "params.enabled", "invalid_request"),
-        ...(params.expectedRuntimeGeneration === undefined ? {} : { expectedRuntimeGeneration: positive(params.expectedRuntimeGeneration, "params.expectedRuntimeGeneration", "invalid_request") }),
-      } };
-    case "thinking.set": exact(params, ["operationId", "instanceId", "level"], "invalid_request"); return { ...base, type, params: { operationId: operationId(), instanceId: instanceId(), level: enumeration(params.level, "params.level", THINKING_LEVELS, "invalid_request") } };
+    case "model.set": return { ...base, type, params: {
+      ...sessionTarget("provider", "modelId"),
+      provider: string(params.provider, "params.provider", MAX_MODEL_PROVIDER_CHARS, "invalid_request"),
+      modelId: string(params.modelId, "params.modelId", MAX_MODEL_ID_CHARS, "invalid_request"),
+    } };
+    case "persistent.set": return { ...base, type, params: {
+      ...sessionTarget("enabled"), enabled: boolean(params.enabled, "params.enabled", "invalid_request"),
+    } };
+    case "thinking.set": return { ...base, type, params: {
+      ...sessionTarget("level"), level: enumeration(params.level, "params.level", THINKING_LEVELS, "invalid_request"),
+    } };
     case "model.visibility.get": exact(params, ["hostId"], "invalid_request"); return { ...base, type, params: { hostId: hostId() } };
     case "model.children.get": exact(params, [], "invalid_request"); return { ...base, type, params: {} };
     case "model.children.set": exact(params, ["operationId", "models"], "invalid_request"); return { ...base, type, params: { operationId: operationId(), models: parseChildModelRefs(params.models, "params.models", "invalid_request") } };
     case "model.visibility.set": exact(params, ["operationId", "hostId", "hidden"], "invalid_request"); return { ...base, type, params: { operationId: operationId(), hostId: hostId(), hidden: parseModelRefs(params.hidden, "params.hidden", "invalid_request") } };
     case "tool.list": exact(params, ["instanceId"], "invalid_request"); return { ...base, type, params: { instanceId: instanceId() } };
-    case "tool.set_active": { exact(params, ["operationId", "instanceId", "names"], "invalid_request"); const names = strings(params.names, "params.names", MAX_COLLECTION, MAX_ALLOWED_TOOL_NAME_CHARS, "invalid_request"); if (new Set(names).size !== names.length) throw validation("invalid_request", "params.names must be unique"); return { ...base, type, params: { operationId: operationId(), instanceId: instanceId(), names } }; }
+    case "tool.set_active": {
+      const target = sessionTarget("names");
+      const names = strings(params.names, "params.names", MAX_COLLECTION, MAX_ALLOWED_TOOL_NAME_CHARS, "invalid_request");
+      if (new Set(names).size !== names.length) throw validation("invalid_request", "params.names must be unique");
+      return { ...base, type, params: { ...target, names } };
+    }
     case "settings.get": exact(params, ["instanceId"], "invalid_request"); return { ...base, type, params: { instanceId: instanceId() } };
     case "settings.update": exact(params, ["operationId", "instanceId", "update"], "invalid_request"); return { ...base, type, params: { operationId: operationId(), instanceId: instanceId(), update: parseSettingUpdate(params.update, "params.update", "invalid_request") } };
     case "resource.get": exact(params, ["instanceId"], "invalid_request"); return { ...base, type, params: { instanceId: instanceId() } };
@@ -2899,8 +2920,9 @@ function parseMetrics(input: unknown, field: string): NonNullable<InstanceSnapsh
   return result;
 }
 export function parseInstanceSnapshot(input: unknown, field = "instance"): InstanceSnapshot {
-  const value = object(input, field); exact(value, ["id", "creationOperationId", "parentId", "assistant", "hostId", "key", "name", "displayName", "cwd", "gitBranch", "lifecycle", "execution", "compacting", "lastRun", "reopenable", "runtimeGeneration", "ownerHostEpoch", "interruption", "pending", "executor", "metrics", "extensionStatus", "toolsExpanded", "activeInteraction", "activeCommandId", "lastError", "createdAt", "updatedAt", "executionChangedAt", "runStartedAt", "eventCursor"]);
+  const value = object(input, field); exact(value, ["id", "creationOperationId", "parentId", "assistant", "hostId", "key", "name", "displayName", "cwd", "gitBranch", "lifecycle", "execution", "compacting", "lastRun", "reopenable", "runtimeGeneration", "supportsSessionTarget", "ownerHostEpoch", "interruption", "pending", "executor", "metrics", "extensionStatus", "toolsExpanded", "activeInteraction", "activeCommandId", "lastError", "createdAt", "updatedAt", "executionChangedAt", "runStartedAt", "eventCursor"]);
   const snapshot: InstanceSnapshot = {
+    ...(value.supportsSessionTarget === undefined ? {} : { supportsSessionTarget: literalTrue(value.supportsSessionTarget, `${field}.supportsSessionTarget`) }),
     id: id(value.id, `${field}.id`), ...(value.parentId === undefined ? {} : { parentId: id(value.parentId, `${field}.parentId`) }), ...(value.assistant === undefined ? {} : { assistant: literalTrue(value.assistant, `${field}.assistant`) }), creationOperationId: id(value.creationOperationId, `${field}.creationOperationId`), hostId: optionalString(value.hostId, `${field}.hostId`, 128), key: optionalString(value.key, `${field}.key`, MAX_INSTANCE_KEY_CHARS), name: optionalString(value.name, `${field}.name`, MAX_INSTANCE_NAME_CHARS), displayName: instanceDisplayName(value.displayName, `${field}.displayName`), cwd: string(value.cwd, `${field}.cwd`, MAX_CONTROL_CWD_CHARS), gitBranch: value.gitBranch === undefined ? undefined : gitBranch(value.gitBranch, `${field}.gitBranch`),
     lifecycle: enumeration(value.lifecycle, `${field}.lifecycle`, ["active", "stopping", "stopped", "host_lost", "runtime_error"]), execution: enumeration(value.execution, `${field}.execution`, ["idle", "running", "failed", "unavailable"]), compacting: boolean(value.compacting, `${field}.compacting`), lastRun: enumeration(value.lastRun, `${field}.lastRun`, ["never", "succeeded", "failed", "aborted", "interrupted"]), reopenable: boolean(value.reopenable, `${field}.reopenable`), runtimeGeneration: positive(value.runtimeGeneration, `${field}.runtimeGeneration`), ownerHostEpoch: optionalString(value.ownerHostEpoch, `${field}.ownerHostEpoch`, 128), pending: parsePending(value.pending, `${field}.pending`), executor: parseExecutor(value.executor, `${field}.executor`), metrics: value.metrics === undefined ? undefined : parseMetrics(value.metrics, `${field}.metrics`), extensionStatus: {}, toolsExpanded: boolean(value.toolsExpanded, `${field}.toolsExpanded`), activeCommandId: optionalString(value.activeCommandId, `${field}.activeCommandId`, 128), lastError: optionalString(value.lastError, `${field}.lastError`, MAX_CATALOG_LAST_ERROR_CHARS), createdAt: timestamp(value.createdAt, `${field}.createdAt`), updatedAt: timestamp(value.updatedAt, `${field}.updatedAt`), executionChangedAt: timestamp(value.executionChangedAt, `${field}.executionChangedAt`), ...(value.runStartedAt === undefined ? {} : { runStartedAt: timestamp(value.runStartedAt, `${field}.runStartedAt`) }), eventCursor: parseCursor(value.eventCursor, `${field}.eventCursor`),
   };

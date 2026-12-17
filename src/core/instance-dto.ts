@@ -394,6 +394,8 @@ export interface InstanceSnapshot {
   lastRun: LastRunResult;
   reopenable: boolean;
   runtimeGeneration: number;
+  /** This Work's owner accepts a session target, including when routed through Main. */
+  supportsSessionTarget?: true;
   ownerHostEpoch?: string;
   interruption?: { reason: "host_crash" | "host_shutdown" | "replacement_failed"; at: string };
   pending: PendingDto;

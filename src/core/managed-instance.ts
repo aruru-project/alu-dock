@@ -916,6 +916,7 @@ export class ManagedInstance {
         && (this.state.lifecycle === "host_lost" || this.state.lifecycle === "runtime_error")
         && (this.recoverySessionFile !== undefined || this.durableSessionFileValue !== undefined),
       runtimeGeneration: this.runtimeGeneration,
+      supportsSessionTarget: true,
       ownerHostEpoch: this.state.lifecycle === "active" || this.state.lifecycle === "stopping" ? this.hostEpoch : undefined,
       ...(this.interruptionValue === undefined ? {} : { interruption: cloneJson(this.interruptionValue) }),
       pending: {
@@ -985,9 +986,7 @@ export class ManagedInstance {
       "changing tool expansion",
     );
     try {
-      if (expectedRuntimeGeneration !== this.runtimeGenerationValue) {
-        throw new StaleRuntimeGenerationError(expectedRuntimeGeneration, this.runtimeGenerationValue);
-      }
+      this.assertSessionTarget(expectedRuntimeGeneration);
       if (this.extensionUi.isSuspended()) throw new InstanceBusyError(this.id, "changing tool expansion during session replacement");
       this.extensionUi.setToolsExpanded(expanded);
       return this.snapshot();
@@ -1006,9 +1005,7 @@ export class ManagedInstance {
       "rendering extension widgets",
     );
     try {
-      if (expectedRuntimeGeneration !== this.runtimeGenerationValue) {
-        throw new StaleRuntimeGenerationError(expectedRuntimeGeneration, this.runtimeGenerationValue);
-      }
+      this.assertSessionTarget(expectedRuntimeGeneration);
       if (this.extensionUi.isSuspended()) throw new InstanceBusyError(this.id, "rendering extension widgets during session replacement");
       this.extensionUi.setWidgetViewport(leaseToken, viewport);
     } finally {
@@ -1176,8 +1173,8 @@ export class ManagedInstance {
     return this.withProjectionRead(() => this.invokeAgent<AgentToolProjection>("tool.list", {}));
   }
 
-  async setActiveTools(names: string[], operationId = this.createCommandId()): Promise<AgentToolProjection> {
-    const configuration = await this.beginConfiguration("changing active tools", { admission: "live" });
+  async setActiveTools(names: string[], operationId = this.createCommandId(), expectedRuntimeGeneration?: number): Promise<AgentToolProjection> {
+    const configuration = await this.beginConfiguration("changing active tools", { admission: "live", expectedRuntimeGeneration });
     try {
       const projected = await this.invokeAgent<AgentToolProjection>("tool.set_active", { operationId, names: [...names] });
       await this.enqueueTransition(() => this.commitCatalogTransition(
@@ -1365,8 +1362,8 @@ export class ManagedInstance {
     return { ...result, projection: projected };
   }
 
-  async selectModel(provider: string, modelId: string, operationId = this.createCommandId()): Promise<AgentModelState> {
-    const configuration = await this.beginConfiguration("switching model", { kind: "model-settings" });
+  async selectModel(provider: string, modelId: string, operationId = this.createCommandId(), expectedRuntimeGeneration?: number): Promise<AgentModelState> {
+    const configuration = await this.beginConfiguration("switching model", { kind: "model-settings", expectedRuntimeGeneration });
     this.modelConfigurationActive = true;
     try {
       const state = await this.invokeAgent<AgentModelState>("model.set", { operationId, provider, modelId });
@@ -1397,11 +1394,8 @@ export class ManagedInstance {
   }
 
   async setPersistent(enabled: boolean, operationId = this.createCommandId(), expectedRuntimeGeneration?: number): Promise<void> {
-    const configuration = await this.beginConfiguration("changing persistent mode", { kind: "model-settings" });
+    const configuration = await this.beginConfiguration("changing persistent mode", { kind: "model-settings", expectedRuntimeGeneration });
     try {
-      if (expectedRuntimeGeneration !== undefined && expectedRuntimeGeneration !== this.runtimeGenerationValue) {
-        throw new StaleRuntimeGenerationError(expectedRuntimeGeneration, this.runtimeGenerationValue);
-      }
       await this.invokeAgent("persistent.set", { operationId, enabled });
       // The Worker response also carries the current model state. Its observation
       // precedes the response; return the same snapshot a live subscriber sees.
@@ -1414,8 +1408,8 @@ export class ManagedInstance {
     }
   }
 
-  async setThinkingLevel(level: ThinkingLevel, operationId = this.createCommandId()): Promise<AgentModelState> {
-    const configuration = await this.beginConfiguration("changing thinking level", { kind: "model-settings" });
+  async setThinkingLevel(level: ThinkingLevel, operationId = this.createCommandId(), expectedRuntimeGeneration?: number): Promise<AgentModelState> {
+    const configuration = await this.beginConfiguration("changing thinking level", { kind: "model-settings", expectedRuntimeGeneration });
     this.modelConfigurationActive = true;
     try {
       const state = await this.invokeAgent<AgentModelState>("thinking.set", { operationId, level });
@@ -1453,6 +1447,7 @@ export class ManagedInstance {
     operationId = this.createCommandId(),
     images?: readonly ImagePathDto[],
     attachments?: readonly AttachmentDto[],
+    expectedRuntimeGeneration?: number,
   ): Promise<CommandReceipt> {
     const inputLease = this.requireCommandStart(
       this.commandScheduler.admit({ class: "input", deferToHost: this.runtimeCompactionInProgress() }),
@@ -1461,6 +1456,7 @@ export class ManagedInstance {
     let inputImages: ImagePathDto[];
     let inputAttachments: AttachmentDto[];
     try {
+      this.assertSessionTarget(expectedRuntimeGeneration);
       inputImages = cloneInputImages(images);
       inputAttachments = cloneInputAttachments(attachments);
       if (message.trim().length === 0 && inputImages.length === 0 && inputAttachments.length === 0) {
@@ -2741,6 +2737,12 @@ export class ManagedInstance {
     throw new InstanceBusyError(this.id, action);
   }
 
+  private assertSessionTarget(expected: number | undefined): void {
+    if (expected !== undefined && expected !== this.runtimeGenerationValue) {
+      throw new StaleRuntimeGenerationError(expected, this.runtimeGenerationValue);
+    }
+  }
+
   private assertCommandCurrent(lease: InstanceCommandLease): void {
     if (!lease.current(this.runtimeGenerationValue)) {
       throw new StaleRuntimeGenerationError(lease.generation, this.runtimeGenerationValue);
@@ -2952,6 +2954,7 @@ export class ManagedInstance {
     options: {
       admission?: "idle" | "live" | "run_preempting";
       kind?: "general" | "navigation" | "compaction" | "model-settings";
+      expectedRuntimeGeneration?: number;
     } = {},
   ): Promise<InstanceCommandLease> {
     this.catalogPort?.assertWritable();
@@ -2967,6 +2970,7 @@ export class ManagedInstance {
       if (decision.kind === "wait") await decision.forCompletion;
       await this.transitionTail;
       this.assertCommandCurrent(lease);
+      this.assertSessionTarget(options.expectedRuntimeGeneration);
       this.catalogPort?.assertWritable();
       this.assertActive();
       return lease;

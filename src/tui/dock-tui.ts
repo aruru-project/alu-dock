@@ -774,7 +774,22 @@ export async function runDockTui(
     try {
       if (!requireCoherentControl()) return;
       const attachments = draftAttachmentIds.length === 0 ? undefined : [...draftAttachmentIds];
-      await client.prompt(instance.id, message, delivery, operationId, undefined, attachments);
+      const persistent = /^\s*\/persistent(?:\s|$)/u.test(message);
+      const session = instance;
+      if (persistent) {
+        if (attachments) throw new Error("/persistent takes text only. Remove the attachments before trying again.");
+        if (!session.supportsSessionTarget) {
+          // An old SubHost without the command would submit the text as a prompt.
+          const catalog = await client.commands(session.id, "persistent");
+          if (!catalog.commands.some(item => item.name === "persistent" && (item.source.kind === "extension" || item.source.kind === "built-in"))) {
+            throw new Error("This Work has no /persistent command. Update Alu Dock on its machine first.");
+          }
+          if (session.runtimeGeneration !== instance.runtimeGeneration) throw new Error("The conversation changed. Check the current session before trying again.");
+        }
+      }
+      const text = persistent ? message.trimStart().replace(/^\/persistent\s/u, "/persistent ") : message;
+      await client.prompt(session.id, text, delivery, operationId, undefined, attachments,
+        persistent && session.supportsSessionTarget ? session.runtimeGeneration : undefined);
       if (attachments !== undefined) draftAttachmentIds = [];
       // A successful admission receipt is not a model run. The stream's
       // run.started or command.handled event alone closes submitting.
@@ -920,7 +935,7 @@ export async function runDockTui(
       if (catalog.truncated) conversation.addNotice(`Showing ${catalog.models.length} of ${catalog.total} models.`, true);
       const selected = await showModelPicker(catalog.models);
       if (!stillInSession(generation, localCommands.model)) return;
-      if (selected) await switchModel(selected.provider, selected.id);
+      if (selected) await switchModel(selected.provider, selected.id, generation);
       else showStatus("model unchanged");
     } catch (error) {
       showError(error);
@@ -1311,7 +1326,7 @@ export async function runDockTui(
         const active = new Set(tools.filter((tool) => tool.active).map((tool) => tool.name));
         if (active.has(selected)) active.delete(selected); else active.add(selected);
         if (!requireCoherentControl()) return;
-        const result = await client.setActiveTools(instance.id, [...active].sort());
+        const result = await client.setActiveTools(instance.id, [...active].sort(), undefined, sessionTarget(generation));
         if (!stillInSession(generation, localCommands.tools, result.instance)) return;
         tools = result.tools;
         if (result.truncated) conversation.addNotice(`Showing ${tools.length} of ${result.total} tools.`, true);
@@ -1334,7 +1349,7 @@ export async function runDockTui(
     tui.requestRender();
     try {
       if (!requireCoherentControl()) return;
-      const result = await client.setActiveTools(instance.id, names);
+      const result = await client.setActiveTools(instance.id, names, undefined, sessionTarget());
       conversation.addNotice(`Active tools: ${result.tools.filter((tool) => tool.active).map((tool) => tool.name).join(", ") || "none"}.`);
       if (result.truncated) conversation.addNotice(`Showing ${result.tools.length} of ${result.total} tools.`, true);
       showStatus("tools updated");
@@ -1357,7 +1372,7 @@ export async function runDockTui(
         instance.executor.thinkingLevel,
       );
       if (!stillInSession(generation, localCommands.thinking)) return;
-      if (selected && isThinkingLevel(selected)) await switchThinking(selected);
+      if (selected && isThinkingLevel(selected)) await switchThinking(selected, generation);
       else showStatus("thinking unchanged");
     } catch (error) { showError(error); }
     finally { restoreEditorSubmit(); tui.setFocus(editor); tui.requestRender(); }
@@ -1923,14 +1938,18 @@ export async function runDockTui(
     return { text: [systemPromptChangeDetail(change), ...texts].join("\n\n") };
   }
 
-  async function switchModel(provider: string, modelId: string): Promise<void> {
+  function sessionTarget(generation = instance.runtimeGeneration): number | undefined {
+    return instance.supportsSessionTarget ? generation : undefined;
+  }
+
+  async function switchModel(provider: string, modelId: string, generation = instance.runtimeGeneration): Promise<void> {
     blockEditorSubmit();
     showStatus(`switching to ${provider}/${modelId}`);
     tui.requestRender();
     try {
       if (!requireCoherentControl()) return;
-      await client.setModel(instance.id, provider, modelId);
-      showStatus(`model ${modelId}`);
+      const result = await client.setModel(instance.id, provider, modelId, undefined, sessionTarget(generation));
+      if (stillInSession(generation, localCommands.model, result.instance)) showStatus(`model ${modelId}`);
     } catch (error) {
       showError(error);
     } finally {
@@ -1939,14 +1958,16 @@ export async function runDockTui(
     }
   }
 
-  async function switchThinking(level: ThinkingLevel): Promise<void> {
+  async function switchThinking(level: ThinkingLevel, generation = instance.runtimeGeneration): Promise<void> {
     blockEditorSubmit();
     showStatus(`saving thinking preference: ${level}`);
     tui.requestRender();
     try {
       if (!requireCoherentControl()) return;
-      const result = await client.setThinking(instance.id, level);
-      showStatus(`thinking preference: ${result.instance.executor.thinkingLevel ?? level}`);
+      const result = await client.setThinking(instance.id, level, undefined, sessionTarget(generation));
+      if (stillInSession(generation, localCommands.thinking, result.instance)) {
+        showStatus(`thinking preference: ${result.instance.executor.thinkingLevel ?? level}`);
+      }
     } catch (error) {
       showError(error);
     } finally {

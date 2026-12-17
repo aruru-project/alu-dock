@@ -23,7 +23,7 @@ export function humanControlErrorText(error: ControlClientError): string {
     case "invalid_tree_target":
       return "That point is no longer in this session. Reopen the tree and choose another point.";
     case "stale_runtime_generation":
-      return "This work was reloaded after this window opened. Try the command again.";
+      return "The conversation changed. Check the current session before trying again.";
     case "admission_pending":
       return "The previous command is still being accepted. Give it a moment, then try again.";
     case "instance_busy":

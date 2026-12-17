@@ -74,8 +74,21 @@ test("persistent mode follows an empty Work and the assistant across restart, no
   await client.setPersistent(work.id, true);
   const oldScreen = await client.status(work.id);
   await client.newSession(work.id);
-  await assert.rejects(client.setPersistent(work.id, true, "old-screen", oldScreen.runtimeGeneration), { code: "stale_runtime_generation" });
-  assert.equal((await client.status(work.id)).executor.persistent?.enabled, false);
+  const old = oldScreen.runtimeGeneration;
+  assert.ok(oldScreen.supportsSessionTarget);
+  const stale = { code: "stale_runtime_generation" };
+  await assert.rejects(client.setPersistent(work.id, true, "old-screen", old), stale);
+  // The owner may have switched sessions after a picker or a command catalog was opened.
+  await assert.rejects(client.prompt(work.id, "/persistent on", "auto", "old-command", undefined, undefined, old), stale);
+  await assert.rejects(client.setModel(work.id, "ordinary", model.id, "old-model", old), stale);
+  await assert.rejects(client.setThinking(work.id, "high", "old-thinking", old), stale);
+  await assert.rejects(client.setActiveTools(work.id, [], "old-tools", old), stale);
+  const current = await client.status(work.id);
+  assert.equal(current.executor.persistent?.enabled, false);
+  assert.ok((await client.tools(work.id)).tools.some(tool => tool.active));
+  await client.prompt(work.id, "/persistent on", "auto", "new-command", undefined, undefined, current.runtimeGeneration);
+  await waitFor(async () => (await client.status(work.id)).executor.persistent?.enabled === true, "The new session did not accept its own command");
+  await client.setPersistent(work.id, false);
 
   // The assistant may change her direct child's setting, not that of another top-level Work.
   await client.setModel(assistant.id, "ordinary", "fixture");
