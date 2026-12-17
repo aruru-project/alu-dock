@@ -156,6 +156,7 @@ interface ObservedMessage {
 
 /** Work mail and watch notices wait outside the owner's editable queue. */
 type InboxItem = { kind: "work"; message: WorkMessage } | { kind: "watch"; notification: ObservationNotification };
+type InboxEntry = ReturnType<typeof workMessageEntry | typeof watchNoticeEntry>;
 
 function dueAtNextStep(item: InboxItem): boolean {
   return item.kind !== "work" || item.message.type !== "message" || item.message.delivery !== "followUp";
@@ -236,15 +237,19 @@ export class DockToolsBridge {
   bindSession(session: AgentSession): void {
     session.persistent.hasPendingInput = () => this.inputWaiting;
     this.steeringPending = () => session.agent.hasSteeringMessages();
-    if (!this.owed) return;
-    // A final report ends the turn even inside another tool. An uncertain receipt is
-    // not a reason to call the model again. Save the batch and honor newer input first.
+    // Keep mail in our inbox through any summary. Pi appends the whole due batch
+    // before one request, independently of how many user drafts that request takes.
+    session.beforeInference = append => this.handOver("request", append);
     const finish = session.agent.finishTurn;
     session.agent.finishTurn = async (turn, signal) => {
       const completed = this.endAfterReport;
       this.endAfterReport = false;
       const next = await finish?.(turn, signal);
-      return next ?? (completed ? { action: "end" } : undefined);
+      if (next) return next;
+      // A tool continuation also satisfies this request. A final report, including
+      // a nested or unconfirmed one, ends this assignment unless new mail arrived.
+      if (this.deliveryFenceDepth === 0 && this.inbox.some(dueAtNextStep)) return { action: "continue" };
+      return completed ? { action: "end" } : undefined;
     };
   }
 
@@ -306,14 +311,11 @@ export class DockToolsBridge {
     return arrived;
   }
 
-  /**
-   * At the end of a step (Pi's turn_end and agent_before_settle): waiting messages join the conversation
-   * right after it, and the Agent gets one more request to answer them instead of stopping.
-   */
-  atStepEnd(settling = false): BoundaryResult | undefined {
+  /** When Pi is about to settle, take deferred follow-ups and any mail that came after the last step. */
+  atStepEnd(): BoundaryResult | undefined {
     const api = this.api;
     if (!api) return undefined;
-    try { this.handOver(api, settling ? "settled" : "step"); } catch { return undefined; }
+    try { this.addWaitingToConversation(api); } catch { return undefined; }
     return this.awaitingReply ? { continue: true } : undefined;
   }
 
@@ -367,36 +369,34 @@ export class DockToolsBridge {
     return { details: { ...original, workResultDelivered: true } };
   }
 
-  /** An idle Work takes waiting messages now and starts a turn for them; a busy one takes them at the end of its step. */
+  /** An idle Work takes waiting messages now; a busy one takes them before its next request. */
   private deliverWorkMessages(): void {
     const api = this.api, context = this.context;
     if (!api || !context || this.deliveryFenceDepth > 0) return;
     try {
       if (!context.isIdle()) return;
-      this.handOver(api, "settled");
+      this.addWaitingToConversation(api);
       if (this.stoppedByUser || !this.awaitingReply || this.turnRequested) return;
       api.sendMessage({ customType: WORK_WAKE_TYPE, content: "", display: false }, { triggerTurn: true });
       this.turnRequested = true;
     } catch { /* The runtime is being replaced; the next one delivers them. */ }
   }
 
-  afterCompaction(): void {
-    // An automatic summary can run *after* turn_end. Pi reads steering again
-    // immediately after preparing the next request, before calling the model.
-    if (this.api) this.handOver(this.api, "compacted");
+  private addWaitingToConversation(api: ExtensionAPI): void {
+    this.handOver("settled", entry => api.sendMessage<unknown>(entry, { triggerTurn: false }));
   }
 
-  /** Only a settled or idle Work takes explicit follow-ups. */
-  private handOver(api: ExtensionAPI, boundary: "step" | "settled" | "compacted"): void {
+  /** Only a settling or idle Work takes explicit follow-ups. */
+  private handOver(boundary: "request" | "settled", append: (entry: InboxEntry) => void): void {
     // A cancel or off waiting for the Host decides first which watch notices may still go in.
     if (this.deliveryFenceDepth > 0) return;
     for (let i = 0; i < this.inbox.length;) {
       const item = this.inbox[i]!;
-      if (boundary !== "settled" && !dueAtNextStep(item)) { i++; continue; }
+      if (boundary === "request" && !dueAtNextStep(item)) { i++; continue; }
       const entry = item.kind === "work"
         ? workMessageEntry(item.message, this.children.owes(item.message.from.id), this.receipts?.workId, this.receipts?.id(item.message))
         : watchNoticeEntry(item.notification);
-      api.sendMessage<unknown>(entry, boundary === "compacted" ? { deliverAs: "steer" } : { triggerTurn: false });
+      append(entry);
       this.inbox.splice(i, 1);
       this.awaitingReply = true;
       if (item.kind !== "work") continue;
@@ -585,14 +585,13 @@ function registerDockToolsSwitch(pi: ExtensionAPI, bridge: DockToolsBridge): voi
 
 /**
  * Messages between this Work and its parent or child Works join the conversation the way the user's
- * steering does (card #666): at once with a new turn when idle, at the end of the current step when busy.
+ * steering does (card #666): at once with a new turn when idle, before the next request when busy.
  */
 function registerWorkMessages(pi: ExtensionAPI, bridge: DockToolsBridge): void {
-  pi.on("turn_end", () => bridge.atStepEnd());
-  pi.on("agent_before_settle", () => bridge.atStepEnd(true));
+  pi.on("agent_before_settle", () => bridge.atStepEnd());
   pi.on("agent_settled", (event) => bridge.settled(event.aborted));
-  pi.on("session_compact", event => event.reason === "manual" ? bridge.deliverWorkMessagesSoon() : bridge.afterCompaction());
-  pi.on("session_compact_failed", event => event.reason === "manual" || event.aborted ? bridge.deliverWorkMessagesSoon() : bridge.afterCompaction());
+  pi.on("session_compact", () => bridge.deliverWorkMessagesSoon());
+  pi.on("session_compact_failed", () => bridge.deliverWorkMessagesSoon());
   pi.on("before_agent_start", () => bridge.runStarting());
   pi.on("message_start", (event) => bridge.messageStarted(event.message as ObservedMessage));
   pi.on("message_end", (event) => { bridge.messageEnded(event.message as ObservedMessage); });
