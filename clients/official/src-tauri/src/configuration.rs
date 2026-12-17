@@ -221,6 +221,42 @@ pub(crate) async fn set_thinking(
 }
 
 #[tauri::command]
+pub(crate) async fn set_persistent(
+    runtime: tauri::State<'_, ConnectionRuntimeState>,
+    operations: tauri::State<'_, aludock_client_core::OperationAssociations>,
+    operation_editor: Value,
+    expected_host_epoch: String,
+    expected_runtime_generation: u64,
+    operation_id: String,
+    connection_id: String,
+    selection_generation: u64,
+    instance_id: String,
+    enabled: bool,
+) -> Result<InstanceSnapshot, CommandError> {
+    let store = resolve_connection_store(&runtime, &connection_id, selection_generation)?;
+    let client = dock_client(&runtime, &connection_id, selection_generation, &store)?
+        .with_host_epoch(&expected_host_epoch);
+    let association = operation_association(
+        &operation_id,
+        "set_persistent",
+        &connection_id,
+        &instance_id,
+        &expected_host_epoch,
+        expected_runtime_generation,
+        operation_editor,
+    );
+    operations
+        .execute(association, async move {
+            client
+                .set_persistent(&instance_id, enabled, Some(&operation_id))
+                .await
+                .map_err(CommandError::from)
+        })
+        .await
+        .map_err(CommandError::from)?
+}
+
+#[tauri::command]
 pub(crate) async fn list_tools(
     runtime: tauri::State<'_, ConnectionRuntimeState>,
     connection_id: String,

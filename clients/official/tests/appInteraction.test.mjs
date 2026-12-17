@@ -45,7 +45,7 @@ let binding, failCatalog = false, revision = 0, frames = 0, beforeBatchFrame = 0
 let savedHosts = ['host', 'spare'], hostCatalogRevision = 1, failHostRemoval = false, failFollowStart = false, failAck = false
 let bootstrapNative, hostCatalogNative, deliveryListNative
 let machinesFixture = [], modelVisibilityNative, saveModelVisibilityNative, childModelsNative, saveChildModelsNative
-let hostSystemNative, workSystemNative, settingsNative, updateSettingNative
+let hostSystemNative, workSystemNative, settingsNative, updateSettingNative, persistentNative
 // Card #295: Main keeps the assistant; the spare Host is an older Main without her.
 let assistantNative = (command, args) => {
   if (args.connectionId === 'spare') throw { code: 'capability_missing', details: { missing: ['assistant.v1'] } }
@@ -203,6 +203,7 @@ const invoke = async (command, args = {}) => {
   }
   if (command === 'consume_operation' || command === 'stop_conversation_follow' || command === 'release_extension_control' || command === 'reselect_host_route') return true
   if (command === 'list_models') return { instance: atHost(work), models: [{ provider: 'fixture', id: 'model', name: 'model' }], availableThinkingLevels: ['off'], total: 1, truncated: false }
+  if (command === 'set_persistent') return persistentNative(args)
   if (command === 'set_model') {
     if (modelNative) return modelNative(args)
     const error = { code: 'busy', outcomeUnknown: false, message: '这次模型设置没有完成，请重试。', operationId: args.operationId }
@@ -1109,6 +1110,52 @@ try {
     finishModel(JSON.parse(JSON.stringify(app.selectedWork))); await settle()
     modelNative = undefined
     assertSameReference(find(container, item => item.props.role === 'dialog' && item.props['aria-label'] === '选择 Model'), undefined)
+  }
+  // The switch follows the selected Work, not our request or the ordinary Thinking preference.
+  {
+    const original = JSON.parse(JSON.stringify(app.selectedWork))
+    const enabled = { enabled: true, overridesThinking: true, waitingUntil: '2026-12-02T06:32:33Z', deadline: '2026-12-02T07:10:15Z' }
+    const off = { enabled: false, overridesThinking: true }
+    const read = persistent => {
+      const instance = { ...original, executor: { ...original.executor, thinkingLevel: 'high', persistent } }
+      observation({ kind: 'snapshot', bootstrap: { ...bootstrap, instance, cursor: nextCursor(original.id, original.runtimeGeneration) }, state: 'connected' })
+    }
+    const thinking = () => find(container, item => String(item.props.class ?? '').includes('alu-nav-selector-thinking'))
+    const toggle = () => find(container, item => item.props.role === 'switch' && item.props['aria-label'] === '持续模式')
+    const close = () => find(container, item => item.props['aria-label'] === '关闭').props.onClick()
+    read(off); await settle()
+    thinking().props.onClick(); await settle()
+    assert.ok(toggle(), 'Thinking opens the Work’s persistent switch')
+    let finish
+    persistentNative = () => new Promise(resolve => { finish = resolve })
+    toggle().props.onClick(); await settle()
+    const request = calls.findLast(call => call.command === 'set_persistent').args
+    assert.deepEqual([request.instanceId, request.enabled, toggle().props['aria-checked']], [original.id, true, false])
+    const changed = persistent => observation({ kind: 'event', event: { ...nextCursor(original.id, original.runtimeGeneration), eventType: 'persistent.changed', occurredAt: '2026-12-02T06:00:00Z', data: { persistent } } })
+    changed(enabled); await settle()
+    assert.equal(toggle().props['aria-checked'], true)
+    assert.ok(text(thinking()).includes('持续模式') && !text(thinking()).includes('high'), '持续模式覆盖普通档位时，顶栏显示生效状态')
+    assert.ok(text(container).includes('普通模式：high') && text(container).includes('等待至') && text(container).includes('本轮预算至'))
+    close(); await settle()
+    app.selectWork('other'); await settle()
+    finish({ ...original, executor: { ...original.executor, persistent: enabled } }); await settle()
+    assert.equal(text(thinking()).includes('持续模式'), false, '迟到的成功不改变另一项工作')
+    app.selectWork(original.id); await settle()
+    read(enabled); await settle()
+    thinking().props.onClick(); await settle()
+    assert.equal(toggle().props['aria-checked'], true)
+    persistentNative = async () => { throw { code: 'connection_failed', message: '连接中断。请稍后再试。' } }
+    toggle().props.onClick(); await settle()
+    assert.deepEqual([calls.findLast(call => call.command === 'set_persistent').args.enabled, toggle().props['aria-checked']], [false, true])
+    changed(off); await settle()
+    assert.ok(text(thinking()).includes('high'), '关闭后显示保留的普通档位')
+    changed({ enabled: true, overridesThinking: false }); await settle()
+    assert.ok(toggle().props['aria-checked'] && text(thinking()).includes('high'), '不覆盖思考档位的模型仍用普通档位')
+    observation({ kind: 'event', event: { ...nextCursor(original.id, original.runtimeGeneration), eventType: 'model.changed', occurredAt: '2026-12-02T06:00:01Z', data: { provider: 'fixture', id: 'basic' } } })
+    await settle()
+    assertSameReference(toggle(), undefined, '换到不支持的模型后不能继续使用上一个模型的开关')
+    close(); await settle()
+    persistentNative = undefined
   }
   // #665: the color theme is chosen in App settings on any device, shows at once,
   // stays on this device for the next start, and Android is asked to match it.

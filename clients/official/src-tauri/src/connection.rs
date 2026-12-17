@@ -69,6 +69,7 @@ pub(crate) struct HostCatalog {
 #[serde(rename_all = "camelCase")]
 pub(crate) struct HostSummary {
     pub(crate) supports_create_directory: bool,
+    pub(crate) supports_persistent: bool,
     pub(crate) state: String,
     pub(crate) host_epoch: String,
     pub(crate) dock_version: String,
@@ -846,6 +847,7 @@ pub(crate) async fn bootstrap(
         max_attachments_per_message: MAX_ATTACHMENTS_PER_MESSAGE,
         host: HostSummary {
             supports_create_directory: info.supports_create_directory,
+            supports_persistent: info.supports_persistent,
             state: info.state,
             host_epoch: info.host.host_epoch,
             dock_version: info.host.dock_version,

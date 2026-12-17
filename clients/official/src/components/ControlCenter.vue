@@ -16,11 +16,12 @@ import { catalogSourceLabel, commandGoesToComposer, filterCatalogCommands, filte
 import { dockToolsState } from '../lib/dockTools'
 import { localControlCommands, workControlCommands, type ControlSection, type LocalControlCommand } from '../lib/localCommands'
 import { settingDescription, settingLabel, settingOptionLabel, settingValueLabel } from '../lib/settingLabels'
-import { formatContextUsage, isResidentAssistant, workPresence } from '../lib/uiBoundaries'
+import { formatContextUsage, isResidentAssistant, thinkingLabel, workPresence } from '../lib/uiBoundaries'
 import SessionManager from './SessionManager.vue'
 import QuickButtonsEditor from './QuickButtonsEditor.vue'
 import ModelSpeedSetting from './ModelSpeedSetting.vue'
 import ResourceDocument from './ResourceDocument.vue'
+import WorkPersistent from './WorkPersistent.vue'
 import WorkSystemPicker from './WorkSystemPicker.vue'
 import { storeToRefs } from 'pinia'
 import { useAppStore } from '../stores/app'
@@ -94,6 +95,7 @@ async function cancelCommand() {
   })
 }
 const presence = computed(() => workPresence(props.work))
+const thinkingOverridden = computed(() => props.work.executor.persistent?.enabled && props.work.executor.persistent.overridesThinking)
 const residentAssistant = computed(() => isResidentAssistant(props.work))
 const emit = defineEmits<{
   section: [section: ControlSection]
@@ -163,7 +165,7 @@ const pendingChange = computed(() => {
   const [kind, ...rest] = pending.value.split(':')
   const target = rest.join(':')
   if (kind === 'model') return `正在切换 Model 到 ${target}…`
-  if (kind === 'thinking') return `正在把 Thinking 改为 ${target}…`
+  if (kind === 'thinking') return `正在把${thinkingOverridden.value ? '普通模式偏好' : ' Thinking '}改为 ${target}…`
   if (kind === 'tool') return `正在更新工具 ${target}…`
   if (kind === 'setting') {
     const setting = settings.value?.settings.find((item) => item.key === target)
@@ -193,7 +195,7 @@ const dockToolsEntries = computed(() => dockToolsOperationId.value
 const selectedSetting = computed(() => settings.value?.settings.find((item) => item.key === selectedSettingKey.value) ?? null)
 const speedPending = ref(false)
 let speedSaveRevision = 0
-watch(() => panel.speedTarget, () => { speedSaveRevision++; speedPending.value = false }, { flush: 'sync' })
+watch(() => panel.workTarget, () => { speedSaveRevision++; speedPending.value = false }, { flush: 'sync' })
 const sessionMode = computed(() => props.section as 'sessions' | 'tree' | 'new-session' | 'rename-session' | 'compact-session' | 'reload-session')
 const filteredStaticCommands = computed(() => filterCommandPaletteItems(staticCommands.value, commandSearch.value))
 const catalogCommands = computed(() => {
@@ -548,8 +550,7 @@ async function chooseModel(model: ModelInfo) {
   pending.value = `model:${model.provider}/${model.id}`
   error.value = ''
   try {
-    const snapshot = await currentConnectionCall(app, (context) => setModel(props.work.id, model.provider, model.id, app.captureOperationTarget(context, props.work.id)))
-    if (models.value) models.value.instance = snapshot
+    await currentConnectionCall(app, (context) => setModel(props.work.id, model.provider, model.id, app.captureOperationTarget(context, props.work.id)))
     emit('close')
   } catch (cause) {
     showFailure(cause)
@@ -563,8 +564,7 @@ async function chooseThinking(level: ThinkingLevel) {
   pending.value = `thinking:${level}`
   error.value = ''
   try {
-    const snapshot = await currentConnectionCall(app, (context) => setThinking(props.work.id, level, app.captureOperationTarget(context, props.work.id)))
-    if (models.value) models.value.instance = snapshot
+    await currentConnectionCall(app, (context) => setThinking(props.work.id, level, app.captureOperationTarget(context, props.work.id)))
     emit('close')
   } catch (cause) {
     showFailure(cause)
@@ -632,10 +632,10 @@ function saveSettingDraft(setting: SettingInfo) {
 async function saveSpeed(value: SettingValue) {
   if (!speedSetting.value?.writable || speedPending.value) return
   const revision = ++speedSaveRevision
-  const identity = panel.speedIdentity
+  const identity = panel.modelIdentity
   const workId = props.work.id
   const section = props.section
-  const current = () => panelMounted && revision === speedSaveRevision && identity === panel.speedIdentity
+  const current = () => panelMounted && revision === speedSaveRevision && identity === panel.modelIdentity
   speedPending.value = true
   error.value = ''
   try {
@@ -683,7 +683,7 @@ function isCurrentModel(model: ModelInfo) {
     <div v-if="pendingChange" class="alu-dialog-status" role="status"><span><span class="alu-agent-activity-spinner" /> {{ pendingChange }}</span></div>
     <div v-if="error" class="alu-dialog-error">{{ error }}</div>
     <div v-if="section !== 'resources' && loadErrors[section]" class="alu-dialog-error">{{ loadErrors[section] }}<button type="button" @click="loadSection(section, true)">重试</button></div>
-    <div v-if="!['commands', 'dock-tools', 'resources', 'system'].includes(section) && loading.has(section)" class="alu-dialog-loading"><span class="alu-agent-activity-spinner" />正在读取当前工作状态…</div>
+    <div v-if="!['commands', 'dock-tools', 'resources', 'system', 'thinking'].includes(section) && loading.has(section)" class="alu-dialog-loading"><span class="alu-agent-activity-spinner" />正在读取当前工作状态…</div>
 
     <template v-else-if="section === 'commands'">
       <div v-if="commandAbortError" class="alu-dialog-error">{{ commandAbortError }}<button type="button" class="alu-link-button" :disabled="workActions.aborting" @click="cancelCommand">重试中止</button></div>
@@ -769,7 +769,7 @@ function isCurrentModel(model: ModelInfo) {
       <div v-else-if="!dockToolsCommand" class="alu-dialog-error">当前 Work 没有提供 Dock Tools 开关。</div>
       <button v-else type="button" class="dock-tools-toggle" :class="{ active: dockTools === 'on', pending: dockToolsBusy }" :aria-label="dockTools === 'on' ? '关闭当前 Work 的 Dock Tools' : '开启当前 Work 的 Dock Tools'" :aria-pressed="dockTools === 'on'" :disabled="dockToolsBusy" data-modal-initial @click="toggleDockTools">
         <span class="dock-tools-toggle-copy"><strong>{{ dockToolsBusy ? '正在更新…' : '允许当前 Work 使用 Dock Tools' }}</strong><small>{{ dockToolsBusy ? '等待当前 Work 确认' : dockTools === 'on' ? '已开启' : '已关闭' }}</small></span>
-        <span class="dock-tools-switch" aria-hidden="true"><i /></span>
+        <span class="alu-toggle-track" :class="{ 'is-on': dockTools === 'on' }" aria-hidden="true"><i /></span>
       </button>
       <div v-if="dockToolsEntries.some((entry) => entry.level === 'error')" class="cmd-center-output dock-tools-output" role="log" aria-live="polite">
         <div v-for="entry in dockToolsEntries.filter((item) => item.level === 'error')" :key="entry.id" class="cmd-center-entry is-error"><span class="cmd-center-entry-marker">!</span><div class="cmd-center-entry-text">{{ entry.text }}</div></div>
@@ -790,7 +790,7 @@ function isCurrentModel(model: ModelInfo) {
     <template v-else-if="section === 'speed' || (section === 'settings' && selectedSettingKey === 'modelSpeed')">
       <div v-if="speedError" class="alu-dialog-error">{{ speedError }}<button type="button" @click="panel.refreshSpeed()">重试</button></div>
       <div v-if="speedLoading" class="alu-dialog-loading" role="status"><span class="alu-agent-activity-spinner" />正在读取模型速度…</div>
-      <ModelSpeedSetting v-if="speedSetting" :key="panel.speedTarget" :setting="speedSetting" :child="!!work.parentId" :pending="speedPending" @save="saveSpeed" />
+      <ModelSpeedSetting v-if="speedSetting" :key="panel.workTarget" :setting="speedSetting" :child="!!work.parentId" :pending="speedPending" @save="saveSpeed" />
       <p v-else-if="!speedLoading && !speedError" class="alu-project-status-note">这台 Dock 尚未提供模型速度设置。聊天和模型选择照常可用。</p>
     </template>
 
@@ -798,13 +798,26 @@ function isCurrentModel(model: ModelInfo) {
       <p v-if="work.compacting" class="alu-dialog-status">上下文正在压缩。更改 Model 或 Thinking 仅用于后续调用，不会取消或重跑本次压缩。</p>
       <div class="ui-dialog-search-wrap"><input v-model="modelSearch" class="ui-dialog-input ui-dialog-search" placeholder="搜索名称、内容或 ID…" @keydown="handleOptionKeydown($event, filteredModels, chooseModel)" /></div>
       <div class="ui-dialog-options">
-        <button v-for="(model, index) in filteredModels" :key="`${model.provider}/${model.id}`" :id="`cc-opt-${index}`" class="ui-dialog-option" :class="{ 'is-current': isCurrentModel(model), 'is-cursor': optionCursor === index }" :disabled="!!pending" @click="chooseModel(model)"><span class="ui-dialog-option-marker">{{ isCurrentModel(model) ? '●' : '•' }}</span><span class="ui-dialog-option-content"><span class="ui-dialog-option-top"><span class="ui-dialog-option-label">{{ model.provider }}/{{ model.id }}</span><span v-if="isCurrentModel(model)" class="ui-dialog-option-badge">CURRENT</span></span><span v-if="model.name && model.name !== model.id" class="ui-dialog-option-detail"><span>{{ model.name }}</span></span></span></button>
+        <button v-for="(model, index) in filteredModels" :key="`${model.provider}/${model.id}`" :id="`cc-opt-${index}`" class="ui-dialog-option" :class="{ 'is-current': isCurrentModel(model), 'is-cursor': optionCursor === index }" :disabled="!!pending" @click="chooseModel(model)"><span class="ui-dialog-option-marker">{{ isCurrentModel(model) ? '●' : '•' }}</span><span class="ui-dialog-option-content"><span class="ui-dialog-option-top"><span class="ui-dialog-option-label">{{ model.provider }}/{{ model.id }}</span><span v-if="isCurrentModel(model)" class="ui-dialog-option-badge">CURRENT</span></span><span v-if="model.name && model.name !== model.id" class="ui-dialog-option-detail"><span>{{ model.name }}</span></span>
+          <span v-if="model.persistent" class="ui-dialog-option-detail">支持持续模式{{ model.persistent.overridesThinking ? ' · 开启时替代普通思考档位' : '' }}</span>
+          <span v-else-if="app.payload?.host.supportsPersistent || work.executor.persistent" class="ui-dialog-option-detail">{{ work.executor.persistent?.enabled ? '不支持持续模式。切换将关闭，切回需重新开启' : '不支持持续模式' }}</span></span></button>
         <div v-if="models && !filteredModels.length" class="ui-dialog-empty">没有匹配项</div>
       </div>
       <div class="alu-model-visibility-entry"><span>有些模型不常用？</span><button type="button" @click="openMachineSettings()">管理隐藏的模型</button></div>
     </section>
 
-    <section v-else-if="section === 'thinking'" ref="thinkingPanel" class="alu-select-panel" tabindex="-1" @keydown="handleOptionKeydown($event, models?.availableThinkingLevels ?? [], chooseThinking)"><p v-if="work.compacting" class="alu-dialog-status">上下文正在压缩。更改 Model 或 Thinking 仅用于后续调用，不会取消或重跑本次压缩。</p><div class="ui-dialog-options"><button v-for="(level, index) in models?.availableThinkingLevels ?? []" :key="level" :id="`cc-opt-${index}`" class="ui-dialog-option" :class="{ 'is-current': work.executor.thinkingLevel === level, 'is-cursor': optionCursor === index }" :disabled="!!pending" @click="chooseThinking(level)"><span class="ui-dialog-option-marker">{{ work.executor.thinkingLevel === level ? '●' : '•' }}</span><span class="ui-dialog-option-content"><span class="ui-dialog-option-top"><span class="ui-dialog-option-label">{{ level }}</span><span v-if="work.executor.thinkingLevel === level" class="ui-dialog-option-badge">CURRENT</span></span></span></button></div></section>
+    <section v-else-if="section === 'thinking'" ref="thinkingPanel" class="ui-dialog-options" tabindex="-1" @keydown="handleOptionKeydown($event, models?.availableThinkingLevels ?? [], chooseThinking)">
+      <WorkPersistent :key="panel.workTarget" :work="work" />
+      <p v-if="work.compacting" class="alu-dialog-status">上下文正在压缩。更改 Model 或 Thinking 仅用于后续调用，不会取消或重跑本次压缩。</p>
+      <p v-if="loading.has(section)" class="alu-dialog-pending" role="status">正在读取思考档位…</p>
+      <button v-for="(level, index) in models?.availableThinkingLevels ?? []" :key="level" :id="`cc-opt-${index}`" class="ui-dialog-option" :class="{ 'is-current': work.executor.thinkingLevel === level, 'is-cursor': optionCursor === index }" :disabled="!!pending" @click="chooseThinking(level)">
+        <span class="ui-dialog-option-marker">{{ work.executor.thinkingLevel === level ? '●' : '•' }}</span>
+        <span class="ui-dialog-option-content"><span class="ui-dialog-option-top">
+          <span class="ui-dialog-option-label">{{ level }}</span>
+          <span v-if="work.executor.thinkingLevel === level" class="ui-dialog-option-badge">{{ thinkingOverridden ? '普通模式偏好' : 'CURRENT' }}</span>
+        </span></span>
+      </button>
+    </section>
 
     <section v-else-if="section === 'tools'" class="alu-select-panel">
       <div class="ui-dialog-search-wrap"><input v-model="toolSearch" class="ui-dialog-input ui-dialog-search" placeholder="搜索名称、内容或 ID…" @keydown="!residentAssistant && handleOptionKeydown($event, filteredTools, toggleTool)" /></div>
@@ -824,7 +837,8 @@ function isCurrentModel(model: ModelInfo) {
       </section>
       <section class="alu-project-status-section">
         <h3>Session</h3>
-        <dl class="alu-project-status-grid"><div class="alu-project-status-metric"><dt>Model</dt><dd>{{ work.executor.model ? `${work.executor.model.provider}/${work.executor.model.id}` : '—' }}</dd></div><div class="alu-project-status-metric"><dt>Thinking</dt><dd>{{ work.executor.thinkingLevel || '—' }}</dd></div><button v-if="currentSystem && !residentAssistant" ref="systemTrigger" type="button" id="work-current-system" class="alu-project-status-metric current-system is-action" @click="openStatusSystem"><span class="metric-label">当前 system <ChevronRight :size="12" aria-hidden="true" /></span><span class="metric-value">{{ currentSystem }}</span></button><div class="alu-project-status-metric"><dt>Context</dt><dd>{{ formatContextUsage(work.metrics?.context, 'status') }}</dd></div><div class="alu-project-status-metric"><dt>费用</dt><dd>{{ work.metrics?.cost == null ? '—' : `$${Number(work.metrics.cost).toFixed(2)}` }}</dd></div><div class="alu-project-status-metric"><dt>Queue</dt><dd>{{ Number(work.pending.total) || 0 }}</dd></div><div class="alu-project-status-metric"><dt>上次运行</dt><dd>{{ runLabel(work.lastRun) }}</dd></div></dl>
+        <dl class="alu-project-status-grid"><div class="alu-project-status-metric"><dt>Model</dt><dd>{{ work.executor.model ? `${work.executor.model.provider}/${work.executor.model.id}` : '—' }}</dd></div><div class="alu-project-status-metric"><dt>Thinking</dt><dd>{{ thinkingLabel(work.executor) }}</dd></div><button v-if="currentSystem && !residentAssistant" ref="systemTrigger" type="button" id="work-current-system" class="alu-project-status-metric current-system is-action" @click="openStatusSystem"><span class="metric-label">当前 system <ChevronRight :size="12" aria-hidden="true" /></span><span class="metric-value">{{ currentSystem }}</span></button><div class="alu-project-status-metric"><dt>Context</dt><dd>{{ formatContextUsage(work.metrics?.context, 'status') }}</dd></div><div class="alu-project-status-metric"><dt>费用</dt><dd>{{ work.metrics?.cost == null ? '—' : `$${Number(work.metrics.cost).toFixed(2)}` }}</dd></div><div class="alu-project-status-metric"><dt>Queue</dt><dd>{{ Number(work.pending.total) || 0 }}</dd></div><div class="alu-project-status-metric"><dt>上次运行</dt><dd>{{ runLabel(work.lastRun) }}</dd></div></dl>
+        <WorkPersistent :key="panel.workTarget" :work="work" />
         <div v-if="work.lastError" class="alu-project-status-error">{{ work.lastError }}</div>
       </section>
       <section class="alu-project-status-section">
@@ -1230,11 +1244,7 @@ function isCurrentModel(model: ModelInfo) {
 .dock-tools-toggle-copy { display: grid; gap: 3px; }
 .dock-tools-toggle-copy strong { color: var(--alu-text); font-size: var(--alu-meta-size); font-weight: 680; }
 .dock-tools-toggle-copy small { color: var(--alu-text-faint); font-size: var(--alu-micro-size); }
-.dock-tools-switch { position: relative; width: 38px; height: 22px; flex: 0 0 auto; border: 1px solid var(--alu-border-light); border-radius: 999px; background: var(--alu-switch-track); transition: border-color .18s ease, background .18s ease; }
-.dock-tools-switch i { position: absolute; top: 3px; left: 3px; width: 14px; height: 14px; border-radius: 50%; background: var(--alu-text-faint); box-shadow: var(--alu-switch-knob-shadow); transition: transform .18s cubic-bezier(.2, .85, .2, 1), background .18s ease; }
-.dock-tools-toggle.active .dock-tools-switch { border-color: var(--alu-success-border-strong); background: var(--alu-switch-track-on); }
-.dock-tools-toggle.active .dock-tools-switch i { background: var(--alu-success); transform: translateX(16px); }
-.dock-tools-toggle.pending .dock-tools-switch i { animation: dockToolsSwitchPending .7s ease-in-out infinite alternate; }
+.dock-tools-toggle.pending .alu-toggle-track i { animation: dockToolsSwitchPending .7s ease-in-out infinite alternate; }
 .dock-tools-output { max-height: 120px; margin: 0; }
 @media (max-width: 640px) {
   .dock-tools-panel { padding: 18px max(16px, env(safe-area-inset-right)) max(18px, env(safe-area-inset-bottom)) max(16px, env(safe-area-inset-left)); }

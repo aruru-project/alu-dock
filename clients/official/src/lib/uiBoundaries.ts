@@ -5,6 +5,18 @@ export function isResidentAssistant(work: Pick<Work, 'executor'> | null | undefi
   return work?.executor.kind === 'dock-assistant'
 }
 
+export function thinkingLabel(executor?: Work['executor']): string {
+  return executor?.persistent?.enabled && executor.persistent.overridesThinking
+    ? '持续模式' : executor?.thinkingLevel || '—'
+}
+
+const clock = new Intl.DateTimeFormat('zh-CN', { hour: '2-digit', minute: '2-digit', hour12: false })
+const localTime = new Intl.DateTimeFormat('zh-CN', { month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false })
+export function persistentTime(iso: string, short = false) {
+  const date = new Date(iso)
+  return Number.isNaN(date.getTime()) ? '—' : (short ? clock : localTime).format(date)
+}
+
 /** WebView focus is authoritative when the native window focus snapshot races page reload. */
 export function initialWindowFocused(
   nativeFocused: boolean,
@@ -76,7 +88,7 @@ export type WorkPresenceTone =
  * 列表与状态面板的灯和文案只能从这里取，不得再各自从 lifecycle 拼。
  */
 export function workPresence(
-  work: Pick<Work, 'lifecycle' | 'execution' | 'compacting' | 'activeInteraction'>,
+  work: Pick<Work, 'lifecycle' | 'execution' | 'compacting' | 'activeInteraction'> & Partial<Pick<Work, 'executor'>>,
 ): { tone: WorkPresenceTone; label: string } {
   if (work.lifecycle === 'unrecognized' || work.execution === 'unrecognized') return { tone: 'idle', label: '状态未知，请更新客户端' }
   if (work.lifecycle === 'stopped') return { tone: 'stopped', label: '已停止' }
@@ -85,7 +97,9 @@ export function workPresence(
   if (work.lifecycle === 'stopping') return { tone: 'stopping', label: '正在停止' }
   if (work.compacting) return { tone: 'compacting', label: '压缩中' }
   if (work.execution === 'running') {
-    return work.activeInteraction ? { tone: 'waiting', label: '等待确认' } : { tone: 'running', label: '运行中' }
+    if (work.activeInteraction) return { tone: 'waiting', label: '等待确认' }
+    const mode = work.executor?.persistent
+    return { tone: 'running', label: mode?.enabled && mode.waitingUntil ? '等待唤醒' : '运行中' }
   }
   if (work.execution === 'failed') return { tone: 'failed', label: '运行失败' }
   if (work.execution === 'unavailable') return { tone: 'failed', label: '无响应' }

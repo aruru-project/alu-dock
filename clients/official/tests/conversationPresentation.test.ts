@@ -392,6 +392,27 @@ assert.equal(turnToolCallsLabel({ status: 'completed', toolCalls: 3, failedToolC
     '收起这一轮时，其他 Work 的消息和最终回复都还在')
 }
 
+test('其他 Work 唤醒对话，实时、重连和历史显示同一个来源；用户原样转发仍是用户消息', () => {
+  const body = '[来自 Work「校对」]\n看一下这里。'
+  const workMessage = { kind: 'message', from: { relation: 'peer', id: 'p1', name: '校对' } } as const
+  const event = toolEvent(1, 'message.completed', { messageId: 'from-peer', role: 'system', workMessage, content: [{ type: 'text', text: body }] })
+  const live = createLiveConversationProjector({ instance: { execution: 'idle' } } as ConversationBootstrap)
+  live.apply(event)
+  const history = projectRecordGroups([{ ...wake('peer', body, 1), workMessage }, said('reply', 'assistant', '好的', 2)])
+  const earlier = [said('u', 'user', '开工', 0), said('a', 'assistant', '前一件事办完了', 1, { stopReason: 'stop' })]
+  const reconnect = createLiveConversationProjector({ instance: { execution: 'running' }, records: earlier, activeEvents: [event] } as ConversationBootstrap)
+  reconnect.apply(event, true)
+  const recovered = conversationSections(conversationRows([...projectRecordGroups(earlier), ...reconnect.snapshot()]))
+  assert.deepEqual(recovered.map(collapsedText), [['开工', '前一件事办完了'], ['看一下这里。']], '重新连上时，新一轮要保留前一轮的答复')
+  for (const projection of [live.snapshot(), reconnect.snapshot(), history]) {
+    const card = projection.find(item => item.kind === 'record')
+    assert.ok(card && card.title.includes('校对') && card.title.includes('消息'))
+    assert.equal(rowText(card), '看一下这里。')
+  }
+  const user = projectRecordGroups([said('user', 'user', body, 3)]).find(item => item.kind === 'user')
+  assert.equal(user?.text, body)
+})
+
 // Astra review of #666: a child Work's turn ends right after it sends its parent the final result, so its
 // own history shows that turn as finished, not as cut off.
 {

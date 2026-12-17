@@ -217,6 +217,7 @@ pub fn run() {
             configuration::list_models,
             configuration::set_model,
             configuration::set_thinking,
+            configuration::set_persistent,
             configuration::list_tools,
             configuration::set_active_tools,
             configuration::get_settings,

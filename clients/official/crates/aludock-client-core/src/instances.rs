@@ -9,7 +9,7 @@ use crate::{
     capabilities::{
         CATALOG_MAINTENANCE as FORGET_CAPABILITIES, CREATE_DIRECTORY_V1,
         INSTANCE_ADOPT as ADOPT_CAPABILITIES, INSTANCE_CATALOG as INSTANCE_CAPABILITIES,
-        INSTANCE_REOPEN as REOPEN_CAPABILITIES, MACHINES as MACHINE_CAPABILITIES,
+        INSTANCE_REOPEN as REOPEN_CAPABILITIES, MACHINES as MACHINE_CAPABILITIES, PERSISTENT_V1,
         WORKSPACE_LIST as WORKSPACE_CAPABILITIES, with_assistant_choice,
     },
 };
@@ -66,6 +66,17 @@ pub struct ModelIdentity {
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
+pub struct PersistentState {
+    pub enabled: bool,
+    pub overrides_thinking: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub deadline: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub waiting_until: Option<String>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct ExecutorSnapshot {
     pub kind: String,
     pub version: Option<String>,
@@ -74,6 +85,8 @@ pub struct ExecutorSnapshot {
     pub session_file: Option<String>,
     pub model: Option<ModelIdentity>,
     pub thinking_level: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub persistent: Option<PersistentState>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -560,6 +573,9 @@ impl DockClient {
     ) -> Result<InstanceSnapshot> {
         let create_directory = create_directory.filter(|create| *create);
         let mut required = with_assistant_choice(INSTANCE_CAPABILITIES, assistant);
+        if worker_config.and_then(|config| config.get("persistent")) == Some(&Value::Bool(true)) {
+            required.push(PERSISTENT_V1);
+        }
         if create_directory.is_some() {
             required.push(CREATE_DIRECTORY_V1);
         }
@@ -863,6 +879,7 @@ mod tests {
                     session_file: Some("/sessions/session.jsonl".into()),
                     model: None,
                     thinking_level: None,
+                    persistent: None,
                 },
                 metrics: None,
                 extension_status: BTreeMap::new(),

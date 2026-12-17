@@ -65,10 +65,10 @@ pub use config::{
     CommandArgumentCompletion, CommandCompletionItems, CommandCompletionsResult,
     CommandContentResult, CommandInfo, CommandReference, CommandReferenceScope,
     CommandReferenceState, CommandsResult, DiagnosticInfo, DiagnosticSeverity, ModelInfo,
-    ModelSpeedTier, ModelsResult, ResourceContentResult, ResourceInfo, ResourceKind,
-    ResourcesResult, SettingInfo, SettingKey, SettingSource, SettingUpdate, SettingUpdateResult,
-    SettingValue, SettingValueType, SettingsResult, SourceInfo, SourceKind, ThinkingLevel,
-    ToolInfo, ToolsResult,
+    ModelSpeedTier, ModelsResult, PersistentSupport, ResourceContentResult, ResourceInfo,
+    ResourceKind, ResourcesResult, SettingInfo, SettingKey, SettingSource, SettingUpdate,
+    SettingUpdateResult, SettingValue, SettingValueType, SettingsResult, SourceInfo, SourceKind,
+    ThinkingLevel, ToolInfo, ToolsResult,
 };
 pub use connection_router::{ConnectionRouter, RouteSnapshot};
 pub use connections::{
@@ -106,8 +106,8 @@ pub use identity::ClientIdentity;
 pub use instances::{
     EventCursor, ExecutorSnapshot, ForgetReceipt, ForgetResult, InstanceCatalog, InstanceExecution,
     InstanceLifecycle, InstanceSelector, InstanceSnapshot, Machine, MachineKind, MachinePlatform,
-    ModelIdentity, PendingCounts, ProjectTrustDecision, ReopenResult, StopReceipt, StopResult,
-    WorkspaceCursor, WorkspaceEntry, WorkspaceEntryKind, WorkspacePage,
+    ModelIdentity, PendingCounts, PersistentState, ProjectTrustDecision, ReopenResult, StopReceipt,
+    StopResult, WorkspaceCursor, WorkspaceEntry, WorkspaceEntryKind, WorkspacePage,
 };
 pub use local_transport::LocalDockEndpoint;
 pub use observation::ConversationObservation;

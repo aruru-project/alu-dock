@@ -208,7 +208,7 @@ const detailsOpen = (event: Event) => (event.target as { open?: boolean } | null
 .alu-record-body { min-width: 0; }
 .alu-record-summary { border-left-color: var(--alu-accent-border); }
 .alu-record-extension { border-left-color: var(--alu-highlight); }
-/* A message from this Work's parent or child Work: a card whose title says whose words they are. */
+/* A message from another Work: the title says whose words they are. */
 .alu-record-work-message {
   margin: 12px 0 12px 68px;
   padding: 10px 14px;
@@ -219,6 +219,7 @@ const detailsOpen = (event: Event) => (event.target as { open?: boolean } | null
   background: rgb(var(--alu-overlay-rgb) / 0.03);
 }
 .alu-record-work-message .alu-record-title {
+  overflow-wrap: anywhere;
   margin-bottom: 6px;
   color: var(--alu-work-message-line);
   font-size: 12px;

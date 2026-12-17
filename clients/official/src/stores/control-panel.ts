@@ -30,22 +30,26 @@ export const useControlPanelStore = defineStore('control-panel', () => {
   const speedError = ref('')
   let speedRead = 0
   let speedValueRevision = 0
-  const speedTarget = computed(() => JSON.stringify([app.activeConnectionId, app.connectionContext?.selectionGeneration,
+  const workTarget = computed(() => JSON.stringify([app.activeConnectionId, app.connectionContext?.selectionGeneration,
     selected.value?.id, selected.value?.ownerHostEpoch, selected.value?.runtimeGeneration]))
-  const speedIdentity = computed(() => JSON.stringify([speedTarget.value, selected.value?.executor.model?.provider, selected.value?.executor.model?.id]))
+  const modelIdentity = computed(() => JSON.stringify([workTarget.value, selected.value?.executor.model?.provider, selected.value?.executor.model?.id]))
   const loading = ref(new Set<ControlSection>())
   const loadErrors = ref<Partial<Record<ControlSection, string>>>({})
   const writeFailed = createSignal<[message: string]>()
   let loadEpoch = 0
 
-  watch([speedTarget, () => selected.value?.executor.model?.provider, () => selected.value?.executor.model?.id, () => selected.value?.lifecycle], (_value, previous) => {
-    if (!previous || previous[0] !== speedTarget.value) {
+  watch([workTarget, () => selected.value?.executor.model?.provider, () => selected.value?.executor.model?.id, () => selected.value?.lifecycle], (_value, previous) => {
+    if (!previous || previous[0] !== workTarget.value) {
       speedSetting.value = null
       speedSupport.value = 'unknown'
       speedError.value = ''
     } else if (previous[1] !== selected.value?.executor.model?.provider || previous[2] !== selected.value?.executor.model?.id) {
       // A different model has not yet reported its support. Keep known values, not an old rejection.
       speedSupport.value = 'unknown'
+      // An external model switch also changes the ordinary Thinking options.
+      models.value = null
+      const section = surfaces.controlSection
+      if (surfaces.commandOpen && (section === 'thinking' || section === 'models')) void loadSection(section)
     }
     void refreshSpeed()
   }, { immediate: true })
@@ -58,12 +62,12 @@ export const useControlPanelStore = defineStore('control-panel', () => {
   // Only the optional speed control is refreshed. Model changes do not reset an open Pi panel.
   async function refreshSpeed(): Promise<boolean> {
     const read = ++speedRead
-    const identity = speedIdentity.value
+    const identity = modelIdentity.value
     const valueRevision = speedValueRevision
     const work = selected.value
     speedLoading.value = false
     if (!app.connectionContext || work?.lifecycle !== 'active') return false
-    const current = () => read === speedRead && identity === speedIdentity.value
+    const current = () => read === speedRead && identity === modelIdentity.value
     speedLoading.value = true
     speedError.value = ''
     try {
@@ -114,10 +118,11 @@ export const useControlPanelStore = defineStore('control-panel', () => {
             : settings.value
     if (dataExists && !force) return true
     const epoch = loadEpoch
-    const speedScope = speedIdentity.value
+    const modelScope = modelIdentity.value
     const speedVersion = speedRead
     const workId = work.id
-    const current = () => epoch === loadEpoch && selected.value?.id === workId
+    const modelChanged = () => (section === 'thinking' || section === 'models') && modelScope !== modelIdentity.value
+    const current = () => epoch === loadEpoch && selected.value?.id === workId && !modelChanged()
     loading.value.add(section)
     delete loadErrors.value[section]
     try {
@@ -144,14 +149,17 @@ export const useControlPanelStore = defineStore('control-panel', () => {
         const result = await currentConnectionCall(app, (context) => getSettings(workId, context))
         if (!current()) return false
         settings.value = result
-        if (speedScope === speedIdentity.value && speedVersion === speedRead) acceptSpeedSetting(result.settings.find(item => item.key === 'modelSpeed') ?? null)
+        if (modelScope === modelIdentity.value && speedVersion === speedRead) acceptSpeedSetting(result.settings.find(item => item.key === 'modelSpeed') ?? null)
       }
       return true
     } catch (cause) {
       if (current()) loadErrors.value[section] = errorMessage(cause)
       return false
     } finally {
-      if (epoch === loadEpoch) loading.value.delete(section)
+      if (epoch === loadEpoch) {
+        loading.value.delete(section)
+        if (modelChanged() && surfaces.commandOpen && surfaces.controlSection === section) void loadSection(section)
+      }
     }
   }
 
@@ -178,11 +186,9 @@ export const useControlPanelStore = defineStore('control-panel', () => {
       tools.value = null
       const section = surfaces.controlSection
       if (surfaces.commandOpen && (section === 'resources' || section === 'system' || section === 'tools')) void loadSection(section, true)
-    } else if ((event.eventType === 'model.changed' || event.eventType === 'thinking.changed') && models.value && selected.value) {
-      models.value.instance = selected.value
     }
   }
   onScopeDispose(observation.onConfigChanged(applyConfigEvent))
 
-  return { models, tools, resources, settings, speedSetting, speedAvailable, speedTarget, speedIdentity, speedLoading, speedError, refreshSpeed, acceptSpeedSetting, loading, loadErrors, reset, loadSection, onWriteFailed: writeFailed.on }
+  return { models, tools, resources, settings, speedSetting, speedAvailable, workTarget, modelIdentity, speedLoading, speedError, refreshSpeed, acceptSpeedSetting, loading, loadErrors, reset, loadSection, onWriteFailed: writeFailed.on }
 })

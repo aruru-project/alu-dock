@@ -363,6 +363,7 @@ export const useSurfacesStore = defineStore('surfaces', () => {
   }
 
   function controlDialogTitle(section: ControlSection) {
+    if (section === 'thinking' && (app.payload?.host.supportsPersistent || app.selectedWork?.executor.persistent)) return 'Thinking 与持续模式'
     if (isResidentAssistant(app.selectedWork)) {
       if (section === 'compact-session') return '立即整理对话'
       if (section === 'reload-session') return '刷新助手（Reload）'

@@ -63,6 +63,7 @@ export function userErrorMessage(cause: unknown, fallback = '操作没有完成�
     if (code === 'workspace_too_large') return '这个目录里的项目太多，无法列出。请输入更具体的路径。'
     if (code === 'workspace_unavailable') return '无法打开这个目录。请检查路径后重试。'
     if (code === 'model_not_found') return '这个模型现在在这台机器上不可用。请换一个模型，或检查它的登录状态后重试。'
+    if (code === 'persistent_unsupported') return '当前模型不支持持续模式。请改选支持的模型，或关闭持续模式再试。'
     // The personal assistant (card #295) on Main.
     if (code === 'assistant_busy') return '助手正在处理别的查询，请稍后再试。'
     if (code === 'assistant_unavailable') return '助手服务现在没有运行，这一步没有完成。请稍后重试。'

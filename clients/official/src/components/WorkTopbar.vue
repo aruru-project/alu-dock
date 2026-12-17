@@ -1,9 +1,9 @@
 <script setup lang="ts">
 import { computed } from 'vue'
 import { storeToRefs } from 'pinia'
-import { FileDown, Settings, Sparkles, Wrench } from '@lucide/vue'
+import { FileDown, Infinity as InfinityIcon, Settings, Sparkles, Wrench } from '@lucide/vue'
 import { dockToolsState } from '../lib/dockTools'
-import { formatCacheHitRate, formatContextUsage, formatTokenCount, isResidentAssistant } from '../lib/uiBoundaries'
+import { formatCacheHitRate, formatContextUsage, formatTokenCount, isResidentAssistant, persistentTime, thinkingLabel } from '../lib/uiBoundaries'
 import dockIconUrl from '../../../../assets/icon.svg'
 import ConnectionStatus from './ConnectionStatus.vue'
 import { useAppStore } from '../stores/app'
@@ -38,6 +38,19 @@ const modelLabel = computed(() => {
   const model = selected.value?.executor.model
   return model ? `${model.provider}/${model.id}` : '—'
 })
+const mode = computed(() => selected.value?.executor.persistent)
+const modeHint = computed(() => {
+  if (!mode.value?.enabled) return ''
+  if (mode.value.waitingUntil) return `等待至 ${persistentTime(mode.value.waitingUntil, true)}`
+  if (mode.value.deadline) return `预算至 ${persistentTime(mode.value.deadline, true)}`
+  return mode.value.overridesThinking ? '' : '持续模式'
+})
+const thinkingTitle = computed(() => {
+  if (!mode.value) return '设置 Thinking'
+  if (!mode.value.enabled) return '设置 Thinking 或开启持续模式'
+  return ['持续模式已开启', mode.value.waitingUntil && `等待至 ${persistentTime(mode.value.waitingUntil)}`,
+    mode.value.deadline && `本轮预算至 ${persistentTime(mode.value.deadline)}`].filter(Boolean).join(' · ')
+})
 const contextPercent = computed(() => selected.value?.metrics?.context?.percent)
 const cacheHitRate = computed(() => formatCacheHitRate(selected.value?.metrics?.tokens))
 </script>
@@ -66,10 +79,11 @@ const cacheHitRate = computed(() => formatCacheHitRate(selected.value?.metrics?.
           <span class="alu-nav-selector-value" :title="modelLabel"><span v-if="selected?.executor.model" class="alu-nav-model-provider">{{ selected.executor.model.provider }}/</span>{{ selected?.executor.model?.id || '—' }}</span>
           <span class="alu-nav-selector-arrow">▾</span>
         </button>
-        <button class="alu-nav-selector alu-nav-selector-thinking" :disabled="!selected || selected.lifecycle !== 'active'" @click="openControlCenter('thinking')">
-          <span class="alu-nav-selector-icon">⌁</span>
-          <span class="alu-nav-selector-label">thinking:</span>
-          <span class="alu-nav-selector-value">{{ selected?.executor.thinkingLevel || '—' }}</span>
+        <button class="alu-nav-selector alu-nav-selector-thinking" :title="thinkingTitle" :disabled="!selected || selected.lifecycle !== 'active'" @click="openControlCenter('thinking')">
+          <InfinityIcon v-if="mode?.enabled" :size="15" class="persistent-icon" aria-label="持续模式已开启" />
+          <span v-else class="alu-nav-selector-icon">⌁</span>
+          <span class="alu-nav-selector-label">{{ mode && !mode.enabled ? '思考 / 持续' : 'thinking:' }}</span>
+          <span class="alu-nav-selector-value">{{ thinkingLabel(selected?.executor) }}<small v-if="modeHint">{{ modeHint }}</small></span>
           <span class="alu-nav-selector-arrow">▾</span>
         </button>
         <button v-if="panel.speedAvailable" class="alu-nav-selector alu-nav-selector-speed" aria-label="设置模型速度" :disabled="!selected || selected.lifecycle !== 'active'" @click="openControlCenter('speed')">
@@ -273,6 +287,8 @@ const cacheHitRate = computed(() => formatCacheHitRate(selected.value?.metrics?.
 .alu-nav-selector:hover .alu-nav-selector-value {
   color: var(--alu-highlight);
 }
+.persistent-icon { color: var(--alu-accent); }
+.alu-nav-selector-value small { display: block; color: var(--alu-text-muted); font-size: var(--alu-micro-size); }
 .alu-nav-selector-arrow {
   color: var(--alu-text-muted);
   font-size: var(--alu-meta-size);
@@ -342,8 +358,6 @@ const cacheHitRate = computed(() => formatCacheHitRate(selected.value?.metrics?.
     padding: 0;
   }
   .alu-navbar-avatar,
-  .alu-nav-workspace,
-  .alu-nav-sep,
   .alu-nav-git-branch,
   .alu-navbar-breadcrumb-arrow {
     display: none;
@@ -385,10 +399,20 @@ const cacheHitRate = computed(() => formatCacheHitRate(selected.value?.metrics?.
        模型值与统计胶囊收紧；更窄档位继续收敛。 */
   .alu-nav-selector { min-width: 0; padding: 5px 8px 5px 7px; gap: 4px; font-size: var(--alu-meta-size); }
   .alu-nav-selector-label { display: none; }
-  .alu-nav-selector-value { max-width: 64px; overflow: hidden; font-size: var(--alu-meta-size); text-overflow: ellipsis; white-space: nowrap; }
+  .alu-nav-selector-value { max-width: 74px; overflow: hidden; font-size: var(--alu-meta-size); text-overflow: ellipsis; white-space: nowrap; }
   .alu-nav-selector-arrow { font-size: var(--alu-micro-size); }
   .alu-nav-stats { display: inline-flex; gap: 4px; margin-left: 0; }
   .alu-nav-stat-pill { padding: 4px 6px; font-size: var(--alu-meta-size); }
+}
+/* Keep the Work name visible when Thinking shows a time and the speed selector is present. */
+@media (max-width: 1599px) {
+  .alu-nav-workspace, .alu-nav-sep { display: none; }
+}
+@media (min-width: 1400px) and (max-width: 1599px) {
+  .alu-nav-selector-thinking .alu-nav-selector-label { display: none; }
+}
+@media (max-width: 1000px) {
+  .alu-nav-stat-tokens, .alu-nav-dock-tools-label { display: none; }
 }
 @media (max-width: 840px) {
   /* 手机上 Dock Tools 是和文件、菜单同尺寸的方块图标按钮：扮手颜色 + 角标表示开关，
@@ -405,7 +429,6 @@ const cacheHitRate = computed(() => formatCacheHitRate(selected.value?.metrics?.
   }
   .alu-nav-dock-tools > svg { width: 17px; height: 17px; }
   .alu-nav-dock-tools b,
-  .alu-nav-dock-tools-label,
   .alu-nav-dock-tools-chevron {
     display: none;
   }
@@ -473,7 +496,6 @@ const cacheHitRate = computed(() => formatCacheHitRate(selected.value?.metrics?.
     border-top: 1px solid var(--alu-border-light);
   }
   .alu-nav-stat-pill { padding: 0; border: 0; border-radius: 0; background: transparent; font-size: var(--alu-meta-size); }
-  .alu-nav-stat-tokens { display: none; }
   .alu-nav-stat-cache { gap: 3px; color: var(--alu-text-muted); }
   .alu-nav-stat-cost { margin-left: auto; color: var(--alu-text); }
   .alu-navbar .alu-nav-files { grid-area: files; }
@@ -484,6 +506,9 @@ const cacheHitRate = computed(() => formatCacheHitRate(selected.value?.metrics?.
     height: 40px;
     border-radius: 9px;
   }
+}
+@media (max-width: 360px) {
+  .alu-nav-model-controls .alu-nav-selector { padding: 0 7px; gap: 4px; }
 }
 @media (max-width: 640px) {
   .alu-nav-session { font-size: 13px; }
@@ -499,8 +524,9 @@ const cacheHitRate = computed(() => formatCacheHitRate(selected.value?.metrics?.
   .alu-nav-selector {
     font-size: var(--alu-control-size);
   }
-  .alu-nav-selector-model { min-width: 260px; }
-  .alu-nav-selector-value { min-width: 0; }
+  .alu-nav-selector-speed { min-width: 0; }
+  .alu-nav-selector-model { max-width: 18vw; }
+  .alu-nav-selector-value { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
   .alu-nav-selector-label,
   .alu-nav-stat-pill {
     font-size: var(--alu-meta-size);

@@ -28,6 +28,13 @@ export interface ModelIdentity {
   name?: string
 }
 
+export interface PersistentSupport { overridesThinking: boolean }
+export interface PersistentState extends PersistentSupport {
+  enabled: boolean
+  deadline?: string
+  waitingUntil?: string
+}
+
 export type InteractionMethod = 'select' | 'confirm' | 'input' | 'editor'
 export interface ActiveInteraction { id: string; method: InteractionMethod; expiresAt?: string }
 
@@ -58,7 +65,9 @@ export interface Work {
     version?: string
     piSessionId: string
     model?: ModelIdentity
+    /** Ordinary preference, including while persistent mode takes precedence. */
     thinkingLevel?: string
+    persistent?: PersistentState
   }
   metrics?: {
     messages?: { user?: number; assistant?: number; toolCalls?: number; total?: number }
@@ -149,6 +158,7 @@ export interface HostCatalog {
 
 export interface HostSummary {
   supportsCreateDirectory?: boolean
+  supportsPersistent?: boolean
   state: string
   hostEpoch: string
   dockVersion: string
@@ -328,6 +338,12 @@ export interface AttachmentDto {
   localUpload?: LocalAttachmentUpload
 }
 
+export interface WorkMessage {
+  kind: 'task' | 'message' | 'progress' | 'result' | 'stopped'
+  from: { relation: 'parent' | 'child' | 'peer'; id: string; name: string }
+  stillOwed?: true
+}
+
 export interface ConversationRecord {
   recordId: string
   entryId: string
@@ -352,6 +368,7 @@ export interface ConversationRecord {
   stopReason?: string
   /** Extension message record: which extension's message it is, and the facts it keeps beside its text. */
   customType?: string
+  workMessage?: WorkMessage
   metadata?: unknown
   provider?: string | null
   modelId?: string | null
@@ -517,6 +534,7 @@ export interface SessionForkResult { cancelled: boolean; selectedText?: string; 
 export type ThinkingLevel = 'off' | 'minimal' | 'low' | 'medium' | 'high' | 'xhigh' | 'max'
 
 export interface ModelInfo {
+  persistent?: PersistentSupport
   speedTiers?: ModelSpeedTier[]
   provider: string
   id: string

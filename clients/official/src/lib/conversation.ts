@@ -16,6 +16,7 @@ import type {
   SystemPromptBlock,
   SystemPromptChange,
   ToolCallPreview,
+  WorkMessage,
 } from './types'
 
 type ToolItem = Extract<ConversationProcessItem, { kind: 'tool' }>
@@ -32,7 +33,7 @@ interface RecordGroup {
   records: ConversationRecord[]
 }
 
-/** A message between a Work and its parent or child Work; its first line says whose it is (card #666). */
+/** The extension type also identifies messages saved before WorkMessage was available. */
 const WORK_MESSAGE_TYPE = 'dock-work-message'
 const COMMAND_PREVIEW_CHARS = 320
 const CONTENT_PREVIEW_CHARS = 280
@@ -298,6 +299,7 @@ export function createLiveConversationProjector(
   // run.settled and the next run.started, items stand on their own.
   let turn: ConversationTurnItem | undefined
   let turnHasItems = false
+  let canWake = false
 
   function openTurn(id: string, startedAt: string | undefined, continuation: boolean) {
     turn = observe<ConversationTurnItem>({ id, kind: 'turn', turnId: id, status: 'running', ...(startedAt ? { startedAt } : {}), ...(continuation ? { continuation: true } : {}) })
@@ -325,7 +327,8 @@ export function createLiveConversationProjector(
   const firstRunBoundary = (bootstrap.activeEvents ?? []).find((event) => event.eventType === 'run.started' || event.eventType === 'run.settled')
   function openContinuation(allowOpener = true) {
     const groups = groupRecords(bootstrap.records ?? [])
-    const pending = historyTurnOpeners(groups).pending
+    const { pending, wakePossible } = historyTurnOpeners(groups)
+    canWake = wakePossible
     // A checkpoint can already contain the wake message, but not its reply. The
     // running facts/replay confirm a run; the message alone never creates one.
     const opener = allowOpener && pending !== undefined ? groups[pending] : undefined
@@ -393,6 +396,12 @@ export function createLiveConversationProjector(
         const blocks = Array.isArray(data.content) ? (data.content as ContentBlock[]) : []
         const text = blockText(blocks, 'text')
         const thinking = blockText(blocks, 'thinking')
+        if (data.role === 'system' && data.workMessage) {
+          if (turn?.continuation && !turnHasItems && canWake) adoptTurn(event.sequence, event.occurredAt)
+          const id = `live-${messageId}`
+          items.push(projectWorkMessage(id, [{ id: `${id}-text`, kind: 'assistant', groupId: id, text, time: time() }], data.workMessage as WorkMessage))
+          break
+        }
         if (data.role === 'user') {
           const existing = messageItems.get(messageId)
           const user = projectUserMessage(blocks, attachmentArray(data.attachments), `live-${messageId}`, time())
@@ -710,13 +719,14 @@ function historyTurns(groups: RecordGroup[]): Map<number, HistoryTurn> {
   return turns
 }
 
-/** Candidate wake messages have the same rule regardless of extension/customType.
- * Keep an unanswered tail candidate separate so a live continuation can adopt it. */
-function historyTurnOpeners(groups: RecordGroup[]): { openers: number[]; pending?: number } {
+/** Keep an unanswered tail candidate separate so a live continuation can adopt it. */
+function historyTurnOpeners(groups: RecordGroup[]) {
   const candidates: number[] = []
   let lastMessage: ConversationRecord | undefined
   let lastAssistant: ConversationRecord | undefined
   let finalResult = false
+  // A Work can start with a delegated task, or be woken after its final report.
+  const readyForWake = () => !lastMessage || finalResult || (lastMessage.source === 'assistant' && lastMessage.stopReason !== 'toolUse')
   groups.forEach((group, index) => {
     const first = group.records[0]!
     if (isUserMessageGroup(group)) {
@@ -727,8 +737,10 @@ function historyTurnOpeners(groups: RecordGroup[]): { openers: number[]; pending
       }
     } else if (first.visibility === 'conversation' && (first.kind === 'message' || first.kind === 'custom_message')
       && first.source !== 'assistant' && first.source !== 'tool'
-      && lastMessage?.source === 'assistant' && lastMessage.stopReason !== 'toolUse') {
+      && readyForWake()) {
       candidates.push(index)
+      lastAssistant = undefined
+      finalResult = false
     }
     for (const record of group.records) {
       if (record.visibility !== 'conversation' || (record.kind !== 'message' && record.kind !== 'custom_message')) continue
@@ -745,7 +757,7 @@ function historyTurnOpeners(groups: RecordGroup[]): { openers: number[]; pending
     if (isUserMessageGroup(groups[opener]!) || answered) openers.push(opener)
     else if (position === candidates.length - 1) pending = opener
   })
-  return { openers, pending }
+  return { openers, pending, wakePossible: readyForWake() }
 }
 
 /** The turn's last record is a child Work's final result reaching its parent, which ends the turn by design. */
@@ -813,7 +825,9 @@ function projectGroup(group: RecordGroup, output: ConversationItem[], byEntryId:
     return
   }
   if (first.kind === 'custom_message') {
-    output.push(first.customType === WORK_MESSAGE_TYPE ? projectWorkMessage(group, first) : projectPanel(group, '扩展消息', 'alu-record-extension', false))
+    output.push(first.customType === WORK_MESSAGE_TYPE
+      ? projectWorkMessage(group.key, projectRecordContent(group), first.workMessage, first.metadata)
+      : projectPanel(group, '扩展消息', 'alu-record-extension', false))
     return
   }
 
@@ -909,20 +923,26 @@ function contextEditTarget(target?: ConversationRecord) {
   return target.source === 'tool' ? '一条工具结果' : target.source === 'user' ? '你的一条消息' : '一条较早的记录'
 }
 
-/** A card for a message from another Work: its first line, which names that Work, is the title. It stays in
- * view when its turn is collapsed, since it is what the other Work said, not this Work's process. */
-function projectWorkMessage(group: RecordGroup, record: ConversationRecord): Extract<ConversationItem, { kind: 'record' }> {
-  const parts = projectRecordContent(group)
-  const head = parts.find((part) => part.kind === 'assistant')
+/** Both live and saved messages retain the compatibility heading in their text.
+ * Use it only for a legacy Work card, never to identify who sent a message. */
+function projectWorkMessage(id: string, parts: ConversationProcessItem[], message?: WorkMessage, metadata?: unknown): Extract<ConversationItem, { kind: 'record' }> {
+  const head = parts.find(part => part.kind === 'assistant')
   let title = '来自另一个 Work 的消息'
-  if (head?.kind === 'assistant') {
+  if (head) {
     const end = head.text.indexOf('\n')
-    title = (end < 0 ? head.text : head.text.slice(0, end)).replace(/^\[(.*)\]$/u, '$1')
+    if (!message) title = (end < 0 ? head.text : head.text.slice(0, end)).replace(/^\[(.*)\]$/u, '$1')
     head.text = end < 0 ? '' : head.text.slice(end + 1)
   }
-  const facts = isRecord(record.metadata) ? record.metadata : {}
-  const state = facts.stopped === true ? ' is-stopped' : facts.done === true ? ' is-done' : ''
-  return { id: group.key, kind: 'record', title, panelClass: `alu-record-work-message${state}`, folded: false, keep: true, parts: parts.filter((part) => part !== head || head.text) }
+  if (message) {
+    const source = { parent: '父 Work', child: '子 Work', peer: '其他 Work' }[message.from.relation] ?? 'Work'
+    const kind = { task: '任务', message: '消息', progress: '进展', result: '最终结果', stopped: '异常停止' }[message.kind] ?? '消息'
+    title = `来自${source}「${message.from.name}」 · ${kind}${message.stillOwed ? '，你后来发的消息它还没回' : ''}`
+  }
+  const legacy = isRecord(metadata) ? metadata : {}
+  const stopped = message ? message.kind === 'stopped' : legacy.stopped === true
+  const done = message ? message.kind === 'result' : legacy.done === true
+  const state = stopped ? ' is-stopped' : done ? ' is-done' : ''
+  return { id, kind: 'record', title, panelClass: `alu-record-work-message${state}`, folded: false, keep: true, parts: parts.filter(part => part !== head || head.text) }
 }
 
 function projectPanel(group: RecordGroup, title: string, panelClass: string, folded: boolean): Extract<ConversationItem, { kind: 'record' }> {
