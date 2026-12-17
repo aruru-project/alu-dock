@@ -120,8 +120,9 @@ export function renderDockToolsResult(result: DockToolsResult, context: RenderCo
   }
   if (result.type === "spawn") {
     const used = result.instance.thinkingLevel;
+    const mode = result.instance.persistent;
     const nearest = context.thinkingAsked === undefined || used === undefined || used === context.thinkingAsked
-      ? "" : ` Its model has no thinking level ${context.thinkingAsked}, so its ordinary thinking preference is ${used}, the nearest it has.`;
+      ? "" : ` Its model has no thinking level ${context.thinkingAsked}, so ${mode?.enabled && mode.overridesThinking ? "its ordinary thinking preference is" : "it runs at"} ${used}, the nearest it has.`;
     return `Created child Work ${statusLine(result.instance, new Date().toISOString())}.${nearest} ${result.error ?? "It is working on the task. Its final result reaches you as a message from it, at your next step if you are still working."}`;
   }
   if (result.type === "interrupt" || result.type === "stop") return `${result.type === "interrupt" ? "Interrupted current turn of" : "Stopped"} ${identity(result.instance)}.`;

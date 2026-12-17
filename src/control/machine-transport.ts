@@ -65,8 +65,8 @@ export function supportsMachineV2(socket: Pick<TLSSocket, "alpnProtocol">): bool
 }
 
 function needsMachineV2(request: DockToolsRequest): boolean {
-  return request.type === "send" || request.type === "spawn"
-    || (request.type === "create" && (request.task !== undefined || "persistent" in request));
+  return request.type === "send" || request.type === "spawn" || request.type === "persistent"
+    || (request.type === "create" && (request.task !== undefined || request.persistent === true));
 }
 
 const UPDATE_FOR_MESSAGES = "This request needs a newer version of Alu Dock. Update Main and the other Machine, then try again.";
