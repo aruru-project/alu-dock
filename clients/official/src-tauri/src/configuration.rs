@@ -106,6 +106,7 @@ pub(crate) async fn run_catalog_command(
     operation_editor: Value,
     expected_host_epoch: String,
     expected_runtime_generation: u64,
+    supports_session_target: Option<bool>,
     connection_id: String,
     selection_generation: u64,
     instance_id: String,
@@ -114,7 +115,12 @@ pub(crate) async fn run_catalog_command(
     operation_id: String,
 ) -> Result<SubmitResult, CommandError> {
     let store = resolve_connection_store(&runtime, &connection_id, selection_generation)?;
-    let client = dock_client(&runtime, &connection_id, selection_generation, &store)?;
+    let client = dock_client(&runtime, &connection_id, selection_generation, &store)?
+        .with_session_target(
+            &expected_host_epoch,
+            expected_runtime_generation,
+            supports_session_target == Some(true),
+        );
     let association = operation_association(
         &operation_id,
         "run_catalog_command",
@@ -156,6 +162,7 @@ pub(crate) async fn set_model(
     operation_editor: Value,
     expected_host_epoch: String,
     expected_runtime_generation: u64,
+    supports_session_target: Option<bool>,
     operation_id: String,
     connection_id: String,
     selection_generation: u64,
@@ -164,7 +171,12 @@ pub(crate) async fn set_model(
     model_id: String,
 ) -> Result<InstanceSnapshot, CommandError> {
     let store = resolve_connection_store(&runtime, &connection_id, selection_generation)?;
-    let client = dock_client(&runtime, &connection_id, selection_generation, &store)?;
+    let client = dock_client(&runtime, &connection_id, selection_generation, &store)?
+        .with_session_target(
+            &expected_host_epoch,
+            expected_runtime_generation,
+            supports_session_target == Some(true),
+        );
     let association = operation_association(
         &operation_id,
         "set_model",
@@ -192,6 +204,7 @@ pub(crate) async fn set_thinking(
     operation_editor: Value,
     expected_host_epoch: String,
     expected_runtime_generation: u64,
+    supports_session_target: Option<bool>,
     operation_id: String,
     connection_id: String,
     selection_generation: u64,
@@ -199,7 +212,12 @@ pub(crate) async fn set_thinking(
     level: ThinkingLevel,
 ) -> Result<InstanceSnapshot, CommandError> {
     let store = resolve_connection_store(&runtime, &connection_id, selection_generation)?;
-    let client = dock_client(&runtime, &connection_id, selection_generation, &store)?;
+    let client = dock_client(&runtime, &connection_id, selection_generation, &store)?
+        .with_session_target(
+            &expected_host_epoch,
+            expected_runtime_generation,
+            supports_session_target == Some(true),
+        );
     let association = operation_association(
         &operation_id,
         "set_thinking",
@@ -283,6 +301,7 @@ pub(crate) async fn set_active_tools(
     operation_editor: Value,
     expected_host_epoch: String,
     expected_runtime_generation: u64,
+    supports_session_target: Option<bool>,
     operation_id: String,
     connection_id: String,
     selection_generation: u64,
@@ -290,7 +309,12 @@ pub(crate) async fn set_active_tools(
     names: Vec<String>,
 ) -> Result<SafeToolsResult, CommandError> {
     let store = resolve_connection_store(&runtime, &connection_id, selection_generation)?;
-    let client = dock_client(&runtime, &connection_id, selection_generation, &store)?;
+    let client = dock_client(&runtime, &connection_id, selection_generation, &store)?
+        .with_session_target(
+            &expected_host_epoch,
+            expected_runtime_generation,
+            supports_session_target == Some(true),
+        );
     let association = operation_association(
         &operation_id,
         "set_active_tools",

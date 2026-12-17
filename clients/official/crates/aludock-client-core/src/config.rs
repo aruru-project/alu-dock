@@ -10,10 +10,10 @@ use uuid::Uuid;
 use crate::{
     ClientError, DockClient, InstanceSnapshot, Result,
     capabilities::{
-        COMMAND_DISCOVERY as COMMAND_DISCOVERY_CAPABILITIES, MODELS as MODEL_CAPABILITIES,
-        PERSISTENT, RESOURCE_CONTENT as RESOURCE_CONTENT_CAPABILITIES,
-        RESOURCES as RESOURCE_CAPABILITIES, SETTINGS as SETTINGS_CAPABILITIES,
-        SNAPSHOT as SNAPSHOT_CAPABILITIES, TOOLS as TOOL_CAPABILITIES,
+        COMMAND_DISCOVERY as COMMAND_DISCOVERY_CAPABILITIES, MODEL_SET,
+        MODELS as MODEL_CAPABILITIES, PERSISTENT,
+        RESOURCE_CONTENT as RESOURCE_CONTENT_CAPABILITIES, RESOURCES as RESOURCE_CAPABILITIES,
+        SETTINGS as SETTINGS_CAPABILITIES, TOOLS as TOOL_CAPABILITIES,
     },
 };
 const MAX_COMMAND_CONTENT_PAGE_CHARS: usize = 64_000;
@@ -399,6 +399,8 @@ struct CommandCompletionsParams<'a> {
 #[serde(rename_all = "camelCase")]
 struct ModelParams<'a> {
     operation_id: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    expected_runtime_generation: Option<u64>,
     instance_id: &'a str,
     provider: &'a str,
     model_id: &'a str,
@@ -408,6 +410,8 @@ struct ModelParams<'a> {
 #[serde(rename_all = "camelCase")]
 struct ThinkingParams<'a> {
     operation_id: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    expected_runtime_generation: Option<u64>,
     instance_id: &'a str,
     level: ThinkingLevel,
 }
@@ -416,6 +420,8 @@ struct ThinkingParams<'a> {
 #[serde(rename_all = "camelCase")]
 struct ToolParams<'a> {
     operation_id: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    expected_runtime_generation: Option<u64>,
     instance_id: &'a str,
     names: &'a [String],
 }
@@ -557,6 +563,7 @@ impl DockClient {
     ) -> Result<InstanceSnapshot> {
         let generated = Uuid::new_v4().to_string();
         let operation_id = operation_id.unwrap_or(&generated);
+        let mut capabilities = MODEL_SET.to_vec();
         let (result, host_epoch): (ModelConfigurationResult, _) = self
             .request_with_host_epoch(
                 "model.set",
@@ -565,12 +572,9 @@ impl DockClient {
                     instance_id,
                     provider,
                     model_id,
+                    expected_runtime_generation: self.session_generation(&mut capabilities),
                 },
-                &SNAPSHOT_CAPABILITIES
-                    .iter()
-                    .copied()
-                    .chain(["models.v1"])
-                    .collect::<Vec<_>>(),
+                &capabilities,
                 Some(operation_id),
             )
             .await?;
@@ -586,6 +590,7 @@ impl DockClient {
     ) -> Result<InstanceSnapshot> {
         let generated = Uuid::new_v4().to_string();
         let operation_id = operation_id.unwrap_or(&generated);
+        let mut capabilities = MODEL_SET.to_vec();
         let (result, host_epoch): (ModelConfigurationResult, _) = self
             .request_with_host_epoch(
                 "thinking.set",
@@ -593,12 +598,9 @@ impl DockClient {
                     operation_id,
                     instance_id,
                     level,
+                    expected_runtime_generation: self.session_generation(&mut capabilities),
                 },
-                &SNAPSHOT_CAPABILITIES
-                    .iter()
-                    .copied()
-                    .chain(["models.v1"])
-                    .collect::<Vec<_>>(),
+                &capabilities,
                 Some(operation_id),
             )
             .await?;
@@ -658,6 +660,7 @@ impl DockClient {
         }
         let generated = Uuid::new_v4().to_string();
         let operation_id = operation_id.unwrap_or(&generated);
+        let mut capabilities = TOOL_CAPABILITIES.to_vec();
         let (result, host_epoch): (ToolsResult, _) = self
             .request_with_host_epoch(
                 "tool.set_active",
@@ -665,8 +668,9 @@ impl DockClient {
                     operation_id,
                     instance_id,
                     names,
+                    expected_runtime_generation: self.session_generation(&mut capabilities),
                 },
-                TOOL_CAPABILITIES,
+                &capabilities,
                 Some(operation_id),
             )
             .await?;

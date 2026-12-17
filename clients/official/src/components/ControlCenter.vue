@@ -11,6 +11,7 @@ import {
   updateSetting,
 } from '../lib/bridge'
 import { currentConnectionCall, requireConnectionContext } from '../lib/hostResult'
+import type { OperationTarget } from '../lib/operationBinding'
 import { userErrorMessage as errorMessage } from '../lib/userError'
 import { catalogSourceLabel, commandGoesToComposer, filterCatalogCommands, filterCommandPaletteItems } from '../lib/commandSuggest'
 import { dockToolsState } from '../lib/dockTools'
@@ -159,7 +160,7 @@ const commandArgsInput = ref<HTMLInputElement | null>(null)
 const commandRunButton = ref<HTMLButtonElement | null>(null)
 const selectedResource = ref<ResourceInfo | null>(null)
 const pending = ref('')
-let commandTargetRevision = 0
+let panelTargetRevision = 0
 /** What a slow Model, Thinking, tool or setting change is doing while its controls are disabled. */
 const pendingChange = computed(() => {
   const [kind, ...rest] = pending.value.split(':')
@@ -294,9 +295,15 @@ const workTarget = [() => app.activeConnectionId, () => app.connectionContext?.s
 watch([...workTarget, () => props.work.runtimeGeneration], (current, previous) => {
   // A successful reload can advance this same Work before its reply returns.
   if (workTarget.some((_, i) => current[i] !== previous[i])) systemFromStatus.value = false
-  commandTargetRevision++
+  panelTargetRevision++
   if (pending.value.startsWith('command:')) pending.value = ''
   panel.reset()
+  // The choices the user opened belong to that session. Don't silently reload
+  // the same buttons for a different session under the pointer or Enter key.
+  if (previous.length && ['models', 'thinking', 'tools'].includes(props.section)) {
+    surfaces.closeControl()
+    return
+  }
   selectedResource.value = null
   selectedCommandReferenceId.value = ''
   commandDetailMode.value = ''
@@ -511,7 +518,7 @@ async function openCommandContent(command: CommandInfo) {
 async function executeCatalogCommand(command: CommandInfo, argumentsText: string): Promise<boolean> {
   if (pending.value) return false
   const operationId = crypto.randomUUID()
-  const targetRevision = commandTargetRevision
+  const targetRevision = panelTargetRevision
   const section = props.section
   pending.value = `command:${command.name}`
   error.value = ''
@@ -525,11 +532,11 @@ async function executeCatalogCommand(command: CommandInfo, argumentsText: string
   } catch (cause) {
     if (commandConsole.operationSucceeded(operationId)) return true
     const recorded = commandConsole.failOperation(operationId, errorMessage(cause))
-    if (recorded && panelMounted && targetRevision === commandTargetRevision && props.section === section
+    if (recorded && panelMounted && targetRevision === panelTargetRevision && props.section === section
       && commandConsole.entries.some(entry => entry.operationId === operationId && entry.level === 'error')) app.failureShown(cause)
     return false
   } finally {
-    if (targetRevision === commandTargetRevision) pending.value = ''
+    if (targetRevision === panelTargetRevision) pending.value = ''
   }
 }
 
@@ -548,48 +555,36 @@ async function toggleDockTools() {
   await executeCatalogCommand(command, dockTools.value === 'on' ? 'off' : 'on')
 }
 
-async function chooseModel(model: ModelInfo) {
-  if (pending.value || isCurrentModel(model)) return
-  pending.value = `model:${model.provider}/${model.id}`
+async function applySessionChoice(key: string, change: (target: OperationTarget) => Promise<unknown>) {
+  if (pending.value) return
+  const revision = panelTargetRevision
+  const current = () => panelMounted && revision === panelTargetRevision
+  pending.value = key
   error.value = ''
   try {
-    await currentConnectionCall(app, (context) => setModel(props.work.id, model.provider, model.id, app.captureOperationTarget(context, props.work.id)))
-    emit('close')
+    await currentConnectionCall(app, context => change(app.captureOperationTarget(context, props.work.id)))
+    if (current()) emit('close')
   } catch (cause) {
-    showFailure(cause)
+    if (current()) showFailure(cause)
   } finally {
-    pending.value = ''
+    if (current()) pending.value = ''
   }
 }
 
-async function chooseThinking(level: ThinkingLevel) {
-  if (pending.value || props.work.executor.thinkingLevel === level) return
-  pending.value = `thinking:${level}`
-  error.value = ''
-  try {
-    await currentConnectionCall(app, (context) => setThinking(props.work.id, level, app.captureOperationTarget(context, props.work.id)))
-    emit('close')
-  } catch (cause) {
-    showFailure(cause)
-  } finally {
-    pending.value = ''
-  }
+function chooseModel(model: ModelInfo) {
+  if (isCurrentModel(model)) return
+  return applySessionChoice(`model:${model.provider}/${model.id}`, target => setModel(target.instanceId, model.provider, model.id, target))
 }
 
-async function toggleTool(tool: ToolInfo) {
-  if (!tools.value || tools.value.truncated || pending.value) return
+function chooseThinking(level: ThinkingLevel) {
+  if (props.work.executor.thinkingLevel === level) return
+  return applySessionChoice(`thinking:${level}`, target => setThinking(target.instanceId, level, target))
+}
+
+function toggleTool(tool: ToolInfo) {
+  if (!tools.value || tools.value.truncated) return
   const names = tools.value.tools.filter((item) => item.name === tool.name ? !tool.active : item.active).map((item) => item.name)
-  pending.value = `tool:${tool.name}`
-  error.value = ''
-  try {
-    const result = await currentConnectionCall(app, (context) => setActiveTools(props.work.id, names, app.captureOperationTarget(context, props.work.id)))
-    tools.value = result
-    emit('close')
-  } catch (cause) {
-    showFailure(cause)
-  } finally {
-    pending.value = ''
-  }
+  return applySessionChoice(`tool:${tool.name}`, target => setActiveTools(target.instanceId, names, target))
 }
 
 function settingValueDescription(setting: SettingInfo) {

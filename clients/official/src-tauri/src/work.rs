@@ -51,6 +51,7 @@ pub(crate) async fn submit_message(
     operation_editor: Value,
     expected_host_epoch: String,
     expected_runtime_generation: u64,
+    supports_session_target: Option<bool>,
     restored_images: tauri::State<'_, RestoredImageState>,
     attachments: tauri::State<'_, AttachmentState>,
     connection_id: String,
@@ -63,7 +64,12 @@ pub(crate) async fn submit_message(
 ) -> Result<SubmitResult, CommandError> {
     let text_only = text_only.unwrap_or(false);
     let store = resolve_connection_store(&runtime, &connection_id, selection_generation)?;
-    let client = dock_client(&runtime, &connection_id, selection_generation, &store)?;
+    let client = dock_client(&runtime, &connection_id, selection_generation, &store)?
+        .with_session_target(
+            &expected_host_epoch,
+            expected_runtime_generation,
+            supports_session_target == Some(true),
+        );
     let scope = restored_image_scope(
         &connection_id,
         selection_generation,

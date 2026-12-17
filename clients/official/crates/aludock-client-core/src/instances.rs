@@ -111,6 +111,9 @@ pub struct InstanceSnapshot {
     pub last_run: String,
     pub reopenable: bool,
     pub runtime_generation: u64,
+    /// Advertised by this Work's owner, which can be older than Main.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub supports_session_target: bool,
     pub owner_host_epoch: Option<String>,
     pub interruption: Option<Value>,
     pub pending: PendingCounts,
@@ -865,6 +868,7 @@ mod tests {
                 last_run: "aborted".into(),
                 reopenable: false,
                 runtime_generation: 1,
+                supports_session_target: false,
                 owner_host_epoch: None,
                 interruption: None,
                 pending: PendingCounts {

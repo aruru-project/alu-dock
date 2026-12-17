@@ -394,6 +394,7 @@ impl DockClient {
             last_run: String::new(),
             reopenable: false,
             runtime_generation: initial.page.latest.runtime_generation,
+            supports_session_target: false,
             owner_host_epoch: Some(initial.page.latest.host_epoch.clone()),
             interruption: None,
             pending: crate::PendingCounts {

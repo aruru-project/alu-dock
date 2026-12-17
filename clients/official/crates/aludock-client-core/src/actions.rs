@@ -23,12 +23,15 @@ const PERSISTENT_COMMAND: &str = "persistent";
 // Pi separates an extension command from its arguments at the first ASCII
 // space. Only normalize that separator, never whitespace inside the arguments.
 fn persistent_input(message: &str) -> Option<Cow<'_, str>> {
+    // JavaScript also treats a pasted byte-order mark as whitespace.
+    let whitespace = |c: char| c.is_whitespace() || c == '\u{feff}';
+    let message = message.trim_start_matches(whitespace);
     let rest = message
         .strip_prefix('/')?
         .strip_prefix(PERSISTENT_COMMAND)?;
     match rest.chars().next() {
         None | Some(' ') => Some(Cow::Borrowed(message)),
-        Some(c) if c.is_whitespace() => Some(Cow::Owned(format!(
+        Some(c) if whitespace(c) => Some(Cow::Owned(format!(
             "/{PERSISTENT_COMMAND} {}",
             &rest[c.len_utf8()..]
         ))),
@@ -73,6 +76,8 @@ pub struct SubmitResult {
 #[serde(rename_all = "camelCase")]
 struct SubmitParams<'a> {
     operation_id: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    expected_runtime_generation: Option<u64>,
     instance_id: &'a str,
     message: &'a str,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -195,12 +200,16 @@ impl DockClient {
         let operation_id = operation_id.unwrap_or(&generated);
         let attachments = (!attachment_file_ids.is_empty()).then_some(attachment_file_ids);
         let images = (!images.is_empty()).then_some(images);
-        let capabilities = submit_capabilities(attachments.is_some(), images.is_some());
+        let mut capabilities = submit_capabilities(attachments.is_some(), images.is_some());
+        let expected_runtime_generation = command
+            .as_ref()
+            .and_then(|_| self.session_generation(&mut capabilities));
         let (result, _): (SubmitResult, _) = self
             .request_with_hello(
                 "command.submit",
                 &SubmitParams {
                     operation_id,
+                    expected_runtime_generation,
                     instance_id,
                     message: command.as_deref().unwrap_or(message),
                     attachments,
@@ -443,12 +452,33 @@ fn validate_submit_content(
 mod tests {
     use super::*;
 
+    // A pasted command must not fall through to the model on an older Worker.
+    #[test]
+    fn pasted_persistent_commands_keep_their_arguments_but_not_the_leading_whitespace() {
+        for (text, command) in [
+            ("/persistent", "/persistent"),
+            (" \n\t/persistent", "/persistent"),
+            ("/persistent\u{3000}on  a\nb", "/persistent on  a\nb"),
+            ("\u{feff}/persistent\u{feff}off", "/persistent off"),
+        ] {
+            assert_eq!(persistent_input(text).as_deref(), Some(command));
+        }
+        for text in [
+            "ordinary /persistent on",
+            "/persistent-other",
+            "/persistent/extra",
+        ] {
+            assert!(persistent_input(text).is_none());
+        }
+    }
+
     #[test]
     fn attachment_only_submit_is_valid_and_projects_file_ids() {
         let attachments = vec!["file-a".to_owned(), "file-b".to_owned()];
         validate_submit_content("   ", &attachments, &[]).expect("attachment-only submit");
         let value = serde_json::to_value(SubmitParams {
             operation_id: "operation",
+            expected_runtime_generation: None,
             instance_id: "instance",
             message: "",
             attachments: Some(&attachments),
@@ -468,6 +498,7 @@ mod tests {
     fn text_only_submit_omits_optional_payloads_and_image_capability() {
         let value = serde_json::to_value(SubmitParams {
             operation_id: "operation",
+            expected_runtime_generation: None,
             instance_id: "instance",
             message: "hello",
             attachments: None,
@@ -489,6 +520,7 @@ mod tests {
         validate_submit_content("", &[], &images).expect("image-only submit");
         let value = serde_json::to_value(SubmitParams {
             operation_id: "operation",
+            expected_runtime_generation: None,
             instance_id: "instance",
             message: "",
             attachments: None,

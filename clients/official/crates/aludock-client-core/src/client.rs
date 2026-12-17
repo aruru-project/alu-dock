@@ -35,6 +35,7 @@ pub(crate) const CATALOG_SCHEMA_VERSION: u64 = 1;
 pub struct DockClient {
     router: ConnectionRouter,
     expected_host_epoch: Option<String>,
+    expected_runtime_generation: Option<u64>,
 }
 
 impl DockClient {
@@ -42,6 +43,7 @@ impl DockClient {
         Self {
             router,
             expected_host_epoch: None,
+            expected_runtime_generation: None,
         }
     }
 
@@ -51,7 +53,29 @@ impl DockClient {
         Self {
             router: self.router.clone(),
             expected_host_epoch: Some(host_epoch.into()),
+            expected_runtime_generation: None,
         }
+    }
+
+    /// Bind this operation to the Work shown when the user acted. A Main can
+    /// route to an older owner: its hello alone cannot opt a Work in.
+    pub fn with_session_target(
+        &self,
+        host_epoch: &str,
+        runtime_generation: u64,
+        supported: bool,
+    ) -> Self {
+        Self {
+            expected_runtime_generation: supported.then_some(runtime_generation),
+            ..self.with_host_epoch(host_epoch)
+        }
+    }
+
+    /// The field and its required handshake capability always travel together.
+    pub(crate) fn session_generation(&self, capabilities: &mut Vec<&'static str>) -> Option<u64> {
+        let generation = self.expected_runtime_generation?;
+        capabilities.push(crate::capabilities::SESSION_TARGET_V1);
+        Some(generation)
     }
 
     pub fn router(&self) -> &ConnectionRouter {

@@ -58,6 +58,7 @@ export interface Work {
   lastRun: string
   reopenable: boolean
   runtimeGeneration: number
+  supportsSessionTarget?: true
   ownerHostEpoch?: string
   pending: { steering: number; followUp: number; total: number }
   executor: {
