@@ -23,10 +23,11 @@ import type { AttachmentDto } from "../core/instance-attachments.js";
 import { MAX_TEXT_CHARS } from "../core/instance-dto.js";
 import { renderWorkAlu } from "./alu-mascot.js";
 import { knownCompactionFeedback } from "./compaction-feedback.js";
+import { thinkingSummary } from "./persistent.js";
 import type { RunActivityState } from "./run-activity.js";
 import { markdownTheme, paint } from "./theme.js";
 
-type EntryKind = "user" | "assistant" | "thinking" | "tool" | "system" | "status" | "warning" | "error";
+type EntryKind = "user" | "work" | "assistant" | "thinking" | "tool" | "system" | "status" | "warning" | "error";
 type ToolState = "running" | "done" | "failed";
 
 interface ConversationEntry {
@@ -34,6 +35,7 @@ interface ConversationEntry {
   kind: EntryKind;
   text: string;
   complete: boolean;
+  workMessage?: HistoryEntryDto["workMessage"];
   diffText?: string;
   toolCallId?: string;
   toolName?: string;
@@ -183,8 +185,11 @@ export class DockConversation implements Component {
       }
 
       case "message.completed": {
-        const role = stringData(event, "role");
-        if (role !== "assistant") break;
+        if (event.data.role === "system" && event.data.workMessage) {
+          this.add("work", contentText(event.data.content, "text") ?? "").workMessage = event.data.workMessage;
+          break;
+        }
+        if (event.data.role !== "assistant") break;
         const text = contentText(event.data.content, "text");
         const thinking = contentText(event.data.content, "thinking");
         let changed = false;
@@ -333,15 +338,13 @@ export class DockConversation implements Component {
       }
 
       case "model.changed": {
-        const provider = stringData(event, "provider") ?? "unknown";
-        const id = stringData(event, "id") ?? "unknown";
-        const thinking = stringData(event, "thinkingLevel");
-        this.add("system", `Model changed to ${provider}/${id}${thinking ? ` · thinking ${thinking}` : ""}.`);
+        const { provider, id } = event.data;
+        this.add("system", `Model changed to ${provider}/${id} · ${thinkingSummary(event.data)}.`);
         break;
       }
 
       case "thinking.changed":
-        this.add("system", `Thinking level: ${stringData(event, "thinkingLevel") ?? "unknown"}.`);
+        this.add("system", `Thinking preference: ${stringData(event, "thinkingLevel") ?? "unknown"}.`);
         break;
 
       case "run.retry_started":
@@ -542,7 +545,7 @@ export class DockConversation implements Component {
     const lines: string[] = [];
     for (const entry of this.entries) {
       if (this.hideThinking && entry.kind === "thinking") continue;
-      const fullWidthSurface = entry.kind === "user" || entry.toolCallId !== undefined || entry.summaryKind === "compaction";
+      const fullWidthSurface = entry.kind === "user" || entry.kind === "work" || entry.toolCallId !== undefined || entry.summaryKind === "compaction";
       const entryWidth = fullWidthSurface ? width : contentWidth;
       const entryIndent = fullWidthSurface ? "" : indent;
       const rendered = this.renderEntry(entry, entryWidth);
@@ -610,6 +613,8 @@ export class DockConversation implements Component {
       lines = renderToolSurface(content, width, entry.toolState);
     } else if (entry.summaryKind === "compaction") {
       lines = renderCompactionSummary(entry.text, width, expanded);
+    } else if (entry.kind === "work") {
+      lines = renderWorkMessage(entry, width);
     } else if (entry.kind === "user") {
       lines = entry.text.length > 0 ? renderUserSurface(entry.text, width, this.outputPadding) : [];
     } else if (entry.kind === "assistant" || entry.kind === "thinking") {
@@ -666,14 +671,17 @@ export class DockConversation implements Component {
         const metadataText = source.kind === "model_change"
           ? `Model changed to ${source.provider ?? "unknown"}/${source.modelId ?? "unknown"}`
           : source.kind === "thinking_level_change"
-            ? `Thinking level changed to ${source.thinkingLevel ?? "unknown"}`
+            ? `Thinking preference changed to ${source.thinkingLevel ?? "unknown"}`
             : source.kind === "session_info" && source.name
               ? `Session named ${source.name}`
               : runtimeRecordText(source, records);
         if (metadataText) addProjected(source, "system", metadataText);
         continue;
       }
-      if (source.kind === "message" && source.source === "user") {
+      if (source.kind === "custom_message" && source.customType === "dock-work-message") {
+        // Older sessions have only the type and the original text. Never infer a sender from that text.
+        addProjected(source, "work", text ?? "").workMessage = source.workMessage;
+      } else if (source.kind === "message" && source.source === "user") {
         const projected = userMessageText(text ?? "", source.content.filter((block) => block.type === "image"), source.attachments ?? []);
         if (projected.length > 0) addProjected(source, "user", projected);
       } else if (source.kind === "message" && source.source === "assistant") {
@@ -898,9 +906,14 @@ export class DockWorkMetadata implements Component {
     const modelId = safeTerminalLine(snapshot.executor.model?.id ?? "no model");
     const model = provider.length > 0 ? `${provider}/${modelId}` : modelId;
     const thinking = safeTerminalLine(snapshot.executor.thinkingLevel ?? "off");
-    const right = boundedWidth <= 60
-      ? `${paint.primary(modelId)}${paint.faint(" · ")}${paint.thinking(thinking)}`
-      : `${paint.primary(model)}${paint.faint(" · ")}${paint.thinking(`think ${thinking}`)}`;
+    const mode = snapshot.executor.persistent;
+    const compact = boundedWidth <= 60;
+    const modelLabel = paint.primary(compact ? modelId : model);
+    const effort = paint.thinking(compact ? thinking : `think ${thinking}`);
+    const parts = mode?.enabled
+      ? [paint.bold(paint.accent("Persistent")), ...(mode.overridesThinking ? [] : [effort]), modelLabel]
+      : [modelLabel, effort];
+    const right = parts.join(paint.faint(" · "));
     return [fitOpposedLine(
       boundedWidth,
       paint.bold(paint.primary(name)),
@@ -938,6 +951,21 @@ export class DockStatusLine implements Component {
   }
 }
 
+function renderWorkMessage({ workMessage, text }: ConversationEntry, width: number): string[] {
+  const kind = { task: "Task", message: "Message", progress: "Progress", result: "Result", stopped: "Stop notice" };
+  const source = workMessage
+    ? `${kind[workMessage.kind]} from ${workMessage.from.relation} Work “${safeTerminalLine(workMessage.from.name)}”`
+    : "Work message";
+  const title = `Agent · ${source}${workMessage?.stillOwed ? " · newer message unanswered" : ""}`;
+  const accent = workMessage?.kind === "stopped" ? paint.warning : paint.accent;
+  const bodyWidth = Math.max(1, width - 4);
+  const lines = [
+    ...wrapPlainText(title, bodyWidth).map(line => accent(paint.bold(line))),
+    ...text.split("\n").flatMap(line => wrapTextWithAnsi(expandHorizontalTabs(line || " "), bodyWidth)),
+  ];
+  return lines.map((line, index) => truncateToWidth(` ${accent(index ? "│" : "◆")} ${line}`, width));
+}
+
 function renderUserSurface(text: string, width: number, outputPadding: number): readonly string[] {
   const boundedWidth = Math.max(1, width);
   if (boundedWidth <= outputPadding * 2) return wrapPlainText(text, boundedWidth).map(paint.userSurface);
@@ -966,7 +994,7 @@ function runtimeRecordText(source: HistoryEntryDto, records: ReadonlyMap<string,
 
 /** How a model-context edit names the record it changed. */
 export function contextEditTarget(target: HistoryEntryDto | undefined): string {
-  if (target?.kind === "custom_message") return "an extension message";
+  if (target?.kind === "custom_message") return target.customType === "dock-work-message" ? "a Work message" : "an extension message";
   if (target?.kind !== "message") return "an earlier record";
   if (target.source === "assistant") {
     return target.error !== undefined || target.stopReason === "error" ? "a failed reply" : target.stopReason === "aborted" ? "a stopped reply" : "a reply";

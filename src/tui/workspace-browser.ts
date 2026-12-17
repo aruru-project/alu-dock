@@ -76,7 +76,7 @@ export class WorkspaceBrowserSurface extends Container implements Focusable {
   private focusedValue = false;
 
   onOpenPath?: (path: string) => void;
-  onConfirm?: (path: string) => void;
+  onConfirm?: (path: string, persistent: boolean) => void;
   onCancel?: () => void;
 
   constructor(private readonly options: WorkspaceBrowserSurfaceOptions) {
@@ -148,6 +148,8 @@ export class WorkspaceBrowserSurface extends Container implements Focusable {
       this.pathInput.setValue("");
       this.error = undefined;
       this.syncInputFocus();
+    } else if (!this.busy && this.listing && matchesKey(data, Key.ctrl("p"))) {
+      this.onConfirm?.(this.listing.path, true);
     } else if (!this.busy && matchesKey(data, Key.up)) {
       this.move(-1);
     } else if (!this.busy && matchesKey(data, Key.down)) {
@@ -174,7 +176,7 @@ export class WorkspaceBrowserSurface extends Container implements Focusable {
     const safeWidth = Math.max(1, width);
     const lines = [truncateToWidth(`  ${paint.bold(paint.accent("Choose a working directory"))}`, safeWidth)];
     lines.push(...wrapTextWithAnsi(
-      `  ${paint.muted("↑↓ move · ←→/PgUp/PgDn page · Enter open · Ctrl+L enter path · Alt+H hidden")}`,
+      `  ${paint.muted("Ctrl+P Persistent here · ↑↓ move · ←→/PgUp/PgDn page · Enter open · Ctrl+L enter path · Alt+H hidden")}`,
       safeWidth,
     ).map((line) => truncateToWidth(line, safeWidth)));
     lines.push("", truncateToWidth(`  ${paint.muted("Current:")} ${safeLine(this.currentPath)}`, safeWidth));
@@ -257,7 +259,7 @@ export class WorkspaceBrowserSurface extends Container implements Focusable {
     const row = this.selectedRow;
     if (!row) return;
     if (row.kind === "confirm") {
-      this.onConfirm?.(row.value);
+      this.onConfirm?.(row.value, false);
       return;
     }
     this.setLoading(row.kind === "parent" ? "Opening parent folder…" : `Opening ${safeLine(row.label)}…`);

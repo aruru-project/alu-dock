@@ -1,4 +1,5 @@
 import { chooseSystem, type SystemChoice } from "./tui/system-picker.js";
+import { choosePersistentModel, type StartingModel } from "./tui/new-work-picker.js";
 import { randomUUID } from "node:crypto";
 import { resolve } from "node:path";
 import { createInterface } from "node:readline/promises";
@@ -117,7 +118,7 @@ async function executeHubAction(
 ): Promise<InstanceSnapshot | undefined> {
   if (action.kind === "exit") return undefined;
   if (action.kind === "attach") return assertAttachable(action.instance);
-  if (action.kind === "new") return createWithNotice(client, action.cwd, undefined, action.systemChoice);
+  if (action.kind === "new") return createWithNotice(client, action.cwd, undefined, action.systemChoice, action.startingModel);
   if (action.kind === "reopen") return reopenWithNotice(client, action.instance);
   return adoptWithNotice(client, action.session);
 }
@@ -195,14 +196,21 @@ async function createWithNotice(
   cwd: string,
   name?: string,
   chosen?: SystemChoice,
+  startingModel?: StartingModel,
 ): Promise<InstanceSnapshot | undefined> {
   let choice = chosen ?? await chooseSystem(client, cwd);
   let defaultSaved = false;
   while (choice) {
     cwd = choice.cwd;
+    if (!defaultSaved && choice.defaultSaved) process.stdout.write("Directory default saved. Creating Work next.\n");
     defaultSaved ||= choice.defaultSaved;
-    if (choice.defaultSaved) process.stdout.write("Directory default saved. Creating Work next.\n");
-    const workerConfig = choice.selection?.workerConfig;
+    const workerConfig = startingModel?.model || startingModel?.persistent
+      ? {
+          ...choice.selection?.workerConfig,
+          ...(startingModel.model ? { model: { ...startingModel.model } } : {}),
+          ...(startingModel.persistent ? { persistent: true } : {}),
+        }
+      : choice.selection?.workerConfig;
     process.stdout.write(`Creating a Pi session for ${terminalSafe(cwd)}…\n`);
     const operationId = randomUUID();
     try {
@@ -218,13 +226,18 @@ async function createWithNotice(
         }, undefined, workerConfig);
       }
     } catch (error) {
+      if (startingModel?.persistent && error instanceof ControlClientError && error.code === "persistent_unsupported") {
+        startingModel = await choosePersistentModel(client, undefined, startingModel);
+        if (!startingModel) return undefined;
+        continue;
+      }
       // Startup failure is before Work publication. Transport loss, unknown
       // effects and expired receipts must still leave this path without replay.
       if (!(error instanceof ControlClientError) || !["runtime_unavailable", "resource_unavailable", "system_default_unavailable", "request_failed"].includes(error.code)) throw error;
       choice = await chooseSystem(client, cwd, undefined, {
         forceSelection: true,
         selectedId: choice.selection?.id,
-        notice: `${defaultSaved ? "Directory default was saved. " : ""}Work could not start. Check the source or choose again; Esc leaves.`,
+        notice: `${defaultSaved ? "Directory default was saved. " : ""}Work could not start. Check the source or choose again; Esc leaves.${startingModel?.persistent ? " Persistent is still selected." : ""}`,
       });
     }
   }

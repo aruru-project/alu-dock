@@ -25,6 +25,10 @@ export function activityFromSnapshot(snapshot: InstanceSnapshot): RunActivitySta
   if (snapshot.lifecycle === "host_lost") return { phase: "disconnected", label: "agent lost" };
   if (snapshot.lifecycle === "runtime_error") return { phase: "error", label: "agent crashed" };
   if (snapshot.compacting) return { phase: "compaction", label: "compacting context" };
+  const mode = snapshot.executor.persistent;
+  if (mode?.enabled && mode.waitingUntil) {
+    return { phase: "idle", label: `waiting until ${mode.waitingUntil.slice(11, 19)} UTC` };
+  }
   if (snapshot.execution === "running") return { phase: "waiting", label: "waiting for model" };
   if (snapshot.execution === "failed") return { phase: "error", label: "run failed" };
   return READY;
@@ -99,6 +103,13 @@ export function reduceRunActivity(
         : { phase: "responding", label: "responding" };
 
     case "message.submitted":
+      return current;
+
+    case "model.changed":
+    case "persistent.changed":
+      if (current.phase === "idle" || (snapshot.executor.persistent?.waitingUntil && !hasOperationBoundary(current))) {
+        return activityFromSnapshot(snapshot);
+      }
       return current;
 
     case "message.completed":

@@ -6,7 +6,9 @@ import { CombinedAutocompleteProvider, visibleWidth } from "@earendil-works/pi-t
 import { projectDisplayEditDiff } from "../src/core/edit-diff-projection.js";
 import type { DockEvent, HistoryEntryDto, InstanceSnapshot } from "../src/core/managed-instance.js";
 import { DockActivityLine, DockConversation, DockStatusLine, DockWorkMetadata } from "../src/tui/conversation.js";
-import { commandCatalog, shellCommandInput, workHelpText } from "../src/tui/dock-tui.js";
+import { projectSnapshot } from "../src/tui/snapshot-projection.js";
+import { activityFromSnapshot, reduceRunActivity } from "../src/tui/run-activity.js";
+import { commandCatalog, formatWorkStatus, shellCommandInput, workHelpText } from "../src/tui/dock-tui.js";
 import { PendingQueueTray } from "../src/tui/pending-queue.js";
 
 function event(sequence: number, type: DockEvent["type"], data: Record<string, unknown>): DockEvent {
@@ -115,6 +117,80 @@ test("Work help is scope-grouped and keeps every command syntax on one source li
 
 
 
+
+test("Work shows who sent a task or reply, even when the user sends the same text", () => {
+  const content = [{ type: "text", text: "[来自父 Work「Scout」]\nReview this" }] satisfies HistoryEntryDto["content"];
+  const workMessage = {
+    kind: "task", from: { relation: "parent", id: "parent", name: "Scout" },
+  } satisfies HistoryEntryDto["workMessage"];
+  const live = new DockConversation();
+  const task = event(1, "message.completed", { role: "system", messageId: "task", content, workMessage });
+  live.applyBootstrapReplay([task]);
+  live.applyReplay([event(2, "message.submitted", { role: "user", text: content[0]!.text, delivery: "prompt" })], false);
+  const restored = new DockConversation();
+  restored.applyHistory([
+    historyRecord("task", "extension", content, { kind: "custom_message", customType: "dock-work-message", workMessage }),
+    historyRecord("prompt", "user", content),
+  ], false);
+  assert.deepEqual(live.snapshot().map(entry => entry.kind), ["work", "user"]);
+  assert.deepEqual(restored.render(60), live.render(60));
+  const screen = live.render(60).join("\n");
+  assert.match(screen, /Agent · Task from parent Work “Scout”/u);
+  assert.equal(screen.match(/Agent · Task/gu)?.length, 1);
+  assert.equal(screen.match(/Review this/gu)?.length, 2);
+
+  const reply = event(3, "message.completed", {
+    role: "system", messageId: "reply", content: [{ type: "text", text: "Report" }],
+    workMessage: { kind: "result", from: { relation: "child", id: "reporter", name: "Editor" }, stillOwed: true },
+  });
+  const tray = new PendingQueueTray();
+  tray.apply(event(2, "message.queued", {
+    queueItemId: "user", operationId: "next", text: "Add tests", delivery: "steer",
+    acceptedAt: "2026-07-14T00:00:00.000Z",
+  }));
+  live.apply(reply);
+  tray.apply(reply);
+  assert.deepEqual(tray.render(60).map(line => line.trim()), ["↳ 1. steer next · Add tests"]);
+  assert.match(live.render(90).join("\n"), /Result from child Work “Editor” · newer message unanswered/u);
+
+  restored.applyHistory([
+    historyRecord("legacy", "extension", content, { kind: "custom_message", customType: "dock-work-message" }),
+    historyRecord("peer", "extension", [{ type: "text", text: "Hello" }], {
+      kind: "custom_message", customType: "dock-work-message",
+      workMessage: { kind: "message", from: { relation: "peer", id: "peer", name: "Plan" } },
+    }),
+  ], false);
+  assert.match(restored.render(60).join("\n"), /Agent · Work message[\s\S]*Review this[\s\S]*Message from peer Work “Plan”/u);
+  for (const line of restored.render(22)) assert.ok(visibleWidth(line) <= 22, line);
+});
+
+test("Work shows Persistent instead of the saved thinking level while it takes priority", () => {
+  let current = snapshot();
+  current.executor.thinkingLevel = "high";
+  const metadata = new DockWorkMetadata(() => current);
+  current = projectSnapshot(current, event(2, "persistent.changed", {
+    persistent: { enabled: true, overridesThinking: true, deadline: "2026-07-14T23:56:00.000Z", waitingUntil: "2026-07-14T23:40:00.000Z" },
+  }));
+  assert.match(metadata.render(43).join(""), /Persistent/u);
+  const waiting = activityFromSnapshot(current);
+  assert.match(waiting.label, /waiting until 23:40:00 UTC/u);
+  const status = formatWorkStatus(current);
+  assert.match(status, /Persistent on · overrides thinking · regular: high/u);
+  assert.match(status, /Waiting until 2026-07-14 23:40:00 UTC/u);
+  assert.match(status, /budget until 2026-07-14 23:56:00 UTC/u);
+
+  const awake = event(3, "persistent.changed", { persistent: { enabled: true, overridesThinking: false } });
+  current = projectSnapshot(current, awake);
+  assert.equal(reduceRunActivity(waiting, awake, current).label, "waiting for model");
+  assert.match(formatWorkStatus(current), /Persistent on · thinking high/u);
+  current = projectSnapshot(current, event(4, "persistent.changed", { persistent: { enabled: false, overridesThinking: true } }));
+  assert.match(formatWorkStatus(current), /Persistent off · thinking high/u);
+  current = projectSnapshot(current, event(5, "persistent.changed", { persistent: { enabled: true, overridesThinking: true } }));
+  current = projectSnapshot(current, event(6, "model.changed", {
+    provider: "fixture", id: "gpt-test", thinkingLevel: "high", availableThinkingLevels: ["high"],
+  }));
+  assert.match(formatWorkStatus(current), /gpt-test · thinking high/u);
+});
 
 test("full flowing conversation render includes the complete ordered transcript", () => {
   const conversation = new DockConversation();

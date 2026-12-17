@@ -1,4 +1,6 @@
 import { chooseSystem, type SystemChoice } from "./system-picker.js";
+import { choosePersistentModel, type StartingModel } from "./new-work-picker.js";
+import { persistentTiming, thinkingSummary } from "./persistent.js";
 import {
   ProcessTerminal,
   SelectList,
@@ -32,6 +34,7 @@ import type { PiEnvironmentSnapshot, PiLoginInteraction } from "../pi/pi-environ
 import { reservesSessionFile } from "../core/catalog.js";
 import { humanInstanceStatus, modelLabel } from "../core/instance-display-name.js";
 import { humanRelativeTime } from "../human-time.js";
+import { humanErrorText } from "../human-control-error.js";
 import { sessionDisplayName } from "../session-display.js";
 import { AluHubBrand } from "./alu-mascot.js";
 import { ExtensionTextDialog } from "./extension-text-dialog.js";
@@ -64,7 +67,7 @@ const LEAVE_ALTERNATE_SCREEN = "\u001b[?1049l";
 export type DockHubAction =
   | { kind: "attach"; instance: InstanceSnapshot }
   | { kind: "reopen"; instance: InstanceSnapshot }
-  | { kind: "new"; cwd: string; systemChoice: SystemChoice }
+  | { kind: "new"; cwd: string; systemChoice: SystemChoice; startingModel?: StartingModel }
   | { kind: "adopt"; session: SessionDto }
   | { kind: "exit" };
 
@@ -128,13 +131,17 @@ export async function runDockHub(
       );
       if (signalRequested || !selected || selected === EXIT_HUB) return { kind: "exit" };
       if (selected === NEW_INSTANCE) {
-        const selectedCwd = await chooseWorkspaceDirectory(terminal, client, contextCwd);
+        const workspace = await chooseWorkspaceDirectory(terminal, client, contextCwd);
         if (signalRequested) return { kind: "exit" };
-        if (selectedCwd !== undefined) {
-          const systemChoice = await chooseSystem(client, selectedCwd, terminal);
-          if (signalRequested) return { kind: "exit" };
-          if (systemChoice) return { kind: "new", cwd: systemChoice.cwd, systemChoice };
-        }
+        if (!workspace) continue;
+        const startingModel = workspace.persistent ? await choosePersistentModel(client, terminal) : undefined;
+        if (signalRequested) return { kind: "exit" };
+        if (workspace.persistent && !startingModel) continue;
+        const systemChoice = await chooseSystem(client, workspace.cwd, terminal, {
+          notice: startingModel?.persistent ? "Persistent on for this Work." : undefined,
+        });
+        if (signalRequested) return { kind: "exit" };
+        if (systemChoice) return { kind: "new", cwd: systemChoice.cwd, systemChoice, startingModel };
         continue;
       }
       if (selected === CONTINUE) {
@@ -275,7 +282,7 @@ export function buildDockHubEntries(
   const continuable = instances.filter(isContinuable).length;
   const history = instances.filter(isHistoryRecord).length;
   return [
-    { value: NEW_INSTANCE, label: "New", description: `Choose a working directory · starts in ${terminalSafe(cwd)}` },
+    { value: NEW_INSTANCE, label: "New", description: `Choose a working directory · optional Persistent · ${terminalSafe(cwd)}` },
     {
       value: CONTINUE,
       label: `Continue · ${continuable}`,
@@ -324,7 +331,7 @@ async function chooseContinueAction(
     value: `instance:${instance.id}`,
     label: `${stateIcon(instance)} ${displayName(instance)}`,
     // The model leads: a narrow terminal cuts the description from the right.
-    description: `${terminalSafe(modelLabel(instance.executor.model))} · ${terminalSafe(instance.cwd)} · ${humanInstanceStatus(instance.lifecycle, instance.execution)} · ${humanRelativeTime(instance.updatedAt)} · ${instanceActionSummary(instance)}`,
+    description: `${terminalSafe(modelLabel(instance.executor.model))}${instance.executor.persistent?.enabled ? " · Persistent" : ""} · ${terminalSafe(instance.cwd)} · ${humanInstanceStatus(instance.lifecycle, instance.execution)} · ${humanRelativeTime(instance.updatedAt)} · ${instanceActionSummary(instance)}`,
   }));
   if (ordered.length > visible.length) {
     entries.push({
@@ -439,28 +446,60 @@ async function chooseHistoryRecordAction(
   };
 }
 
-async function chooseInstanceAction(
+function showInstanceActions(
   terminal: HubProcessTerminal,
-  client: DockClient,
   instance: InstanceSnapshot,
-): Promise<DockHubAction | undefined> {
+): Promise<string | undefined> {
   const entries: DockHubEntry[] = [];
   if (instance.lifecycle === "active") {
     entries.push({ value: "attach", label: "Open Work", description: "view and continue this work here" });
+    const mode = instance.executor.persistent;
+    if (mode) {
+      entries.push({
+        value: "persistent",
+        label: mode.enabled ? "Turn Persistent off" : "Turn Persistent on",
+        description: mode.overridesThinking ? "Persistent overrides regular thinking" : "Persistent keeps regular thinking",
+      });
+    }
     entries.push({ value: "stop", label: "Stop work", description: "end this work and remove it from the Dock" });
   } else if ((instance.lifecycle === "host_lost" || instance.lifecycle === "runtime_error") && instance.reopenable) {
     entries.push({ value: "reopen", label: "Resume saved work", description: "continue from the saved conversation" });
     entries.push({ value: "forget", label: "Remove from Dock", description: "any saved Pi session and project files stay in place" });
   }
   entries.push({ value: BACK, label: "Back to Continue", description: "Return to current work" });
-  const selected = await selectMenu(
+  return selectMenu(
     terminal,
     displayName(instance),
-    `${humanInstanceStatus(instance.lifecycle, instance.execution)} · ${terminalSafe(instance.cwd)}`,
+    [
+      humanInstanceStatus(instance.lifecycle, instance.execution),
+      ...(instance.executor.persistent ? [thinkingSummary(instance.executor), ...persistentTiming(instance.executor)] : []),
+      terminalSafe(instance.cwd),
+    ].join(" · "),
     entries,
     "↑↓ choose · Enter confirm · Esc back",
   );
-  if (!selected || selected === BACK) return undefined;
+}
+
+async function chooseInstanceAction(
+  terminal: HubProcessTerminal,
+  client: DockClient,
+  instance: InstanceSnapshot,
+): Promise<DockHubAction | undefined> {
+  let selected = await showInstanceActions(terminal, instance);
+  while (selected === "persistent") {
+    terminal.write("Updating Persistent…\n");
+    try {
+      const result = await client.setPersistent(instance.id, !instance.executor.persistent?.enabled);
+      instance = result.instance;
+    } catch (error) {
+      if (!terminal.inHub) return undefined;
+      await selectMenu(terminal, "Check Persistent", humanErrorText(error),
+        [{ value: BACK, label: "Back to Hub", description: "Check this Work again in Continue" }], "Enter or Esc to return");
+      return undefined;
+    }
+    if (!terminal.inHub) return undefined;
+    selected = await showInstanceActions(terminal, instance);
+  }
   if (selected === "attach") return { kind: "attach", instance };
   if (selected === "reopen") return { kind: "reopen", instance };
   if (selected === "stop") {
@@ -1964,11 +2003,13 @@ function remainingTime(value: string): string {
   return `${minutes}:${String(seconds).padStart(2, "0")}`;
 }
 
+interface WorkspaceChoice { cwd: string; persistent: boolean }
+
 async function chooseWorkspaceDirectory(
   terminal: HubProcessTerminal,
   client: DockClient,
   initialPath: string,
-): Promise<string | undefined> {
+): Promise<WorkspaceChoice | undefined> {
   const tui = new TuiMainScreen(terminal, process.env.PI_HARDWARE_CURSOR === "1");
   const surface = new WorkspaceBrowserSurface({
     initialPath,
@@ -1986,9 +2027,9 @@ async function chooseWorkspaceDirectory(
   let started = false;
   let signalReceived = false;
   let loadVersion = 0;
-  let resolveSelection!: (selection: string | undefined) => void;
-  const selection = new Promise<string | undefined>((resolveSelectionPromise) => { resolveSelection = resolveSelectionPromise; });
-  const finish = (value: string | undefined): void => {
+  let resolveSelection!: (selection: WorkspaceChoice | undefined) => void;
+  const selection = new Promise<WorkspaceChoice | undefined>((resolveSelectionPromise) => { resolveSelection = resolveSelectionPromise; });
+  const finish = (value: WorkspaceChoice | undefined): void => {
     if (settled) return;
     settled = true;
     loadVersion += 1;
@@ -2008,7 +2049,7 @@ async function chooseWorkspaceDirectory(
       });
   };
   surface.onOpenPath = loadPath;
-  surface.onConfirm = finish;
+  surface.onConfirm = (cwd, persistent) => finish({ cwd, persistent });
   surface.onCancel = () => finish(undefined);
   const onSignal = (): void => {
     signalReceived = true;
@@ -2292,6 +2333,7 @@ export class HubProcessTerminal extends ProcessTerminal {
   private mouseActive = false;
 
   get menuActive(): boolean { return this.mouseActive; }
+  get inHub(): boolean { return this.presentationActive; }
 
   enterHubPresentation(): void {
     if (this.presentationActive) return;

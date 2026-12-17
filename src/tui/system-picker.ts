@@ -1,8 +1,8 @@
-import { Key, matchesKey, ProcessTerminal, TuiMainScreen, truncateToWidth, wrapTextWithAnsi, type Component, type Focusable, type Terminal } from "@earendil-works/pi-tui";
+import { Key, matchesKey, truncateToWidth, wrapTextWithAnsi, type Component, type Focusable, type Terminal } from "@earendil-works/pi-tui";
 import { ControlClientError, type DockClient } from "../control/dock-client.js";
 import type { SystemCandidate, SystemCatalogResult } from "../control/protocol.js";
 import { DocumentReader, safeDocumentText } from "./document-reader.js";
-import { parseTerminalMouseEvent } from "./mouse-input.js";
+import { runNewWorkPicker } from "./new-work-picker.js";
 import { paint } from "./theme.js";
 
 export interface SystemChoice { cwd: string; selection?: SystemCandidate; defaultSaved: boolean }
@@ -101,32 +101,10 @@ export class SystemPicker implements Component, Focusable {
   }
 }
 
-/** Hub lends its terminal; direct commands own one alternate screen and restore it before Work. */
-export async function chooseSystem(client: SystemClient, cwd: string, terminal?: Terminal, options: SystemPickerOptions = {}): Promise<SystemChoice | undefined> {
-  const own = terminal === undefined;
-  terminal ??= new ProcessTerminal();
-  const term = terminal;
-  const tui = new TuiMainScreen(term);
-  const surface = new SystemPicker(client, cwd, () => term.rows, () => tui.requestRender(), options);
-  let finish!: (choice?: SystemChoice) => void;
-  const choice = new Promise<SystemChoice | undefined>((resolve) => { finish = resolve; });
-  surface.onFinish = finish;
-  const signal = () => { surface.dispose(); finish(); };
-  process.once("SIGINT", signal); process.once("SIGTERM", signal);
-  const removeMouse = tui.addInputListener((data) => {
-    const mouse = parseTerminalMouseEvent(data);
-    if (!mouse) return undefined;
-    if (mouse.kind === "wheel") surface.handleInput(mouse.direction === "up" ? "\x1b[A" : "\x1b[B");
-    return { consume: true };
+export function chooseSystem(client: SystemClient, cwd: string, terminal?: Terminal, options: SystemPickerOptions = {}): Promise<SystemChoice | undefined> {
+  return runNewWorkPicker(terminal, (rows, redraw, finish) => {
+    const surface = new SystemPicker(client, cwd, rows, redraw, options);
+    surface.onFinish = finish;
+    return { surface, load: () => surface.load(true), dispose: () => surface.dispose() };
   });
-  try {
-    if (own) term.write("\x1b[?1049h");
-    term.clearScreen(); tui.addChild(surface); tui.setFocus(surface); tui.start();
-    void surface.load(true);
-    return await choice;
-  } finally {
-    surface.dispose(); removeMouse(); tui.stop();
-    process.off("SIGINT", signal); process.off("SIGTERM", signal);
-    if (own) term.write("\x1b[?1049l");
-  }
 }

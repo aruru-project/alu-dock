@@ -40,6 +40,7 @@ import { ExtensionTextDialog } from "./extension-text-dialog.js";
 import { ExtensionWidgetSurface } from "./extension-widget-surface.js";
 import { drainFullHistory, HISTORY_PAGE_SIZE, reconcileFlowingEvents } from "./history-pagination.js";
 import { PendingQueueTray } from "./pending-queue.js";
+import { persistentModelHint, persistentTiming, thinkingSummary } from "./persistent.js";
 import { prependRestoredQueueText, submissionRecovery } from "./queue-restoration.js";
 import {
   abortingActivity,
@@ -59,6 +60,7 @@ import { SessionTreeSurface } from "./session-tree-surface.js";
 import {
   formatSettingValue,
   parseSettingCommandValue,
+  persistentSetting,
   settingChoiceValue,
   settingCompletions,
   settingName,
@@ -223,6 +225,7 @@ export async function runDockTui(
     if (event.runtimeGeneration === lastEventGeneration && event.sequence <= lastEventSequence) return;
     lastEventGeneration = event.runtimeGeneration;
     lastEventSequence = event.sequence;
+    const wasPersistent = instance.executor.persistent?.enabled;
     instance = projectSnapshot(instance, event);
     status.update(instance);
     pendingQueue.apply(event);
@@ -281,6 +284,9 @@ export async function runDockTui(
       activeExtensionDialog.closeFromHost();
     }
     if (event.type === "settings.changed") applyLiveSetting(event.data.key, event.data.value);
+    if (wasPersistent && !instance.executor.persistent) {
+      conversation.addNotice("Persistent turned off. This model doesn't support it; switching back won't turn it on again.");
+    }
     if (event.type === "model.changed") {
       const read = ++speedRead;
       const generation = instance.runtimeGeneration;
@@ -535,7 +541,7 @@ export async function runDockTui(
       return;
     }
     if (text === localCommands.help) {
-      conversation.addNotice(workHelpText());
+      conversation.addNotice(workHelpText(commands.some(command => command.name === "persistent")));
       tui.requestRender();
       return;
     }
@@ -929,7 +935,7 @@ export async function runDockTui(
       models.map((model) => ({
         value: `${model.provider}/${model.id}`,
         label: terminalSafe(model.name),
-        description: `${terminalSafe(model.provider)}/${terminalSafe(model.id)}${model.reasoning ? " · reasoning" : ""}`,
+        description: [persistentModelHint(model, instance.executor.persistent?.enabled), `${model.provider}/${model.id}`, model.reasoning ? "reasoning" : ""].filter(Boolean).join(" · "),
       })),
       currentKey,
       "type name/provider/id · ↑↓ choose · Enter switch · Esc cancel",
@@ -1128,15 +1134,15 @@ export async function runDockTui(
     tui.requestRender();
     try {
       settings = (await client.settings(instance.id)).settings;
-      const key = requestedKey ?? await showChoicePicker(
-        "Work settings",
-        settings.filter(settingVisible).map((setting) => ({
-          value: setting.key,
-          label: settingName(setting),
-          description: `${formatSettingValue(setting.value)} · ${setting.source}${setting.writable ? "" : " · read-only"}${setting.reloadRequired ? " · reload" : ""}${setting.hostRestartRequired ? " · restart Alu Dock" : ""}`,
-        })),
-      );
+      const items: AutocompleteItem[] = settings.filter(settingVisible).map((setting) => ({
+        value: setting.key,
+        label: settingName(setting),
+        description: `${formatSettingValue(setting.value)} · ${setting.source}${setting.writable ? "" : " · read-only"}${setting.reloadRequired ? " · reload" : ""}${setting.hostRestartRequired ? " · restart Alu Dock" : ""}`,
+      }));
+      if (instance.executor.persistent) items.unshift(persistentSetting(instance.executor.persistent));
+      const key = requestedKey ?? await showChoicePicker("Work settings", items);
       if (!key) { showStatus("settings unchanged"); return; }
+      if (key === "persistent") { await changePersistent(); return; }
       const setting = settings.find((candidate) => candidate.key === key);
       if (!setting || !settingVisible(setting)) {
         conversation.addNotice("No acceleration tier is listed for this model.", true);
@@ -1178,7 +1184,47 @@ export async function runDockTui(
     }
   }
 
+  async function changePersistent(value?: string): Promise<void> {
+    const current = instance.executor.persistent;
+    if (!current) {
+      conversation.addNotice("Persistent isn't available here. Use /model to look for a supported model.", true);
+      tui.requestRender();
+      return;
+    }
+    blockEditorSubmit();
+    try {
+      const selected = value ?? await showFixedActions(
+        "Persistent",
+        [thinkingSummary(instance.executor), ...persistentTiming(instance.executor)],
+        [
+          { value: "on", label: "On", description: current.overridesThinking ? "Takes priority over regular thinking" : "Keeps your thinking level" },
+          { value: "off", label: "Off" },
+        ],
+        current.enabled ? "on" : "off",
+      );
+      if (!selected) { showStatus("Persistent unchanged"); return; }
+      if (selected !== "on" && selected !== "off") {
+        conversation.addNotice("Use /settings persistent on or /settings persistent off.", true);
+        return;
+      }
+      if (!requireCoherentControl()) return;
+      showStatus(`turning Persistent ${selected}`);
+      await client.setPersistent(instance.id, selected === "on");
+      showStatus(`Persistent set to ${selected}`);
+    } catch (error) {
+      showError(error);
+    } finally {
+      restoreEditorSubmit();
+      tui.setFocus(editor);
+      tui.requestRender();
+    }
+  }
+
   async function updateSettingFromCommand(target: string): Promise<void> {
+    if (target === "persistent" || target.startsWith("persistent ")) {
+      await changePersistent(target.slice("persistent".length).trim() || undefined);
+      return;
+    }
     const separator = target.indexOf(" ");
     if (separator < 1) {
       conversation.addNotice("Usage: /settings KEY VALUE", true);
@@ -1276,8 +1322,8 @@ export async function runDockTui(
     try {
       const result = await client.models(instance.id);
       const selected = await showFixedActions(
-        "Thinking level",
-        [`Current: ${instance.executor.thinkingLevel ?? "off"}`],
+        "Thinking preference",
+        [thinkingSummary(instance.executor)],
         result.availableThinkingLevels.map((level) => ({ value: level, label: level })),
         instance.executor.thinkingLevel,
       );
@@ -1846,12 +1892,12 @@ export async function runDockTui(
 
   async function switchThinking(level: ThinkingLevel): Promise<void> {
     blockEditorSubmit();
-    showStatus(`thinking ${level}`);
+    showStatus(`saving thinking preference: ${level}`);
     tui.requestRender();
     try {
       if (!requireCoherentControl()) return;
       const result = await client.setThinking(instance.id, level);
-      showStatus(`thinking ${result.instance.executor.thinkingLevel ?? level}`);
+      showStatus(`thinking preference: ${result.instance.executor.thinkingLevel ?? level}`);
     } catch (error) {
       showError(error);
     } finally {
@@ -2035,7 +2081,7 @@ export async function runDockTui(
                 .map((model) => ({
                   value: `${terminalSafe(model.provider)}/${terminalSafe(model.id)}`,
                   label: terminalSafe(model.name),
-                  description: `${terminalSafe(model.provider)}/${terminalSafe(model.id)}`,
+                  description: [persistentModelHint(model, instance.executor.persistent?.enabled), `${terminalSafe(model.provider)}/${terminalSafe(model.id)}`].filter(Boolean).join(" · "),
                 }))
                 .filter((model) => model.value.toLowerCase().includes(prefix.toLowerCase()));
             } catch {
@@ -2044,12 +2090,20 @@ export async function runDockTui(
           },
         };
       }
+      if (command.name === "persistent") {
+        return {
+          ...command,
+          getArgumentCompletions: (prefix: string) => ["on", "off", "status"]
+            .filter(value => value.startsWith(prefix))
+            .map(value => ({ value, label: value })),
+        };
+      }
       if (command.name === "settings" || command.name === "speed") {
         return {
           ...command,
           getArgumentCompletions: (prefix: string) => command.name === "speed"
             ? settingCompletions(settings, `modelSpeed ${prefix}`, !!instance.parentId).map(item => ({ ...item, value: item.value.slice("modelSpeed ".length) }))
-            : settingCompletions(settings, prefix, !!instance.parentId),
+            : settingCompletions(settings, prefix, !!instance.parentId, instance.executor.persistent),
         };
       }
       if (command.name === "tools") {
@@ -2493,7 +2547,8 @@ export function formatWorkStatus(snapshot: InstanceSnapshot): string {
     `Status: ${humanInstanceStatus(snapshot.lifecycle, snapshot.execution)}`,
     `Session: ${terminalSafe(snapshot.name || "(unnamed)")}${snapshot.key === undefined ? "" : ` [${terminalSafe(snapshot.key)}]`}`,
     `Work cwd: ${terminalSafe(snapshot.cwd)}${snapshot.gitBranch === undefined ? "" : ` (${terminalSafe(snapshot.gitBranch)})`}`,
-    `Model: ${model} · thinking ${terminalSafe(snapshot.executor.thinkingLevel ?? "off")}`,
+    `Model: ${model} · ${thinkingSummary(snapshot.executor)}`,
+    ...persistentTiming(snapshot.executor),
     `Saved session: ${snapshot.executor.sessionFile === undefined ? "available after the first message" : "available"}`,
   ].join("\n");
 }
@@ -2563,7 +2618,7 @@ function numericSetting(settings: SettingDto[], key: SettingDto["key"], fallback
   return typeof value === "number" && Number.isFinite(value) ? value : fallback;
 }
 
-export function workHelpText(): string {
+export function workHelpText(hasPersistentCommand = false): string {
   return [
     "CONVERSATION",
     "  /tree                    browse or navigate branches",
@@ -2575,7 +2630,8 @@ export function workHelpText(): string {
     "  /compact [INSTRUCTIONS]   shorten conversation context",
     "PI",
     "  /model [PROVIDER/MODEL]   choose a model",
-    "  /thinking [LEVEL]         set reasoning effort",
+    "  /thinking [LEVEL]         set regular thinking preference",
+    ...(hasPersistentCommand ? ["  /persistent on|off|status  control Persistent for this Work"] : []),
     "  /tools [NAME…]            choose active tools",
     "  /settings [KEY VALUE]     inspect or update settings",
     "  /reload                   reload Pi files and commands",
@@ -2643,7 +2699,7 @@ export function commandCatalog(commands: CommandDto[]): Array<{ name: string; de
     { name: localControlCommandNames.status, description: "refresh work status" },
     { name: localControlCommandNames.steer, description: "redirect the current response", argumentHint: "MESSAGE" },
     { name: localControlCommandNames.stop, description: "end this work and remove it from Dock" },
-    { name: localControlCommandNames.thinking, description: "choose or set thinking level", argumentHint: "LEVEL" },
+    { name: localControlCommandNames.thinking, description: "choose or set regular thinking preference", argumentHint: "LEVEL" },
     { name: localControlCommandNames.speed, description: "choose request speed and scope; inherit follows the parent", argumentHint: "standard|fast|ultrafast [all] | inherit" },
     { name: localControlCommandNames.tools, description: "choose active tools", argumentHint: "NAME…" },
     { name: localControlCommandNames.tree, description: "browse and choose a point in the current Pi session tree" },
