@@ -187,15 +187,25 @@ test("while she replies a message waits its turn, can be taken back, joins at he
   followed.text("看到了。");
   await settled(client, alu.id);
 
-  // Stop ends a reply that waits for the model; she takes the next message.
+  // A queued follow-up used to hold the first Stop open until its own answer was
+  // finished, so the owner could not stop the second reply or get its draft back.
   await client.prompt(alu.id, "讲个很长的故事", "auto", "alu-long");
   await second.request(4);
-  await client.abort(alu.id, "alu-stop");
-  await waitFor(async () => (await client.status(alu.id)).lastRun === "aborted", "Stop did not end her reply");
+  await client.prompt(alu.id, "之后另讲一个", "followUp", "next-story");
+  const stopped = client.abort(alu.id, "alu-stop");
+  const nextStory = await second.request(5);
+  assert.ok(JSON.stringify(nextStory.body.messages?.at(-1)).includes("之后另讲一个"));
+  await stopped;
+  await client.prompt(alu.id, "取回这句", "followUp", "take-this");
+  const again = await client.abortRestoreQueue(alu.id, "stop-again");
+  assert.deepEqual(again.receipt.restored.map(item => item.text), ["取回这句"]);
+  const turns = (await client.read(alu.id)).page.events.flatMap(event =>
+    event.type === "run.settled" && event.data.result === "aborted" ? [event.data.operationId] : []);
+  assert.deepEqual(turns.slice(-2), ["alu-long", "next-story"]);
 
   // A retry also uses the model and thinking selected since the failed request began.
   await client.prompt(alu.id, "换了模型还在吗？", "auto", "alu-after-model");
-  (await second.request(5)).fail(503, "overloaded");
+  (await second.request(6)).fail(503, "overloaded");
   await client.setModel(alu.id, "coordinator", "fixture", "alu-retry-model");
   await client.setThinking(alu.id, "medium", "alu-retry-thinking");
   const retried = await coordinator.request(1);

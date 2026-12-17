@@ -2423,19 +2423,21 @@ export class ManagedInstance {
       try {
         resumeHostQueue = false;
         const request = restoreQueue ? "command.abort_restore_queue" : "command.abort";
+        const settledBefore = this.agentSettledCount;
         if (running) this.abortRequestedWhileRunning = true;
         const cleared = await this.invokeAgent<ClearedAgentQueue | null>(request, { operationId });
-        // Since Pi 1.2 a reply is busy while extensions still prepare it, and they
-        // cannot be interrupted. The Agent has recorded the stop, so the reply ends
-        // before its first request; like Pi's own Esc, do not wait for them.
-        if (running && this.agentState().isPreparing !== true) {
+        // Consume the stopped run's events before checking for idle. A preserved draft
+        // can already have started another run, which must accept its own Stop and input.
+        await this.transitionTail;
+        // During preparation the Agent recorded the stop but still awaits an extension.
+        if (running && this.agentSettledCount === settledBefore && this.agentState().isPreparing !== true) {
           await this.session.control({ type: "wait_for_idle" });
           const compactionBoundary = this.compactionBoundary;
           if (compactionBoundary) await compactionBoundary;
         }
         await this.closeRuntimeOperationBoundary(operationId);
         const receipt = restoreQueue ? await this.commitRestoredQueue(operationId, pendingBefore, cleared!, "abort") : nothingRestored;
-        if (running && this.state.execution === "running" && !this.agentState().isStreaming) {
+        if (running && this.agentSettledCount === settledBefore && this.state.execution === "running" && !this.agentState().isStreaming) {
           await this.enqueueTransition(() => this.commitCatalogTransition(
             { kind: "command.abort.completed", effect: "post_effect", operationId, instanceId: this.id },
             () => {

@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { readFile, writeFile } from "node:fs/promises";
+import { copyFile, readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import test from "node:test";
 
@@ -28,6 +28,12 @@ test("persistent mode follows an empty Work and the assistant across restart, no
   const work = await trustOnce(trust => client.create(team.cwd, "Notes", "notes", trust, undefined, { persistent: true }));
   assert.deepEqual(work.executor.persistent, { enabled: true, overridesThinking: true });
   assert.equal(work.executor.thinkingLevel, "high");
+  // Importing a copied log keeps Pi's header ID. The copy used to inherit this Work's switch.
+  const file = join(team.sessionDir, "imported.jsonl");
+  await copyFile(work.executor.sessionFile!, file);
+  const { instance: copy } = await trustOnce(trust => client.adopt(file, "Another Work", "import", trust));
+  assert.equal(copy.executor.piSessionId, work.executor.piSessionId);
+  assert.equal(copy.executor.persistent?.enabled, false);
   const models = (await client.models(work.id)).models;
   assert.deepEqual(models.find(item => item.id === model.id && item.provider === model.provider)?.persistent, { overridesThinking: true });
   assert.equal(assistant.executor.persistent?.enabled, false);
