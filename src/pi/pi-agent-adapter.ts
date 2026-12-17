@@ -58,6 +58,7 @@ import {
   AgentQueueEffectUnknownError,
   AgentQueueRejectedBeforeEffectError,
   AgentReloadBusyError,
+  keepsConversationInbox,
 } from "../core/agent-worker.js";
 import type {
   ClearedAgentQueue,
@@ -1280,6 +1281,7 @@ export class PiAgentAdapter {
     constructionCwd?: string,
   ): Promise<T> {
     const previousSessionFile = this.sessionFile;
+    const previous = { sessionFile: previousSessionFile, sessionId: this.sessionId };
     const previousProcessCwd = this.processCwdValue;
     this.rebindEntered = false;
     this.replacementInvalidated = false;
@@ -1303,7 +1305,7 @@ export class PiAgentAdapter {
       await this.options.commitReplacement?.({ operationId, kind, previousSessionFile, sessionFile: this.staged.session.sessionFile });
       // An already-fired notice belongs to the old inbox. A cancelled switch
       // keeps it; registrations that have not fired still belong to the Work.
-      bridge?.withdrawWatchNotices();
+      if (!keepsConversationInbox(kind === "switch" ? "resume" : kind, previous, this.staged.session)) bridge?.withdrawWatchNotices();
       await this.promoteStaged(operationId, kind, previousSessionFile);
       return result;
     } catch (error) {

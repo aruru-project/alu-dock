@@ -331,6 +331,17 @@ export function survivesSessionReplacement(request: AgentRequest): boolean {
   return request.type === "settings.update" && request.params.update.key === "modelSpeed";
 }
 
+/** Reload and reopening the very same session keep its inbox. A file copy
+ * can have the same session ID, and a replaced file can have the same path. */
+export function keepsConversationInbox(
+  reason: unknown,
+  previous: Pick<AgentWorkerState, "sessionFile" | "sessionId">,
+  current: Pick<AgentWorkerState, "sessionFile" | "sessionId">,
+): boolean {
+  return (reason === "reload" || (reason === "resume" && previous.sessionFile !== undefined))
+    && previous.sessionFile === current.sessionFile && previous.sessionId === current.sessionId;
+}
+
 /** Private source facts; file bytes are read by the owning Host, never by the Worker. */
 export type AgentFileSource =
   | { kind: "published"; file: PublishedFileDto; source: SourceFileIdentity }

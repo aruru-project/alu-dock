@@ -38,7 +38,9 @@ async function reloadWithMail(context: test.TestContext, hold: "completion" | "r
         return [{ value: "target", label: "target" }];
       }});
       pi.on("resources_discover", async event => { if (mode !== "completion" && event.reason === "reload") await pause(); });
-      pi.on("session_start", async event => { if (mode === "sync" && event.reason === "new") await pause(); });
+      pi.on("session_start", async event => {
+        if (mode === "sync" && (event.reason === "new" || event.reason === "resume")) await pause();
+      });
     }`);
   const client = await team.startHost();
   const receiver = await trustOnce(trust => client.create(team.cwd, "Receiver", "receiver", trust));
@@ -123,8 +125,8 @@ test("a sender whose message was in transit when Reload finished gets its receip
 
 // An in-flight notice used to disable later watches on both paths. On New
 // it could also turn up in the next conversation's first request.
-for (const action of ["Reload", "New"] as const) {
-  test(`a watcher keeps the in-flight reply only on Reload and can watch again after ${action}`, { timeout: 25_000 }, async context => {
+for (const action of ["Reload", "New", "Resume current file"] as const) {
+  test(`a watch in transit at ${action} stays with its conversation and later watches still work`, { timeout: 25_000 }, async context => {
     const { client, target, peer, model, paused, release, watchPeer } = await reloadWithMail(context, "sync");
     const send = target.deliverObservation.bind(target);
     let inTransit = false;
@@ -134,13 +136,23 @@ for (const action of ["Reload", "New"] as const) {
       return sent;
     };
     let next = 0;
+    const resume = async () => {
+      const file = (await client.status(target.id)).executor.sessionFile!;
+      return trustOnce(trust => client.switchSession(target.id, file, "resume", trust));
+    };
+    if (action === "Resume current file") {
+      await client.prompt(target.id, "Remember this.");
+      (await model.request(next++)).text("Saved.");
+      await waitFor(async () => (await client.status(target.id)).execution === "idle", "Initial reply did not finish");
+    }
     for (const index of [0, 1]) {
       await client.prompt(peer.id, "Check " + index);
       const answering = await model.request(next++);
       const watch = await watchPeer();
       assert.ok(watch.type === "watch" && watch.status === "watching");
       if (index === 0) {
-        const replacing = action === "Reload" ? client.reloadSession(target.id) : client.newSession(target.id);
+        const replacing = action === "Reload" ? client.reloadSession(target.id)
+          : action === "New" ? client.newSession(target.id) : resume();
         await paused();
         answering.text("WATCHED_0");
         await waitFor(() => inTransit, "Watch notification was not sent");

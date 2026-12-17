@@ -4,6 +4,7 @@ import { randomUUID } from "node:crypto";
 import { controlRequestDescriptor } from "../control/protocol.js";
 import { parsePiWorkerInit, type PiWorkerInitOptions } from "../pi/pi-worker-launch.js";
 import { WorkerUiLifecycleCancelledError } from "../pi/worker-extension-ui.js";
+import { keepsConversationInbox } from "../core/agent-worker.js";
 import type {
   AgentCommandPreflightResult, AgentEvent, AgentInvokeContext, AgentRequest, AgentWorkerControl, AgentWorkerState,
 } from "../core/agent-worker.js";
@@ -14,7 +15,6 @@ import {
   ORDINARY_REVERSE_WORKER_CAPABILITIES,
   OrderedWorkerSender,
   forwardWorkerEvent,
-  isSameSessionReload,
   workerCallScope,
   WorkerFrameReceiver,
   decodeWorkerError,
@@ -189,12 +189,13 @@ export async function runAgentWorker(create: (init: PiWorkerInitOptions, host: W
   running.subscribe((event) => {
     // A failed replacement already detached the Agent. Reading its state would throw
     // and lose the very event that tells the Host this Work needs reopening.
-    const state = event.type === "dock_runtime_error" ? lastState : captureState();
+    const previous = lastState;
+    const state = event.type === "dock_runtime_error" ? previous : captureState();
     const envelope: WorkerEnvelope = { kind: "event", event, state };
     forwardWorkerEvent(sender, envelope, () => process.exit(1));
     if (event.type === "dock_session_replaced") {
       generation += 1;
-      if (!isSameSessionReload(event)) conversationGeneration = generation;
+      if (!keepsConversationInbox(event.reason, previous, state)) conversationGeneration = generation;
       sender.updateRuntimeGeneration(generation);
       for (const pending of hostCalls.values()) pending.reject(new WorkerUiLifecycleCancelledError());
       hostCalls.clear();

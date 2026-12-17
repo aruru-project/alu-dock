@@ -8,12 +8,12 @@ import type { AgentCleanupResult, AgentCommandPreflightResult, AgentEvent, Agent
 import type { WorkerIncidentRecorder } from "../core/worker-incident.js";
 import { parseAssistantRequest, type AssistantHostPort } from "../core/assistant.js";
 import { answerModelQuestion, type ModelHostPort } from "../model-service/service-process.js";
-import { AgentMutationEffectUnknownError, AgentQueryTimeoutError, AgentStartupTimeoutError, AgentUnavailableBeforeEffectError } from "../core/agent-worker.js";
+import { AgentMutationEffectUnknownError, AgentQueryTimeoutError, AgentStartupTimeoutError, AgentUnavailableBeforeEffectError, keepsConversationInbox } from "../core/agent-worker.js";
 import { piWorkerLaunch, type PiWorkerInitOptions } from "../pi/pi-worker-launch.js";
 import { WorkerProcess, type WorkerProcessTimeouts } from "./worker-process.js";
 import { captureWorkspaceShellEnvironment } from "../platform/workspace-shell-environment.js";
 import {
-  ORDINARY_REVERSE_WORKER_CAPABILITIES, OrderedWorkerSender, WorkerFrameReceiver, decodeWorkerError, encodeWorkerError, isSameSessionReload, workerCallScope, validateAgentWorkerResult,
+  ORDINARY_REVERSE_WORKER_CAPABILITIES, OrderedWorkerSender, WorkerFrameReceiver, decodeWorkerError, encodeWorkerError, workerCallScope, validateAgentWorkerResult,
   type DockCapability, type ReverseWorkerCapability, type UiCapability, type WorkerEnvelope, type WorkerIdentity,
 } from "./worker-protocol.js";
 
@@ -248,7 +248,7 @@ export class AgentWorkerConnection implements AgentWorkerConnectionPort {
         const previous = this.expectedGeneration;
         this.expectedGeneration += 1;
         this.sender.updateRuntimeGeneration(this.expectedGeneration);
-        this.cancelGenerationCalls(previous, isSameSessionReload(envelope.event));
+        this.cancelGenerationCalls(previous, keepsConversationInbox(envelope.event.reason, this.stateValue, envelope.state));
       }
       const replaced = envelope.event.type === "dock_session_replaced";
       this.applyState(envelope.state, !replaced);
@@ -432,12 +432,12 @@ export class AgentWorkerConnection implements AgentWorkerConnectionPort {
     }
     this.pending.clear(); for (const controller of this.uiAbort.values()) controller.abort(); this.uiAbort.clear();
   }
-  private cancelGenerationCalls(generation: number, reload: boolean): void {
+  private cancelGenerationCalls(generation: number, sameInbox: boolean): void {
     for (const [callId, pending] of this.pending) {
       if (pending.generation !== generation || pending.scope === "work" || isReplacementRequest(pending.label)) continue;
       // The original delivery can still be on the wire. Keep its one acknowledgement,
       // but a subsequent switch to a different conversation must still retire it.
-      if (reload && pending.scope === "conversation") {
+      if (sameInbox && pending.scope === "conversation") {
         pending.generation = this.expectedGeneration;
         continue;
       }

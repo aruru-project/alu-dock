@@ -116,11 +116,6 @@ export interface WorkerErrorDto {
   details?: Record<string, unknown>;
 }
 
-/** Unlike switching, an in-place reload keeps mail addressed to the same conversation. */
-export function isSameSessionReload(event: Record<string, unknown>): boolean {
-  return event.type === "dock_session_replaced" && event.reason === "reload" && event.previousSessionFile === event.sessionFile;
-}
-
 export type WorkerEnvelope =
   | { kind: "ready"; state: AgentWorkerState; diagnostics: string[]; modelFallbackMessage?: string; persistedName?: string; recoveredChildReceipts?: RecoveredChildReceipt[]; pid: number }
   | { kind: "agent_request"; callId: string; request: AgentRequest; context?: AgentInvokeContext }
@@ -134,7 +129,7 @@ export type WorkerEnvelope =
   | { kind: "fatal"; error: WorkerErrorDto };
 
 /** Both ends use the same boundary even if only one has seen the replacement.
- * Mail and completed watches can follow a Reload, never a change of conversation.
+ * Mail and completed watches follow the conversation across runtime changes.
  * Only Work-wide commands and child bookkeeping can cross that second boundary. */
 export function workerCallScope(envelope: WorkerEnvelope): "work" | "conversation" | "generation" {
   if (envelope.kind === "agent_request" && survivesSessionReplacement(envelope.request)) return "work";
