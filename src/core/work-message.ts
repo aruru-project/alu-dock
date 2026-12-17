@@ -16,10 +16,11 @@ export function workMessageInfo(input: unknown): WorkMessageInfo | undefined {
   const info = input as Partial<WorkMessageInfo> | undefined;
   const from = workMessageSender(info?.from);
   if (!from || !info?.kind) return undefined;
-  const { kind, stillOwed } = info;
+  const { kind, stillOwed, preview } = info;
+  if (preview !== undefined && preview !== true) return undefined;
   if (stillOwed !== undefined && (stillOwed !== true || kind !== "result")) return undefined;
   if (from.relation === "child"
     ? kind !== "progress" && kind !== "result" && kind !== "stopped"
     : kind !== "task" && kind !== "message") return undefined;
-  return { kind, from, ...(stillOwed ? { stillOwed } : {}) };
+  return { kind, from, ...(stillOwed ? { stillOwed } : {}), ...(preview ? { preview } : {}) };
 }

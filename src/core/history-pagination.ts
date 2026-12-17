@@ -135,6 +135,7 @@ export function slimSemanticHistoryEntry(entry: HistoryEntryDto): HistoryEntryDt
   const { metadata: _metadata, ...slimmed } = entry;
   return {
     ...slimmed,
+    ...(entry.workMessage ? { workMessage: { ...entry.workMessage, preview: true as const } } : {}),
     content,
     ...(entry.metadata === undefined ? {} : { metadataOmittedFields: [...new Set([...(entry.metadataOmittedFields ?? []), "/"])] }),
   };

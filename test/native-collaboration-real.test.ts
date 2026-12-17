@@ -630,6 +630,14 @@ test("a child Work's long result reaches its parent whole", { timeout: 60_000 },
   waiting.text("Waiting for the brainstorm.");
   const delivered = await coordinator.request(2);
   assert.ok(JSON.stringify(delivered.body.messages).includes(reply), "The parent hears the child's whole result");
+  const completion = (await client.read(parent.id)).page.events.find(event => event.type === "message.completed" && event.data.workMessage?.kind === "result");
+  assert.ok(completion?.type === "message.completed");
+  const saved = (await client.history(parent.id)).entries.find(entry => entry.workMessage?.kind === "result");
+  assert.ok(saved);
+  for (const message of [completion.data, saved]) {
+    const text = message.content.map(block => block.type === "text" ? block.text : "").join("");
+    assert.ok(text.endsWith(reply), "Both the live reader and the reopened transcript must include the conclusion");
+  }
   delivered.text("Read the whole brainstorm.");
   await waitFor(async () => (await client.status(parent.id)).execution === "idle", "The coordinator did not settle");
 });

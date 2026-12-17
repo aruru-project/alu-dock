@@ -125,6 +125,8 @@ export interface WorkMessageInfo {
   from: WorkMessageSender;
   /** A final report answered an earlier assignment; a newer one is still outstanding. */
   stillOwed?: true;
+  /** A bounded display frame. The full record is available through conversation.content. */
+  preview?: true;
 }
 
 /** One authoritative persisted conversation/session record produced by the Worker adapter. */
