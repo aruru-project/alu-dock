@@ -61,9 +61,14 @@ test("a coordinator and its child Works talk in messages that say whose they are
   reviewerFirst.tools({ id: "review-read", name: "read", arguments: { path: bugPath } });
   const reviewResult = await reviewer.request(1);
   assert.ok(JSON.stringify(reviewResult.body.messages).includes("a - b"));
-  reviewResult.tools({ id: "review-done", name: "dock_send", arguments: { message: "REVIEW_FINDING: sum subtracts; change a - b to a + b.", done: true } });
+  // A second tool in the same batch neither cancels delivery nor starts another inference.
+  reviewResult.tools(
+    { id: "review-done", name: "dock_send", arguments: { message: "REVIEW_FINDING: sum subtracts; change a - b to a + b.", done: true } },
+    { id: "review-trailing", name: "read", arguments: { path: bugPath } },
+  );
   await waitFor(async () => (await client.status(reviewerWork.id)).execution === "idle", "The reviewer's turn did not end with its final result");
   assert.equal(reviewer.requests.length, 2, "A final result ends the child Work's turn without another model request");
+  assert.ok((await client.history(reviewerWork.id)).entries.some(entry => entry.source === "tool" && entry.toolCallId === "review-trailing"));
   assert.equal((await client.status(parent.id)).pending.total, 0, "A child Work's message never joins the user's Queue");
 
   // The busy coordinator gets the finding at its next step, marked as the reviewer's final result.

@@ -1,7 +1,7 @@
 import type { WorkRecovery, WorkProgress } from "../core/work-progress.js";
 import type { WorkMessageReceipts } from "./work-message-receipts.js";
 import { randomUUID } from "node:crypto";
-import type { AgentSession, BoundaryResult, ExtensionAPI, ExtensionContext, ExtensionFactory, ToolExecutionEndEvent } from "@earendil-works/pi-coding-agent";
+import type { AgentSession, BoundaryResult, ExtensionAPI, ExtensionContext, ExtensionFactory } from "@earendil-works/pi-coding-agent";
 import type { Api, Model } from "@earendil-works/pi-ai";
 import { describePiModel } from "./pi-model-list.js";
 import { AgentInvalidDeliveryModeError } from "../core/agent-worker.js";
@@ -82,13 +82,6 @@ class OwedResult {
   private read = -1;
   /** This turn carries the parent's work: the task, a parent message, or for a lead its own child Works' work. */
   private carriesParentWork = false;
-  /** The last top-level call of the turn so far delivered a message to the parent. */
-  private reachedParent = false;
-  /**
-   * The final result reached the parent in this turn and no parent work came after it. Other calls made in
-   * the same step do not undo it: Pi ends a turn after a batch only when every call in it ends the turn.
-   */
-  private resultSent = false;
   private lastWords: string | undefined;
   private failure: string | undefined;
 
@@ -106,7 +99,7 @@ class OwedResult {
   parentMessage(number: number | undefined): void {
     this.owed = true;
     this.read = Math.max(this.read, number ?? 0);
-    this.parentWork();
+    this.carriesParentWork = true;
   }
 
   /**
@@ -114,7 +107,7 @@ class OwedResult {
    * result. They work on what the parent handed a lead, so while that is owed the turn carries it too.
    */
   childMessage(): void {
-    if (this.lead && this.owed) this.parentWork();
+    if (this.lead && this.owed) this.carriesParentWork = true;
   }
 
   replied(text: string, failure: string | undefined): void {
@@ -122,33 +115,23 @@ class OwedResult {
     this.failure = failure;
   }
 
-  /** A top-level call of the turn ended; `toParent` when it delivered a message to the parent. */
-  callEnded(toParent: boolean, done: boolean): void {
-    if (toParent && done) this.resultSent = true;
-    this.reachedParent = toParent || this.resultSent;
-  }
-
   /**
    * A final result reached the parent, by any call, nested ones included. It settles the debt only if it
    * answered every parent message read by now: its receipt may come back after a newer one went in.
    */
   resultDelivered(readThrough: number): void {
-    if (readThrough >= this.read) {
-      this.owed = false;
-      this.resultSent = true;
-      this.reachedParent = true;
-    }
+    if (readThrough >= this.read) this.owed = false;
   }
 
   /** The turn ended: what the parent must hear, if anything. The turn's own facts are cleared either way. */
   turnEnded(aborted: boolean, childrenOwe: boolean): UnreportedStop | undefined {
-    const { carriesParentWork, reachedParent, lastWords, failure } = this;
+    const { carriesParentWork, lastWords, failure } = this;
     this.carriesParentWork = false;
-    this.reachedParent = false;
-    this.resultSent = false;
     this.lastWords = undefined;
     this.failure = undefined;
-    if (!carriesParentWork || reachedParent) return undefined;
+    // A question or progress update does not settle an assignment. Only the
+    // acknowledged final result, even from a nested tool, discharges it.
+    if (!carriesParentWork || !this.owed) return undefined;
     // Card #674: a lead ends its turn normally while its own child Works work. That is no stop: their
     // messages wake it, and childMessage counts that turn as the parent's work again.
     if (!aborted && failure === undefined && childrenOwe) return undefined;
@@ -158,12 +141,6 @@ class OwedResult {
       ...(!aborted && failure ? { error: shortenLastWords(failure) } : {}),
       ...(lastWords === undefined ? {} : { lastWords: shortenLastWords(lastWords) }),
     };
-  }
-
-  private parentWork(): void {
-    this.carriesParentWork = true;
-    this.reachedParent = false;
-    this.resultSent = false;
   }
 }
 
@@ -194,8 +171,7 @@ export class DockToolsBridge {
   private deliveryFenceDepth = 0;
   /**
    * What reached this Worker and is not in the conversation yet, oldest first: Work messages and watch
-   * notices. Pi's own queues are not used: taking back the user's Queue empties them, extension messages
-   * included.
+   * notices. These are signed deliveries, not editable drafts.
    */
   private readonly inbox: InboxItem[] = [];
   /**
@@ -215,11 +191,13 @@ export class DockToolsBridge {
    */
   private turnRequested = false;
   private finalReportDelivered = false;
+  private steeringPending?: () => boolean;
   /** Kept by a child Work only. */
   private readonly owed: OwedResult | undefined;
   readonly children = new ChildMessages();
   /** Only the outermost call has a tool result in the session. */
   private readonly outerCalls = new Map<string, string>();
+  private readonly nestedDeliveries = new Set<string>();
   readonly toolNames: readonly string[];
 
   /** `role` is set for a child Work; a top-level Work has none. */
@@ -249,6 +227,7 @@ export class DockToolsBridge {
 
   bindSession(session: AgentSession): void {
     session.persistent.hasPendingInput = () => this.inputWaiting;
+    this.steeringPending = () => session.agent.hasSteeringMessages();
     if (!this.owed) return;
     // A successful final report ends the assignment even when delivered by a nested call or
     // alongside another tool. Let Pi save the whole batch and honor any newer input first.
@@ -298,14 +277,15 @@ export class DockToolsBridge {
     if (parent !== undefined) this.outerCalls.set(id, this.outerCalls.get(parent) ?? parent);
   }
 
-  async wait(callId: string, ...args: Parameters<ChildMessages["wait"]>): Promise<Awaited<ReturnType<ChildMessages["wait"]>>> {
-    const result = await this.children.wait(...args);
+  async wait(callId: string, request: Parameters<ChildMessages["wait"]>[0], signal?: AbortSignal) {
+    const result = await this.children.wait(request, signal, () => this.inputWaiting || !!this.steeringPending?.(),
+      () => this.takeArrivedChildMessages());
     this.receipts?.inWait(result.messages, this.outerCalls.get(callId) ?? callId);
     return result;
   }
 
   /** Child Work messages that arrived during the current step, for a dock_wait that starts now. */
-  takeArrivedChildMessages(): WorkMessage[] {
+  private takeArrivedChildMessages(): WorkMessage[] {
     const arrived: WorkMessage[] = [];
     for (let index = 0; index < this.inbox.length;) {
       const item = this.inbox[index]!;
@@ -363,14 +343,17 @@ export class DockToolsBridge {
     this.owed?.replied(textOf(message.content), message.stopReason === "error" ? message.errorMessage ?? "" : undefined);
   }
 
-  toolEnded(event: Pick<ToolExecutionEndEvent, "toolName" | "isError" | "parentToolCallId" | "result"> & { toolCallId?: string }): void {
-    if (event.toolCallId) this.outerCalls.delete(event.toolCallId);
-    // #666 looks at the turn's last call the model made itself, not at calls made inside a tool.
-    if (event.parentToolCallId !== undefined) return;
-    const details = (event.result as { details?: { to?: unknown; done?: unknown } } | undefined)?.details;
-    // A lead's message to one of its own child Works does not reach its parent.
-    const toParent = event.toolName === DOCK_REPORT_TOOL && !event.isError && details?.to !== "child";
-    this.owed?.callEnded(toParent, details?.done === true);
+  toolEnded(callId: string): void {
+    this.outerCalls.delete(callId);
+    this.nestedDeliveries.delete(callId);
+  }
+
+  /** A nested call's own result isn't stored. Record the delivery on its outer tool, so
+   * reopening shows the real end of this assignment even if the script went on to fail. */
+  nestedDelivery(callId: string, details: unknown) {
+    if (!this.nestedDeliveries.has(callId)) return undefined;
+    const original = details && typeof details === "object" && !Array.isArray(details) ? details : { value: details };
+    return { details: { ...original, workResultDelivered: true } };
   }
 
   /** An idle Work takes waiting messages now and starts a turn for them; a busy one takes them at the end of its step. */
@@ -431,7 +414,7 @@ export class DockToolsBridge {
     }
   }
 
-  async invoke(request: DockToolsRequest): Promise<DockToolsResult> {
+  async invoke(request: DockToolsRequest, toolCallId?: string): Promise<DockToolsResult> {
     if (!this.enabledValue) throw new Error("Dock tools are off. Use /dock-tools on first.");
     if (request.type === "cancel") {
       this.beginDeliveryFence();
@@ -453,6 +436,8 @@ export class DockToolsBridge {
     if (result.type === "work_message" && result.to === "parent" && result.done && request.type === "send") {
       this.owed?.resultDelivered(request.readThrough ?? Number.MAX_SAFE_INTEGER);
       this.finalReportDelivered = true;
+      const outer = toolCallId === undefined ? undefined : this.outerCalls.get(toolCallId);
+      if (outer) this.nestedDeliveries.add(outer);
       this.port.wake?.();
     }
     return result;
@@ -522,11 +507,11 @@ export function dockToolsExtension(bridge: DockToolsBridge): ExtensionFactory {
     const tools = bridge.role === "lead" ? LEAD_DOCK_TOOLS : bridge.role === "helper" ? [] : TOP_LEVEL_DOCK_TOOLS;
     for (const tool of tools) pi.registerTool({
       name: tool.name, label: tool.label, description: tool.description, parameters: tool.parameters,
-      execute: async (toolCallId: string, params: unknown, signal: AbortSignal | undefined, _onUpdate: unknown, ctx: PiModelContext & { hasPendingMessages(): boolean }) => piToolResult(await tool.execute(params, {
+      execute: async (toolCallId: string, params: unknown, signal: AbortSignal | undefined, _onUpdate: unknown, ctx: PiModelContext) => piToolResult(await tool.execute(params, {
         invoke: (request) => bridge.invoke(request),
         thinkingLevel: () => pi.getThinkingLevel(),
         modelFacts: () => modelFacts(ctx),
-        wait: (request, waitSignal) => bridge.wait(toolCallId, request, waitSignal, () => ctx.hasPendingMessages() || bridge.inputWaiting, bridge.takeArrivedChildMessages()),
+        wait: (request, waitSignal) => bridge.wait(toolCallId, request, waitSignal),
       }, signal)),
     } as never);
   };
@@ -582,7 +567,8 @@ function registerWorkMessages(pi: ExtensionAPI, bridge: DockToolsBridge): void {
   pi.on("message_start", (event) => bridge.messageStarted(event.message as ObservedMessage));
   pi.on("message_end", (event) => { bridge.messageEnded(event.message as ObservedMessage); });
   pi.on("tool_execution_start", (event) => bridge.toolStarted(event.toolCallId, event.parentToolCallId));
-  pi.on("tool_execution_end", (event) => bridge.toolEnded(event));
+  pi.on("tool_execution_end", (event) => bridge.toolEnded(event.toolCallId));
+  pi.on("tool_result", (event) => bridge.nestedDelivery(event.toolCallId, event.details));
   // The marker that starts a turn for an idle Work is not something the model reads.
   pi.on("context", (event) => event.messages.some(isWorkWake)
     ? { messages: event.messages.filter((message) => !isWorkWake(message)) }
@@ -603,7 +589,7 @@ function registerReport(pi: ExtensionAPI, bridge: DockToolsBridge, role: ChildRo
       ? `Send a message to the Work that created you, leaving out target: ${toParent} Or send one to a child Work of your own, naming it with target and leaving out done; it gets the message at its next step and owes you a result again. Never send acknowledgments or empty progress such as that you are still working.`
       : `Send a message to the Work that created you; ${toParent} Never send acknowledgments or empty progress such as that you are still working.`),
     parameters: role === "lead" ? LEAD_SEND_SCHEMA : CHILD_SEND_SCHEMA,
-    execute: async (_toolCallId: string, params: { target?: string; message: string; done?: boolean }) => {
+    execute: async (toolCallId: string, params: { target?: string; message: string; done?: boolean }) => {
       if (params.target === undefined && params.done === undefined) {
         throw new Error("Set done when you message the Work that created you: true for your final result, false for something it should know or answer now.");
       }
@@ -613,7 +599,7 @@ function registerReport(pi: ExtensionAPI, bridge: DockToolsBridge, role: ChildRo
         ...(params.done === undefined ? {} : { done: params.done }),
         // A parent message newer than these crossed this result and is still owed.
         ...(params.target === undefined && params.done === true ? { readThrough: bridge.parentMessagesRead } : {}),
-      })));
+      }, toolCallId)));
       // A final result ends the turn: nothing the model would write after it reaches the parent.
       return params.done === true ? { ...result, terminate: true } : result;
     },

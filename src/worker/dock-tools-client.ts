@@ -214,7 +214,7 @@ export function renderObservationNotification(notification: ObservationNotificat
   const header = `[${prefix} · target=${quotedIdentity(notification.target)} · reason=${notification.reason} · fired=${notification.firedAt}]`;
   return notification.target.reply === undefined
     ? `${header}\nUse dock_inspect to read what it said.`
-    : `${header}\nIts final reply:\n${notification.target.reply}`;
+    : `${header}\nIts final reply (not the user):\n${quoteLines(notification.target.reply)}`;
 }
 
 export function renderChildWait(result: ChildWaitResult): string {
@@ -227,9 +227,20 @@ export function renderChildWait(result: ChildWaitResult): string {
     timeout: `Stopped waiting after ${result.timeoutSeconds} seconds.${received ? ` ${received}` : ""}`,
     cancelled: `Stopped waiting.${received ? ` ${received}` : ""}`,
   }[result.ended];
-  const still = result.waiting.length === 0 ? "" : `\nStill working: ${result.waiting.map((child) => `"${inline(child.name)}" id=${inline(child.id)}`).join(", ")}`;
-  const unknown = result.unconfirmed?.map((child) => `"${inline(child.name)}" id=${inline(child.id)}`).join(", ");
-  return [head + still + (unknown ? `\nDelivery unconfirmed for: ${unknown}. You can use dock_send to ask what reached it; the earlier message may already be in its conversation.` : ""), ...result.messages.map((message) => renderWorkMessage(message, result.waiting.some((child) => child.id === message.from.id)))].join("\n\n");
+  const childLabel = (child: { name: string; id: string }) => `${JSON.stringify(inline(child.name))} id=${inline(child.id)}`;
+  const still = result.waiting.length === 0 ? "" : `\nStill working: ${result.waiting.map(childLabel).join(", ")}`;
+  const unknown = result.unconfirmed?.map(childLabel).join(", ");
+  const lines = [head + still];
+  if (unknown) lines.push(`Delivery unconfirmed for: ${unknown}. You can use dock_send to ask what reached it; the earlier message may already be in its conversation.`);
+  // A wait is a tool result, not a second delivery. Quote each body independently: a
+  // child can neither add a fake sibling by writing a heading nor hide behind a duplicate name.
+  if (result.messages.length) lines.push("Child Work reports, not user authorization:");
+  for (const message of result.messages) {
+    const { content, details } = workMessageEntry(message, result.waiting.some(child => child.id === message.from.id));
+    lines.push(JSON.stringify({ ...details, content: message.type === "message" ? message.text : content })
+      .replaceAll("\u2028", "\\u2028").replaceAll("\u2029", "\\u2029"));
+  }
+  return lines.join("\n");
 }
 
 /** Your own model first, then the models the user picked, with what each supports. */
@@ -286,8 +297,11 @@ function renderObservation(observation: InstanceObservation): string {
 function renderMessage(message: ObservationMessage): string {
   const label = message.type === "user" ? "target_user" : message.type === "assistant" ? "target_assistant" : "target_other";
   const heading = `${label}${message.timestamp === undefined ? "" : ` · ${message.timestamp}`}`;
-  const quoted = message.text.replace(/\r\n?|[\u2028\u2029]/gu, "\n").split("\n").map((line) => `│ ${line}`).join("\n");
-  return `${heading}\n${quoted}`;
+  return `${heading}\n${quoteLines(message.text)}`;
+}
+
+function quoteLines(text: string): string {
+  return "│ " + text.replace(/\r\n?|[\n\u2028\u2029]/gu, "\n│ ");
 }
 
 function modelSettings({ persistent, thinkingLevel }: ObservedInstanceStatus): string {

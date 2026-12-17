@@ -358,7 +358,7 @@ test("dock_wait waits only for child Works that still owe a result", async () =>
           : { type: "work_message", to: "child", target: child(id), acceptedAt: notification.firedAt, number };
     },
   });
-  const wait = () => bridge.children.wait({ timeoutSeconds: 1 }, undefined, () => false, []);
+  const wait = () => bridge.children.wait({ timeoutSeconds: 1 }, undefined, () => false);
 
   finishBeforeReturning = "finished-at-once";
   await bridge.invoke({ type: "spawn", operationId: "spawn-fast", name: "finished-at-once", task: "Review." });
@@ -377,43 +377,14 @@ test("dock_wait waits only for child Works that still owe a result", async () =>
   // Astra review of #666: a message names its sender by display name, which drops characters such as
   // "#" from the name the parent used; waiting for that name still ends with the result.
   await bridge.invoke({ type: "spawn", operationId: "spawn-named", name: "Reviewer #1", task: "Review." });
-  const named = bridge.children.wait({ target: "Reviewer #1", timeoutSeconds: 1 }, undefined, () => false, []);
+  const named = bridge.children.wait({ target: "Reviewer #1", timeoutSeconds: 1 }, undefined, () => false);
   bridge.receive({ type: "message", from: { relation: "child", id: "w-reviewer-1", name: "Reviewer 1" }, text: "RESULT named", done: true });
   assert.equal((await named).ended, "received", "the result of the child Work named by the wait ends it");
 
   // Astra review of #666: a child Work its parent interrupted owes nothing more, so waiting for all does not wait for it.
   await bridge.invoke({ type: "spawn", operationId: "spawn-taken-back", name: "taken-back", task: "Review." });
   await bridge.invoke({ type: "interrupt", operationId: "interrupt-taken-back", target: "taken-back" });
-  assert.equal((await bridge.children.wait({ all: true, timeoutSeconds: 1 }, undefined, () => false, [])).ended, "nothing_pending");
-});
-
-// Astra review of #666: a child Work may send its final result in the same step as another call. Pi then
-// goes on to one more request, and that must not make the parent hear that the child stopped without reporting.
-test("a child Work that sends its final result alongside another call is not reported as stopped", () => {
-  const childBridge = () => {
-    const invoked: DockToolsRequest[] = [];
-    const bridge = new DockToolsBridge(true, {
-      configure: async () => ({ enabled: true }),
-      invoke: async (request) => { invoked.push(request); return { type: "unreported_stop", notified: true }; },
-    }, "helper");
-    bridge.attach(fakeApi().api as never, { isIdle: () => true } as never);
-    bridge.receive({ type: "message", from: { relation: "parent", id: "p", name: "Parent" }, text: "Review.", task: true, number: 0 });
-    return { bridge, invoked };
-  };
-  const sent = { toolName: "dock_send", isError: false, result: { details: { type: "work_message", to: "parent", done: true } } };
-  const wrote = { toolName: "write", isError: false, result: {} };
-
-  const finished = childBridge();
-  finished.bridge.toolEnded(sent);
-  finished.bridge.toolEnded(wrote);
-  finished.bridge.settled(false);
-  assert.deepEqual(finished.invoked, [], "the parent already has the result");
-
-  const unfinished = childBridge();
-  unfinished.bridge.toolEnded({ ...sent, result: { details: { type: "work_message", to: "parent" } } });
-  unfinished.bridge.toolEnded(wrote);
-  unfinished.bridge.settled(false);
-  assert.deepEqual(unfinished.invoked.map((request) => request.type), ["unreported_stop"], "a turn that only asked something and went on is still reported");
+  assert.equal((await bridge.children.wait({ all: true, timeoutSeconds: 1 }, undefined, () => false)).ended, "nothing_pending");
 });
 
 // Card #674 review (Astra): a lead owes its parent a result across turns while its own child Works work.
@@ -455,8 +426,9 @@ test("a lead child Work reports a stop to its parent only while it owes a result
       },
       /** Its dock_send to its parent, made by the model or from inside another tool. */
       toParent: async (done: boolean, insideCall?: string) => {
-        const result = await send.execute("send", { message: done ? "RESULT" : "PROGRESS", done });
-        bridge.toolEnded({ toolName: "dock_send", isError: false, result, ...(insideCall === undefined ? {} : { parentToolCallId: insideCall }) });
+        bridge.toolStarted("send", insideCall);
+        await send.execute("send", { message: done ? "RESULT" : "PROGRESS", done });
+        bridge.toolEnded("send");
       },
       /** Its task comes, and it hands a review to a child Work of its own. */
       startsReview: async () => {
@@ -505,7 +477,7 @@ test("a lead child Work reports a stop to its parent only while it owes a result
   nested.ends("Progress sent.");
   nested.bridge.runStarting();
   await nested.toParent(true, "code-call");
-  nested.bridge.toolEnded({ toolName: "code", isError: false, result: {} });
+  nested.bridge.toolEnded("code-call");
   nested.ends("Sent the result.");
   nested.setIdle(true);
   nested.bridge.receive(reviewSays("REVIEW_LATE"));
@@ -525,7 +497,7 @@ test("a lead child Work reports a stop to its parent only while it owes a result
   // The earlier result is still waiting to go into the conversation, so dock_wait takes it, and says so too.
   const waited = await parentOfReview.waits({ timeoutSeconds: 5 });
   const waitText = waited.content[0]!.text;
-  assert.ok(waitText.includes("Still working: \"Review\"") && waitText.includes("[来自子 Work「Review」· 已完成，你后来发的消息它还没回]\nOLD_RESULT"), waitText);
+  assert.ok(waitText.includes("Still working: \"Review\"") && waitText.includes('"stillOwed":true') && waitText.includes("OLD_RESULT"), waitText);
   parentOfReview.setIdle(true);
   parentOfReview.bridge.receive(reviewSays("OLDER_STILL", 0));
   assert.ok(parentOfReview.state.messages.some(({ message }) => String((message as { content?: unknown }).content).startsWith("[来自子 Work「Review」· 已完成，你后来发的消息它还没回]\nOLDER_STILL")));

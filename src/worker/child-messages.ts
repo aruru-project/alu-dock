@@ -148,12 +148,13 @@ export class ChildMessages {
     request: { target?: string; all?: boolean; timeoutSeconds?: number },
     signal: AbortSignal | undefined,
     hasPendingMessages: () => boolean,
-    arrived: readonly WorkMessage[],
+    takeArrived?: () => readonly WorkMessage[],
   ): Promise<ChildWaitResult> {
     if (this.waiter) throw new Error("dock_wait is already waiting in another call.");
     const owed = this.waiting;
     const named = (child: { id: string; name: string }) => child.id === request.target || child.name === request.target;
-    const chosen = request.target === undefined ? owed : owed.filter(named);
+    const exact = owed.find(child => child.id === request.target);
+    const chosen = request.target === undefined ? owed : exact ? [exact] : owed.filter(named);
     if (chosen.length > 1 && request.target !== undefined) throw new Error(`More than one child Work is named ${request.target}; use its id.`);
     // Messages name their sender by ID and display name, which may differ from the name asked for.
     const chosenIds = new Set(chosen.map((child) => child.id));
@@ -170,7 +171,9 @@ export class ChildMessages {
       if (!final || this.owes(message.from.id)) finish("received");
       else if (request.all === true ? chosen.every((child) => !this.owes(child.id)) : request.target === undefined || chosenIds.has(message.from.id)) finish("received");
     };
-    for (const message of arrived) take(message);
+    // Only transfer custody after validating the request. In particular, an ambiguous name
+    // or a concurrent wait must leave messages available for the ordinary step boundary.
+    for (const message of takeArrived?.() ?? []) take(message);
     const result = (): ChildWaitResult => {
       const unconfirmed = this.unconfirmed;
       return { messages, waiting: this.waiting, ended: ended!, ...(unconfirmed.length ? { unconfirmed } : {}),
