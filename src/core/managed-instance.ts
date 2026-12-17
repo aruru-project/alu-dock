@@ -1374,9 +1374,12 @@ export class ManagedInstance {
     }
   }
 
-  async setPersistent(enabled: boolean, operationId = this.createCommandId()): Promise<void> {
+  async setPersistent(enabled: boolean, operationId = this.createCommandId(), expectedRuntimeGeneration?: number): Promise<void> {
     const configuration = await this.beginConfiguration("changing persistent mode", { kind: "model-settings" });
     try {
+      if (expectedRuntimeGeneration !== undefined && expectedRuntimeGeneration !== this.runtimeGenerationValue) {
+        throw new StaleRuntimeGenerationError(expectedRuntimeGeneration, this.runtimeGenerationValue);
+      }
       await this.invokeAgent("persistent.set", { operationId, enabled });
       // The Worker response also carries the current model state. Its observation
       // precedes the response; return the same snapshot a live subscriber sees.

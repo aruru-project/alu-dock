@@ -459,8 +459,8 @@ export class DockClient {
   abortBash(instanceId:string,operationId=this.createRequestId()):Promise<BashAbortResult>{return this.request("bash.abort",{operationId,instanceId},BASH_CAPABILITY,parseBashAbortResult);}
   models(instanceId:string):Promise<ModelsResult>{return this.request("model.list",{instanceId},["models.v1","projection.completeness.v1"],parseModelsResult);}
   setModel(instanceId:string,provider:string,modelId:string,operationId=this.createRequestId()):Promise<ModelConfigurationResult>{return this.request("model.set",{operationId,instanceId,provider,modelId},"models.v1",parseModelConfigurationResult);}
-  setPersistent(instanceId: string, enabled: boolean, operationId = this.createRequestId()): Promise<{ instance: InstanceSnapshot }> {
-    return this.request("persistent.set", { operationId, instanceId, enabled }, PERSISTENT_CAPABILITY, parseStatusResult);
+  setPersistent(instanceId: string, enabled: boolean, operationId = this.createRequestId(), expectedRuntimeGeneration?: number): Promise<{ instance: InstanceSnapshot }> {
+    return this.request("persistent.set", { operationId, instanceId, enabled, expectedRuntimeGeneration }, PERSISTENT_CAPABILITY, parseStatusResult);
   }
   setThinking(instanceId:string,level:ThinkingLevel,operationId=this.createRequestId()):Promise<ThinkingConfigurationResult>{return this.request("thinking.set",{operationId,instanceId,level},"models.v1",parseThinkingConfigurationResult);}
   tools(instanceId:string):Promise<ToolsResult>{return this.request("tool.list",{instanceId},["tools.v1","projection.completeness.v1"],parseToolsResult);}

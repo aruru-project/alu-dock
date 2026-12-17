@@ -336,7 +336,7 @@ export class DockHost {
   private setPersistent(params: Extract<ControlRequest, { type: "persistent.set" }>["params"]) {
     return this.operationLedger.run(params.operationId, "persistent.set", params, async () => {
       const instance = this.registry.get(params.instanceId);
-      await instance.setPersistent(params.enabled, params.operationId);
+      await instance.setPersistent(params.enabled, params.operationId, params.expectedRuntimeGeneration);
       return { instance: instance.snapshot() };
     });
   }

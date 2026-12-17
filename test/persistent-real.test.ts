@@ -66,7 +66,9 @@ test("persistent mode follows an empty Work and the assistant across restart, no
   follower.close();
   await follower.done;
   await client.setPersistent(work.id, true);
+  const oldScreen = await client.status(work.id);
   await client.newSession(work.id);
+  await assert.rejects(client.setPersistent(work.id, true, "old-screen", oldScreen.runtimeGeneration), { code: "stale_runtime_generation" });
   assert.equal((await client.status(work.id)).executor.persistent?.enabled, false);
 
   // The assistant may change her direct child's setting, not that of another top-level Work.

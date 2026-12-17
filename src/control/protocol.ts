@@ -433,7 +433,7 @@ export type ControlRequest =
   | Request<"bash.abort", { operationId: string; instanceId: string }>
   | Request<"model.list", { instanceId: string }>
   | Request<"model.set", { operationId: string; instanceId: string; provider: string; modelId: string }>
-  | Request<"persistent.set", { operationId: string; instanceId: string; enabled: boolean }>
+  | Request<"persistent.set", { operationId: string; instanceId: string; enabled: boolean; expectedRuntimeGeneration?: number }>
   | Request<"thinking.set", { operationId: string; instanceId: string; level: ThinkingLevel }>
   | Request<"model.visibility.get", { hostId?: string }>
   | Request<"model.visibility.set", { operationId: string; hostId?: string; hidden: ModelRef[] }>
@@ -1362,7 +1362,12 @@ export function parseControlRequest(input: unknown): ControlRequest {
     case "bash.abort": exact(params, ["operationId", "instanceId"], "invalid_request"); return { ...base, type, params: { operationId: operationId(), instanceId: instanceId() } };
     case "model.list": exact(params, ["instanceId"], "invalid_request"); return { ...base, type, params: { instanceId: instanceId() } };
     case "model.set": exact(params, ["operationId", "instanceId", "provider", "modelId"], "invalid_request"); return { ...base, type, params: { operationId: operationId(), instanceId: instanceId(), provider: string(params.provider, "params.provider", MAX_MODEL_PROVIDER_CHARS, "invalid_request"), modelId: string(params.modelId, "params.modelId", MAX_MODEL_ID_CHARS, "invalid_request") } };
-    case "persistent.set": exact(params, ["operationId", "instanceId", "enabled"], "invalid_request"); return { ...base, type, params: { operationId: operationId(), instanceId: instanceId(), enabled: boolean(params.enabled, "params.enabled", "invalid_request") } };
+    case "persistent.set":
+      exact(params, ["operationId", "instanceId", "enabled", "expectedRuntimeGeneration"], "invalid_request");
+      return { ...base, type, params: {
+        operationId: operationId(), instanceId: instanceId(), enabled: boolean(params.enabled, "params.enabled", "invalid_request"),
+        ...(params.expectedRuntimeGeneration === undefined ? {} : { expectedRuntimeGeneration: positive(params.expectedRuntimeGeneration, "params.expectedRuntimeGeneration", "invalid_request") }),
+      } };
     case "thinking.set": exact(params, ["operationId", "instanceId", "level"], "invalid_request"); return { ...base, type, params: { operationId: operationId(), instanceId: instanceId(), level: enumeration(params.level, "params.level", THINKING_LEVELS, "invalid_request") } };
     case "model.visibility.get": exact(params, ["hostId"], "invalid_request"); return { ...base, type, params: { hostId: hostId() } };
     case "model.children.get": exact(params, [], "invalid_request"); return { ...base, type, params: {} };
