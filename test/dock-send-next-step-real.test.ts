@@ -110,6 +110,8 @@ test("a child that reports from inside another tool ends with a confirmed delive
   const history = (await client.history(reviewer.id)).entries;
   const result = history.find(entry => entry.source === "tool" && entry.toolName === "report");
   assert.deepEqual(result?.metadata, { source: "fixture", workResultDelivered: true });
+  const live = (await client.read(reviewer.id)).page.events.find(event => event.type === "tool.completed" && event.data.toolCallId === "outer");
+  assert.ok(live?.type === "tool.completed" && live.data.workResult === "delivered");
   assert.equal(child.requests.length, 1);
 });
 

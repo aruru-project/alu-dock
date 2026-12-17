@@ -15,6 +15,7 @@ import {
   type BuiltInToolPresentation,
   type ToolResultNotice,
 } from "../core/tool-result-presentation.js";
+import { workResultFromDetails } from "../core/work-message.js";
 import { settledNestedToolCalls, type NestedToolCallsDto } from "../core/nested-tool-calls.js";
 import { systemPromptChangeText, usageRecordText } from "../core/runtime-record-text.js";
 import type { DockEvent, HistoryEntryDto, InstanceSnapshot } from "../core/managed-instance.js";
@@ -41,6 +42,7 @@ interface ConversationEntry {
   toolCallId?: string;
   toolName?: string;
   toolState?: ToolState;
+  deliveryUnconfirmed?: boolean;
   toolSummary?: string;
   toolErrorSummary?: string;
   toolArgs?: string;
@@ -286,6 +288,7 @@ export class DockConversation implements Component {
         tool.nestedCalls = event.data.nestedCalls ?? tool.nestedCalls;
         tool.omitted = [...new Set([...tool.omitted, ...(event.data.omittedFields ?? [])])];
         const isError = event.data.isError === true;
+        tool.entry.deliveryUnconfirmed = event.data.workResult === "unconfirmed";
         tool.entry.complete = true;
         this.updateTool(tool, isError ? "failed" : "done");
         this.tools.delete(callId);
@@ -728,6 +731,7 @@ export class DockConversation implements Component {
           tool.presentation = block.presentation?.kind === toolBaseName(block.toolName) ? block.presentation : undefined;
           tool.nestedCalls = block.nestedCalls;
           tool.omitted = [...new Set([...tool.omitted, ...(block.omittedFields ?? [])])];
+          tool.entry.deliveryUnconfirmed = workResultFromDetails(source.metadata, block.isError) === "unconfirmed";
           projectToolState(tool, block.isError ? "failed" : "done");
           projectedTools.delete(block.toolCallId);
         }
@@ -828,7 +832,7 @@ export class DockConversation implements Component {
 }
 
 function toolEntryText(tool: ToolProjection, state: ToolState): string {
-  const parts = [`${tool.name} ${state}`];
+  const parts = [`${tool.name} ${tool.entry.deliveryUnconfirmed ? "delivery unconfirmed" : state}`];
   if (tool.args) parts.push(`args\n${tool.args}`);
   if (tool.omitted.length > 0) parts.push(`omitted: ${tool.omitted.join(", ")}`);
   if (tool.nestedCalls) parts.push(`calls\n${nestedCallLines(tool.nestedCalls, true).map((line) => line.text).join("\n")}`);
@@ -1025,8 +1029,9 @@ function renderCompactionSummary(text: string, width: number, expanded: boolean)
 
 function renderToolHeader(entry: ConversationEntry, width: number): string {
   const state = entry.toolState ?? (entry.complete ? "done" : "running");
-  const icon = state === "failed" ? "×" : state === "done" ? "✓" : "◆";
-  const segments = [toolStatePainter(state)(`${icon} ${entry.toolName ?? "tool"}`)];
+  const icon = state === "failed" ? "×" : entry.deliveryUnconfirmed ? "?" : state === "done" ? "✓" : "◆";
+  const name = `${icon} ${entry.toolName ?? "tool"}`;
+  const segments = [entry.deliveryUnconfirmed ? paint.warning(`${name} · delivery unconfirmed`) : toolStatePainter(state)(name)];
   if (entry.toolSummary) segments.push(paint.primary(entry.toolSummary));
   if (entry.toolErrorSummary) segments.push(paint.error(entry.toolErrorSummary));
   return truncateToWidth(segments.join(paint.faint(" · ")), Math.max(1, width - 2));
@@ -1109,7 +1114,9 @@ function nestedCallLines(nested: NestedToolCallsDto, expanded: boolean): NestedC
     let args = call.argumentsJson ?? "(arguments too large to keep)";
     if (!expanded && args.length > COLLAPSED_NESTED_CALL_ARGS) args = `${args.slice(0, COLLAPSED_NESTED_CALL_ARGS - 1)}…`;
     const duration = call.durationMs === undefined ? "" : call.durationMs < 1_000 ? `${call.durationMs}ms` : `${(call.durationMs / 1_000).toFixed(1)}s`;
-    const [icon, tone, status] = call.status === "ok" ? ["✓", "success", ""] as const
+    // A successful call to dock_send is not a delivery receipt.
+    const [icon, tone, status] = call.status === "ok" && call.toolName === "dock_send" ? ["·", "muted", ""] as const
+      : call.status === "ok" ? ["✓", "success", ""] as const
       : call.status === "error" ? ["×", "error", ""] as const
         : call.status === "running" ? ["…", "running", ""] as const
           : ["⊘", "muted", "not finished"] as const;

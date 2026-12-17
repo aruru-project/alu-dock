@@ -120,7 +120,9 @@ function nestedCallRow(call: NestedToolCall, maximumArgs: number) {
   const json = call.argumentsJson ?? NESTED_CALL_ARGS_LEFT_OUT
   const args = json.length > maximumArgs ? `${json.slice(0, maximumArgs - 1)}…` : json
   const duration = call.durationMs === undefined ? '' : call.durationMs < 1_000 ? `${call.durationMs}ms` : `${(call.durationMs / 1_000).toFixed(1)}s`
-  return { status: call.status, ...NESTED_CALL_STATUS[call.status], name: call.toolName, args, duration }
+  // The nested call returning doesn't confirm delivery. Only the outer result carries the receipt.
+  const status = call.toolName === 'dock_send' && call.status === 'ok' ? { icon: '·', label: '已返回' } : NESTED_CALL_STATUS[call.status]
+  return { status: call.status, ...status, name: call.toolName, args, duration }
 }
 
 /** Once the calling tool has ended, a call still shown as running will never finish. */
@@ -299,11 +301,13 @@ export function createLiveConversationProjector(
   // run.settled and the next run.started, items stand on their own.
   let turn: ConversationTurnItem | undefined
   let turnHasItems = false
+  let batchDelivery: 'delivered' | 'unconfirmed' | undefined
   let canWake = false
 
   function openTurn(id: string, startedAt: string | undefined, continuation: boolean) {
     turn = observe<ConversationTurnItem>({ id, kind: 'turn', turnId: id, status: 'running', ...(startedAt ? { startedAt } : {}), ...(continuation ? { continuation: true } : {}) })
     turnHasItems = false
+    batchDelivery = undefined
     items.push(turn)
   }
   /** A running segment seen without run.started turns out to be a new run after all. */
@@ -315,7 +319,7 @@ export function createLiveConversationProjector(
   }
   function settleTurn(status: ConversationTurnStatus, endedAt?: string, error?: string) {
     if (!turn) return
-    turn.status = status
+    turn.status = status === 'completed' && batchDelivery === 'unconfirmed' ? 'unconfirmed' : status
     if (endedAt) turn.endedAt = endedAt
     if (error) turn.error = error
     turn = undefined
@@ -435,6 +439,7 @@ export function createLiveConversationProjector(
           break
         }
 
+        batchDelivery = undefined
         const groupId = `live-message:${messageId}`
         const textItem = messageItems.get(`${messageId}:text`)
         if (textItem?.kind === 'assistant') {
@@ -499,8 +504,9 @@ export function createLiveConversationProjector(
           tool.outputText = safeShowImageOutput(Boolean(data.isError), publishedFile)
         }
         if (event.eventType === 'tool.completed') {
-          tool.item.status = data.isError ? 'error' : 'done'
-          tool.item.summary = data.isError ? '工具调用失败' : '工具调用完成'
+          const receipt = data.workResult
+          if (receipt === 'delivered' || (receipt === 'unconfirmed' && !batchDelivery)) batchDelivery = receipt
+          finishTool(tool.item, data.isError === true, receipt === 'unconfirmed')
         }
         renderToolDetail(tool)
         break
@@ -762,9 +768,10 @@ function deliveryOf(record: ConversationRecord) {
   if (record.source !== 'tool' || !isRecord(record.metadata)) return
   const facts = record.metadata
   if (facts.workResultDelivered === true) return 'completed'
-  if (facts.type !== 'work_message' || facts.to !== 'parent') return
-  if (!record.isError && facts.done === true) return 'completed'
-  if (facts.unconfirmed === true) return 'unconfirmed'
+  if (facts.workResultUnconfirmed === true) return 'unconfirmed'
+  if (record.isError || facts.type !== 'work_message' || facts.to !== 'parent') return
+  if (facts.done === true) return 'completed'
+  if (facts.unconfirmed === true && facts.done !== false) return 'unconfirmed'
 }
 
 /** A confirmed result anywhere in the final batch counts, regardless of sibling
@@ -994,9 +1001,7 @@ function appendBlock(block: ContentBlock, id: string, groupId: string, output: C
   } else if (block.type === 'tool_result') {
     const tool = ensureTool(tools, output, block.toolCallId, block.toolName, groupId, id)
     tool.item.name = block.toolName || tool.item.name
-    const unconfirmed = deliveryOf(record) === 'unconfirmed'
-    tool.item.status = unconfirmed ? 'unconfirmed' : block.isError ? 'error' : 'done'
-    tool.item.summary = unconfirmed ? '结果送达未确认' : block.isError ? '工具调用失败' : '工具调用完成'
+    finishTool(tool.item, block.isError, deliveryOf(record) === 'unconfirmed')
     const publishedFile = publishedFileFrom(block.publishedFile)
     tool.outputText = block.toolName === 'show_image' ? safeShowImageOutput(block.isError, publishedFile) : block.text
     const nestedCalls = nestedCallsFrom(block.nestedCalls)
@@ -1053,8 +1058,7 @@ function applyLiveContentBlock(
     if (block.toolName !== 'show_image') tool.args = block.args
   } else {
     tool.item.name = block.toolName || tool.item.name
-    tool.item.status = block.isError ? 'error' : 'done'
-    tool.item.summary = block.isError ? '工具调用失败' : '工具调用完成'
+    finishTool(tool.item, block.isError, tool.item.status === 'unconfirmed')
     const publishedFile = publishedFileFrom(block.publishedFile)
     tool.outputText = block.toolName === 'show_image' ? safeShowImageOutput(block.isError, publishedFile) : block.text
     const nestedCalls = nestedCallsFrom(block.nestedCalls)
@@ -1063,6 +1067,11 @@ function applyLiveContentBlock(
   }
   addOmitted(tool, block.omittedFields)
   renderToolDetail(tool)
+}
+
+function finishTool(item: ToolItem, failed: boolean, unconfirmed: boolean) {
+  item.status = failed ? 'error' : unconfirmed ? 'unconfirmed' : 'done'
+  item.summary = unconfirmed ? (failed ? '工具调用失败 · 结果送达未确认' : '结果送达未确认') : failed ? '工具调用失败' : '工具调用完成'
 }
 
 function ensureTool(

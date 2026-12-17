@@ -2991,7 +2991,8 @@ function parseEventData(type: keyof EventDataMap, input: unknown, field: string)
       return { toolCallId: text("toolCallId", 128), text: resultText, ...(content === undefined ? {} : { content }), ...(publishedFile === undefined ? {} : { publishedFile }), ...(presentation === undefined ? {} : { presentation }), ...(nestedCalls === undefined ? {} : { nestedCalls }) };
     }
     case "tool.completed": {
-      exact(data, ["toolCallId", "toolName", "text", "isError", "content", "publishedFile", "presentation", "nestedCalls", "omittedFields"]);
+      exact(data, ["toolCallId", "toolName", "text", "isError", "workResult", "content", "publishedFile", "presentation", "nestedCalls", "omittedFields"]);
+      const workResult = data.workResult === undefined ? undefined : enumeration(data.workResult, `${field}.workResult`, ["delivered", "unconfirmed"]);
       const toolName = text("toolName", 256);
       const isError = boolean(data.isError, "isError");
       const resultText = boundedString(data.text, `${field}.text`, MAX_TOOL_RESULT_TEXT);
@@ -2999,7 +3000,7 @@ function parseEventData(type: keyof EventDataMap, input: unknown, field: string)
       const publishedFile = data.publishedFile === undefined ? undefined : parsePublishedFileDto(data.publishedFile, `${field}.publishedFile`);
       const presentation = data.presentation === undefined ? undefined : parseToolPresentation(data.presentation, `${field}.presentation`, toolName, isError);
       const nestedCalls = data.nestedCalls === undefined ? undefined : parseNestedToolCalls(data.nestedCalls, `${field}.nestedCalls`);
-      return { toolCallId: text("toolCallId", 128), toolName, text: resultText, isError, ...(content === undefined ? {} : { content }), ...(publishedFile === undefined ? {} : { publishedFile }), ...(presentation === undefined ? {} : { presentation }), ...(nestedCalls === undefined ? {} : { nestedCalls }), omittedFields: omitted(data.omittedFields, "omittedFields") };
+      return { toolCallId: text("toolCallId", 128), toolName, text: resultText, isError, ...(workResult === undefined ? {} : { workResult }), ...(content === undefined ? {} : { content }), ...(publishedFile === undefined ? {} : { publishedFile }), ...(presentation === undefined ? {} : { presentation }), ...(nestedCalls === undefined ? {} : { nestedCalls }), omittedFields: omitted(data.omittedFields, "omittedFields") };
     }
     case "bash.started": exact(data, ["operationId", "command", "excludeFromContext"]); return { operationId: text("operationId", 128), command: boundedString(data.command, `${field}.command`, MAX_BASH_COMMAND_CHARS), excludeFromContext: boolean(data.excludeFromContext, "excludeFromContext") };
     case "bash.output": exact(data, ["operationId", "delta"]); return { operationId: text("operationId", 128), delta: boundedString(data.delta, `${field}.delta`, MAX_TEXT_CHARS) };

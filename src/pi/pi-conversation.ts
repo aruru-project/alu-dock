@@ -13,7 +13,7 @@ import { join } from "node:path";
 import type { AgentSessionEvent, SessionEntry } from "@earendil-works/pi-coding-agent";
 
 import { parseOptionalAgentErrorText } from "../control/protocol.js";
-import { workMessageInfo } from "../core/work-message.js";
+import { workMessageInfo, workResultFromDetails } from "../core/work-message.js";
 import { WORK_MESSAGE_TYPE } from "../worker/dock-tools-client.js";
 import { WORK_RECEIPT_TYPE } from "./work-message-receipts.js";
 import { AgentConversationCursorError } from "../core/agent-worker.js";
@@ -552,7 +552,9 @@ function projectAgentSessionEvent(event: AgentSessionEvent | Record<string, unkn
     const publishedFile = publishedFiles === undefined ? undefined : publishedFileFromDetails(result?.details, publishedFiles);
     const showImageError = publishedFiles === undefined ? undefined : publishedFileFailureFromDetails(result?.details, publishedFiles);
     const presentation = projectBuiltInToolPresentation(toolName, contentText, result?.details, isError);
+    const workResult = type === "tool_execution_end" ? workResultFromDetails(result?.details, isError) : undefined;
     return {
+      ...(workResult ? { workResult } : {}),
       type,
       toolCallId: safeRequiredText(source.toolCallId, 128, "unknown"),
       toolName: safeRequiredText(source.toolName, 256, "tool"),
@@ -990,6 +992,7 @@ export class PiConversationProjector {
       toolName,
       text,
       isError,
+      ...(event.workResult === "delivered" || event.workResult === "unconfirmed" ? { workResult: event.workResult } : {}),
       ...(Array.isArray(result?.content) ? { content: projectPublicToolContent(toolName, result.content, text) } : {}),
       ...(publishedFile === undefined ? {} : { publishedFile }),
       ...(result?.presentation === undefined ? {} : { presentation: result.presentation as never }),

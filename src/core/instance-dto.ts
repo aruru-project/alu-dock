@@ -119,6 +119,10 @@ export interface RecordUsageDto {
   note?: string;
 }
 
+/** A final report to the parent, including one sent from inside another tool.
+ * Separate from whether that tool succeeded or failed. */
+export type WorkResultDelivery = "delivered" | "unconfirmed";
+
 /** Authorship of one delivery. The text alone is never an identity or an authorization. */
 export interface WorkMessageInfo {
   kind: "task" | "message" | "progress" | "result" | "stopped";
@@ -305,7 +309,7 @@ export interface EventDataMap {
   "tool.args_updated": { toolCallId: string; args: JsonObject; omittedFields?: string[] };
   /** `nestedCalls`, when present, is the whole current list of calls this tool has made. */
   "tool.output_updated": { toolCallId: string; text: string; content?: ContentBlockDto[]; publishedFile?: PublishedFileDto; presentation?: BuiltInToolPresentation; nestedCalls?: NestedToolCallsDto };
-  "tool.completed": { toolCallId: string; toolName: string; text: string; isError: boolean; content?: ContentBlockDto[]; publishedFile?: PublishedFileDto; presentation?: BuiltInToolPresentation; nestedCalls?: NestedToolCallsDto; omittedFields?: string[] };
+  "tool.completed": { toolCallId: string; toolName: string; text: string; isError: boolean; workResult?: WorkResultDelivery; content?: ContentBlockDto[]; publishedFile?: PublishedFileDto; presentation?: BuiltInToolPresentation; nestedCalls?: NestedToolCallsDto; omittedFields?: string[] };
   /** A user shell command (Pi `!` / `!!`) started in the Work's directory; operationId is the execution identity. */
   "bash.started": { operationId: string; command: string; excludeFromContext: boolean };
   "bash.output": { operationId: string; delta: string };

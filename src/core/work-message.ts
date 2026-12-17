@@ -1,6 +1,18 @@
 import type { WorkMessageSender } from "./dock-tools.js";
 import { MAX_INSTANCE_DISPLAY_NAME_CHARS } from "./instance-display-name.js";
-import { MAX_INSTANCE_ID_CHARS, type WorkMessageInfo } from "./instance-dto.js";
+import { MAX_INSTANCE_ID_CHARS, type WorkMessageInfo, type WorkResultDelivery } from "./instance-dto.js";
+
+/** Nested reports survive even if the calling script subsequently fails. */
+export function workResultFromDetails(details: unknown, isError: boolean): WorkResultDelivery | undefined {
+  if (!details || typeof details !== "object") return undefined;
+  const facts = details as Record<string, unknown>;
+  if (facts.workResultDelivered === true) return "delivered";
+  if (facts.workResultUnconfirmed === true) return "unconfirmed";
+  if (isError || facts.type !== "work_message" || facts.to !== "parent") return undefined;
+  if (facts.done === true) return "delivered";
+  if (facts.unconfirmed === true && facts.done !== false) return "unconfirmed";
+  return undefined;
+}
 
 /** Read only attribution, never the private session receipt or display text beside it.
  * Shared by live messages, saved conversations and the resident's memory service. */

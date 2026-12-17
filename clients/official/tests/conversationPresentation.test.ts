@@ -424,6 +424,7 @@ test('其他 Work 唤醒对话，实时、重连和历史显示同一个来源�
   assert.equal(turnEndedBy({ type: 'work_message', to: 'parent', done: true })?.status, 'completed', '交了最终结果的一轮是完成的')
   assert.equal(turnEndedBy({ type: 'work_message', to: 'parent', unconfirmed: true })?.status, 'unconfirmed', '断线后没有收到确认的结果单独标明')
   assert.equal(turnEndedBy({ type: 'work_message', to: 'parent' })?.status, 'interrupted', '只发了中途消息就停住的一轮仍是未完成')
+  assert.equal(turnEndedBy({ type: 'work_message', to: 'parent', done: false, unconfirmed: true })?.status, 'interrupted', '中途消息丢失确认也不是最终交付')
 }
 
 test('子 Work 在同一批工具里先交付再读取，重开对话仍是已完成；新一批另算', () => {
@@ -443,6 +444,30 @@ test('子 Work 在同一批工具里先交付再读取，重开对话仍是已�
   assert.equal(status([...direct, record('next', 'assistant', [
     { type: 'tool_call', toolCallId: 'more', toolName: 'read', args: {} },
   ], { stopReason: 'toolUse' })]), 'interrupted')
+})
+
+// A SubHost lost Main's acknowledgement after the parent had received the result.
+// The successful run settlement hid the loss, and the next assignment joined the old turn.
+test('子 Work 交付未获确认，实时和重开都标明这一轮，下一次派活单独显示', () => {
+  const live = createLiveConversationProjector({ instance: { execution: 'idle' } } as ConversationBootstrap)
+  live.apply(toolEvent(1, 'run.started', {}))
+  live.apply(toolEvent(2, 'tool.completed', { toolName: 'dock_send', toolCallId: 'send', isError: false, workResult: 'unconfirmed' }))
+  live.apply(toolEvent(3, 'run.settled', { result: 'succeeded' }))
+  live.apply(toolEvent(4, 'run.started', {}))
+  live.apply(toolEvent(5, 'message.completed', { role: 'assistant', content: [{ type: 'text', text: '另一个结论' }] }))
+  live.apply(toolEvent(6, 'run.settled', { result: 'succeeded' }))
+
+  const reopened = projectRecordGroups([
+    wake('parent', '请核对', 0),
+    record('task', 'assistant', [{ type: 'tool_call', toolCallId: 'send', toolName: 'report', args: {} }], { stopReason: 'toolUse' }),
+    record('sent', 'tool', [{ type: 'tool_result', toolCallId: 'send', toolName: 'report', text: 'ok', isError: false }], { metadata: { workResultUnconfirmed: true } }),
+    wake('followup', '再检查一件事', 4),
+    said('reply', 'assistant', '另一个结论', 5, { stopReason: 'stop' }),
+  ])
+  for (const items of [live.snapshot(), reopened]) {
+    assert.deepEqual(items.filter(item => item.kind === 'turn').map(item => item.status), ['unconfirmed', 'completed'])
+    assert.equal(items.find(item => item.kind === 'tool')?.status, 'unconfirmed')
+  }
 })
 
 console.log('conversation presentation tests passed')

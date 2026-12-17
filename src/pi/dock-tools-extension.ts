@@ -1,3 +1,4 @@
+import type { WorkResultDelivery } from "../core/instance-dto.js";
 import type { WorkRecovery, WorkProgress } from "../core/work-progress.js";
 import type { WorkMessageReceipts } from "./work-message-receipts.js";
 import { randomUUID } from "node:crypto";
@@ -200,7 +201,7 @@ export class DockToolsBridge {
   readonly children = new ChildMessages();
   /** Only the outermost call has a tool result in the session. */
   private readonly outerCalls = new Map<string, string>();
-  private readonly nestedDeliveries = new Set<string>();
+  private readonly nestedDeliveries = new Map<string, WorkResultDelivery>();
   readonly toolNames: readonly string[];
 
   /** `role` is set for a child Work; a top-level Work has none. */
@@ -364,9 +365,13 @@ export class DockToolsBridge {
   /** A nested call's own result isn't stored. Record the delivery on its outer tool, so
    * reopening shows the real end of this assignment even if the script went on to fail. */
   nestedDelivery(callId: string, details: unknown) {
-    if (!this.nestedDeliveries.has(callId)) return undefined;
+    const delivery = this.nestedDeliveries.get(callId);
+    if (!delivery) return undefined;
     const original = details && typeof details === "object" && !Array.isArray(details) ? details : { value: details };
-    return { details: { ...original, workResultDelivered: true } };
+    // The receipt belongs to Dock. Keep it ahead of potentially large script details.
+    const { workResultDelivered: _delivered, workResultUnconfirmed: _unconfirmed, ...rest } = original as Record<string, unknown>;
+    const marker = delivery === "delivered" ? "workResultDelivered" : "workResultUnconfirmed";
+    return { details: { [marker]: true, ...rest } };
   }
 
   /** An idle Work takes waiting messages now; a busy one takes them before its next request. */
@@ -455,7 +460,9 @@ export class DockToolsBridge {
       this.owed?.finalReport(request.readThrough ?? Number.MAX_SAFE_INTEGER, result.done === true);
       this.endAfterReport = true;
       const outer = toolCallId === undefined ? undefined : this.outerCalls.get(toolCallId);
-      if (outer && result.done) this.nestedDeliveries.add(outer);
+      if (outer && this.nestedDeliveries.get(outer) !== "delivered") {
+        this.nestedDeliveries.set(outer, result.done ? "delivered" : "unconfirmed");
+      }
       this.port.wake?.();
     }
     return result;
@@ -622,13 +629,18 @@ function registerReport(pi: ExtensionAPI, bridge: DockToolsBridge, role: ChildRo
       if (params.target === undefined && params.done === undefined) {
         throw new Error("Set done when you message the Work that created you: true for your final result, false for something it should know or answer now.");
       }
-      const result = piToolResult(dockToolOutput(await bridge.invoke({
+      const receipt = await bridge.invoke({
         type: "send", operationId: randomUUID(), message: params.message,
         ...(params.target === undefined ? {} : { target: params.target }),
         ...(params.done === undefined ? {} : { done: params.done }),
         // A parent message newer than these crossed this result and is still owed.
         ...(params.target === undefined && params.done === true ? { readThrough: bridge.parentMessagesRead } : {}),
-      }, toolCallId)));
+      }, toolCallId);
+      const result = piToolResult(dockToolOutput(receipt));
+      // A missing acknowledgement carries no done flag. Distinguish progress from a final report.
+      if (params.done === false && receipt.type === "work_message" && receipt.to === "parent" && receipt.unconfirmed) {
+        return { ...result, details: { ...receipt, done: false } };
+      }
       // A final result ends the turn: nothing the model would write after it reaches the parent.
       return params.done === true ? { ...result, terminate: true } : result;
     },
