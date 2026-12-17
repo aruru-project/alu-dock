@@ -8,7 +8,10 @@ export function isResidentAssistant(work: Pick<Work, 'executor'> | null | undefi
 export function thinkingLabel(work?: Work | null): string {
   if (work?.lifecycle !== 'active') return '—'
   const { persistent, thinkingLevel } = work.executor
-  return persistent?.enabled && persistent.overridesThinking ? '持续模式' : thinkingLevel || '—'
+  if (persistent?.enabled && persistent.overridesThinking) {
+    return `${isResidentAssistant(work) ? '普通' : '压缩'} ${thinkingLevel || '—'}`
+  }
+  return thinkingLevel || '—'
 }
 
 const clock = new Intl.DateTimeFormat('zh-CN', { hour: '2-digit', minute: '2-digit', hour12: false })

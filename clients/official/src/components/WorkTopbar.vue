@@ -39,19 +39,22 @@ const modelLabel = computed(() => {
   return model ? `${model.provider}/${model.id}` : '—'
 })
 const mode = computed(() => selected.value?.lifecycle === 'active' ? selected.value.executor.persistent : undefined)
+const overridesThinking = computed(() => mode.value?.enabled && mode.value.overridesThinking)
 const modeHint = computed(() => {
   if (!mode.value?.enabled) return ''
-  if (!observation.connected) return '上次状态'
+  if (!observation.connected) return '上次已开启'
   if (mode.value.waitingUntil) return `等待至 ${persistentTime(mode.value.waitingUntil, true)}`
   if (mode.value.deadline) return `预算至 ${persistentTime(mode.value.deadline, true)}`
-  return mode.value.overridesThinking ? '' : '持续模式'
+  return '持续已开启'
 })
-const thinkingTitle = computed(() => {
-  if (!mode.value) return '设置 Thinking'
-  if (!observation.connected) return '尚未同步，显示上次的思考设置'
-  if (!mode.value.enabled) return '设置 Thinking 或开启持续模式'
-  return ['持续模式已开启', mode.value.waitingUntil && `等待至 ${persistentTime(mode.value.waitingUntil)}`,
-    mode.value.deadline && `本轮预算至 ${persistentTime(mode.value.deadline)}`].filter(Boolean).join(' · ')
+const optionsLabel = computed(() => {
+  if (!mode.value) return '速度'
+  return panel.speedAvailable ? '速度 / 持续' : '持续模式'
+})
+const optionsTitle = computed(() => {
+  if (!mode.value) return '设置模型速度'
+  const action = panel.speedAvailable ? '设置模型速度与持续模式' : '设置持续模式'
+  return `${action} · ${modeHint.value || (observation.connected ? '持续已关闭' : '上次已关闭')}`
 })
 const contextPercent = computed(() => selected.value?.metrics?.context?.percent)
 const cacheHitRate = computed(() => formatCacheHitRate(selected.value?.metrics?.tokens))
@@ -75,21 +78,20 @@ const cacheHitRate = computed(() => formatCacheHitRate(selected.value?.metrics?.
 
     <div v-if="!app.needsPairing" class="alu-navbar-right">
       <div class="alu-nav-model-controls">
-        <button class="alu-nav-selector alu-nav-selector-model" :disabled="!selected || selected.lifecycle !== 'active'" @click="openControlCenter('models')">
+        <button class="alu-nav-selector alu-nav-selector-model" :aria-label="`选择模型，当前 ${modelLabel}`" :disabled="!selected || selected.lifecycle !== 'active'" @click="openControlCenter('models')">
           <span class="alu-nav-selector-icon">◉</span>
-          <span class="alu-nav-selector-label">model:</span>
-          <span class="alu-nav-selector-value" :title="modelLabel"><span v-if="selected?.executor.model" class="alu-nav-model-provider">{{ selected.executor.model.provider }}/</span>{{ selected?.executor.model?.id || '—' }}</span>
+          <span class="alu-nav-selector-value" :title="modelLabel">{{ selected?.executor.model?.id || '—' }}<small v-if="selected?.executor.model">{{ selected.executor.model.provider }}</small></span>
           <span class="alu-nav-selector-arrow">▾</span>
         </button>
-        <button class="alu-nav-selector alu-nav-selector-thinking" :title="thinkingTitle" :disabled="!selected || selected.lifecycle !== 'active'" @click="openControlCenter('thinking')">
-          <InfinityIcon v-if="mode?.enabled" :size="15" class="persistent-icon" aria-label="持续模式已开启" />
-          <span v-else class="alu-nav-selector-icon">⌁</span>
-          <span class="alu-nav-selector-label">{{ mode && !mode.enabled ? '思考 / 持续' : 'thinking:' }}</span>
-          <span class="alu-nav-selector-value">{{ thinkingLabel(selected) }}<small v-if="modeHint">{{ modeHint }}</small></span>
+        <button class="alu-nav-selector alu-nav-selector-thinking" :title="overridesThinking && !resident ? '设置内置压缩和普通对话的思考档位' : '设置普通思考档位'" :disabled="!selected || selected.lifecycle !== 'active'" @click="openControlCenter('thinking')">
+          <span class="alu-nav-selector-icon">⌁</span>
+          <span v-if="!overridesThinking" class="alu-nav-selector-label">thinking:</span>
+          <span class="alu-nav-selector-value">{{ thinkingLabel(selected) }}</span>
           <span class="alu-nav-selector-arrow">▾</span>
         </button>
-        <button v-if="panel.speedAvailable" class="alu-nav-selector alu-nav-selector-speed" aria-label="设置模型速度" :disabled="!selected || selected.lifecycle !== 'active'" @click="openControlCenter('speed')">
-          <span class="alu-nav-selector-value">速度</span>
+        <button v-if="mode || panel.speedAvailable" class="alu-nav-selector alu-nav-selector-speed" :aria-label="optionsTitle" :title="optionsTitle" @click="openControlCenter('speed')">
+          <InfinityIcon v-if="mode?.enabled" :size="15" class="persistent-icon" aria-hidden="true" />
+          <span class="alu-nav-selector-value">{{ optionsLabel }}<small v-if="modeHint">{{ modeHint }}</small></span>
           <span class="alu-nav-selector-arrow">▾</span>
         </button>
       </div>
@@ -290,7 +292,7 @@ const cacheHitRate = computed(() => formatCacheHitRate(selected.value?.metrics?.
   color: var(--alu-highlight);
 }
 .persistent-icon { color: var(--alu-accent); }
-.alu-nav-selector-value small { display: block; color: var(--alu-text-muted); font-size: var(--alu-micro-size); }
+.alu-nav-selector-value small { display: block; overflow: hidden; text-overflow: ellipsis; color: var(--alu-text-muted); font-size: var(--alu-micro-size); }
 .alu-nav-selector-arrow {
   color: var(--alu-text-muted);
   font-size: var(--alu-meta-size);
@@ -401,12 +403,13 @@ const cacheHitRate = computed(() => formatCacheHitRate(selected.value?.metrics?.
        模型值与统计胶囊收紧；更窄档位继续收敛。 */
   .alu-nav-selector { min-width: 0; padding: 5px 8px 5px 7px; gap: 4px; font-size: var(--alu-meta-size); }
   .alu-nav-selector-label { display: none; }
-  .alu-nav-selector-value { max-width: 74px; overflow: hidden; font-size: var(--alu-meta-size); text-overflow: ellipsis; white-space: nowrap; }
+  .alu-nav-selector-value { min-width: 0; overflow: hidden; font-size: var(--alu-meta-size); text-overflow: ellipsis; white-space: nowrap; }
+  .alu-nav-selector-model .alu-nav-selector-value { max-width: clamp(14ch, 13vw, 22ch); }
   .alu-nav-selector-arrow { font-size: var(--alu-micro-size); }
   .alu-nav-stats { display: inline-flex; gap: 4px; margin-left: 0; }
   .alu-nav-stat-pill { padding: 4px 6px; font-size: var(--alu-meta-size); }
 }
-/* Keep the Work name visible when Thinking shows a time and the speed selector is present. */
+/* Keep the Work name visible next to the current model, thinking and wait time. */
 @media (max-width: 1599px) {
   .alu-nav-workspace, .alu-nav-sep { display: none; }
 }
@@ -415,6 +418,10 @@ const cacheHitRate = computed(() => formatCacheHitRate(selected.value?.metrics?.
 }
 @media (max-width: 1000px) {
   .alu-nav-stat-tokens, .alu-nav-dock-tools-label { display: none; }
+}
+@media (min-width: 841px) and (max-width: 1080px) {
+  .alu-nav-selector-icon, .alu-nav-selector-arrow, .alu-nav-dock-tools-label, .alu-nav-dock-tools-chevron { display: none; }
+  .alu-nav-stat-pill { padding-inline: 3px; }
 }
 @media (max-width: 840px) {
   /* 手机上 Dock Tools 是和文件、菜单同尺寸的方块图标按钮：扮手颜色 + 角标表示开关，
@@ -486,7 +493,6 @@ const cacheHitRate = computed(() => formatCacheHitRate(selected.value?.metrics?.
   .alu-nav-model-controls .alu-nav-selector:hover { box-shadow: none; }
   .alu-nav-model-controls .alu-nav-selector-value { max-width: none; font-size: var(--alu-ui-size); text-align: left; }
   .alu-nav-selector-model { flex: 1 1 0; min-width: 0; }
-  .alu-nav-model-provider { color: var(--alu-text-dim); font-weight: 500; }
   .alu-nav-selector-thinking, .alu-nav-selector-speed { flex: 0 0 auto; border-left: 1px solid var(--alu-border-light); }
   .alu-nav-stats {
     grid-area: stats;
@@ -509,8 +515,13 @@ const cacheHitRate = computed(() => formatCacheHitRate(selected.value?.metrics?.
     border-radius: 9px;
   }
 }
+@media (max-width: 430px) {
+  .alu-nav-model-controls .alu-nav-selector { padding: 0 6px; gap: 4px; }
+  .alu-nav-selector-icon { display: none; }
+}
 @media (max-width: 360px) {
-  .alu-nav-model-controls .alu-nav-selector { padding: 0 7px; gap: 4px; }
+  .alu-nav-selector-arrow { display: none; }
+  .alu-nav-model-controls .alu-nav-selector-value { font-size: var(--alu-meta-size); }
 }
 @media (max-width: 640px) {
   .alu-nav-session { font-size: 13px; }
@@ -527,7 +538,7 @@ const cacheHitRate = computed(() => formatCacheHitRate(selected.value?.metrics?.
     font-size: var(--alu-control-size);
   }
   .alu-nav-selector-speed { min-width: 0; }
-  .alu-nav-selector-model { max-width: 18vw; }
+  .alu-nav-selector-model { max-width: 15vw; }
   .alu-nav-selector-value { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
   .alu-nav-selector-label,
   .alu-nav-stat-pill {

@@ -165,7 +165,7 @@ const pendingChange = computed(() => {
   const [kind, ...rest] = pending.value.split(':')
   const target = rest.join(':')
   if (kind === 'model') return `正在切换 Model 到 ${target}…`
-  if (kind === 'thinking') return `正在把${thinkingOverridden.value ? '普通模式偏好' : ' Thinking '}改为 ${target}…`
+  if (kind === 'thinking') return `正在把思考档位改为 ${target}…`
   if (kind === 'tool') return `正在更新工具 ${target}…`
   if (kind === 'setting') {
     const setting = settings.value?.settings.find((item) => item.key === target)
@@ -787,12 +787,13 @@ function isCurrentModel(model: ModelInfo) {
       @close="$emit('close')"
     />
 
-    <template v-else-if="section === 'speed' || (section === 'settings' && selectedSettingKey === 'modelSpeed')">
+    <section v-else-if="section === 'speed' || (section === 'settings' && selectedSettingKey === 'modelSpeed')" class="model-options" :key="panel.workTarget">
+      <WorkPersistent v-if="work.executor.persistent" :work="work" />
       <div v-if="speedError" class="alu-dialog-error">{{ speedError }}<button type="button" @click="panel.refreshSpeed()">重试</button></div>
       <div v-if="speedLoading" class="alu-dialog-loading" role="status"><span class="alu-agent-activity-spinner" />正在读取模型速度…</div>
-      <ModelSpeedSetting v-if="speedSetting" :key="panel.workTarget" :setting="speedSetting" :child="!!work.parentId" :pending="speedPending" @save="saveSpeed" />
-      <p v-else-if="!speedLoading && !speedError" class="alu-project-status-note">这台 Dock 尚未提供模型速度设置。聊天和模型选择照常可用。</p>
-    </template>
+      <ModelSpeedSetting v-if="speedSetting" v-show="panel.speedAvailable || !work.executor.persistent" :setting="speedSetting" :child="!!work.parentId" :pending="speedPending" @save="saveSpeed" />
+      <p v-else-if="!work.executor.persistent && !speedLoading && !speedError" class="alu-project-status-note">这台 Dock 尚未提供模型速度设置。聊天和模型选择照常可用。</p>
+    </section>
 
     <section v-else-if="section === 'models'" class="alu-select-panel">
       <p v-if="work.compacting" class="alu-dialog-status">上下文正在压缩。更改 Model 或 Thinking 仅用于后续调用，不会取消或重跑本次压缩。</p>
@@ -807,14 +808,14 @@ function isCurrentModel(model: ModelInfo) {
     </section>
 
     <section v-else-if="section === 'thinking'" ref="thinkingPanel" class="ui-dialog-options" tabindex="-1" @keydown="handleOptionKeydown($event, models?.availableThinkingLevels ?? [], chooseThinking)">
-      <WorkPersistent :key="panel.workTarget" :work="work" />
+      <p v-if="thinkingOverridden" class="alu-dialog-status">主对话使用持续模式。{{ residentAssistant ? '关闭后使用以下思考档位。' : '以下档位用于内置压缩，关闭持续模式后也用于普通对话。' }}</p>
       <p v-if="work.compacting" class="alu-dialog-status">上下文正在压缩。更改 Model 或 Thinking 仅用于后续调用，不会取消或重跑本次压缩。</p>
       <p v-if="loading.has(section)" class="alu-dialog-pending" role="status">正在读取思考档位…</p>
       <button v-for="(level, index) in models?.availableThinkingLevels ?? []" :key="level" :id="`cc-opt-${index}`" class="ui-dialog-option" :class="{ 'is-current': work.executor.thinkingLevel === level, 'is-cursor': optionCursor === index }" :disabled="!!pending" @click="chooseThinking(level)">
         <span class="ui-dialog-option-marker">{{ work.executor.thinkingLevel === level ? '●' : '•' }}</span>
         <span class="ui-dialog-option-content"><span class="ui-dialog-option-top">
           <span class="ui-dialog-option-label">{{ level }}</span>
-          <span v-if="work.executor.thinkingLevel === level" class="ui-dialog-option-badge">{{ thinkingOverridden ? '普通模式偏好' : 'CURRENT' }}</span>
+          <span v-if="work.executor.thinkingLevel === level" class="ui-dialog-option-badge">{{ thinkingOverridden ? residentAssistant ? '普通模式' : '压缩与普通对话' : 'CURRENT' }}</span>
         </span></span>
       </button>
     </section>
@@ -900,6 +901,9 @@ function isCurrentModel(model: ModelInfo) {
 </template>
 
 <style scoped>
+.model-options { min-height: 0; overflow-y: auto; overscroll-behavior: contain; }
+.model-options .persistent { padding: 6px 16px 14px; }
+.model-options .persistent + .model-speed-setting { border-top: 1px solid var(--alu-border); }
 .alu-project-status { display: grid; gap: 10px; padding: 14px; }
 .alu-project-status-identity {
   display: grid;
