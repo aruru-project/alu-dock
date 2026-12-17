@@ -114,6 +114,7 @@ function fitDiagnostic(item: DiagnosticDto): DiagnosticDto {
   return item.message.length <= MAX_MESSAGE ? item : { ...item, message: `${item.message.slice(0, MAX_MESSAGE - 1)}…` };
 }
 
+const MODEL_UNAVAILABLE = "上次使用的模型暂时不可用，对话和记忆都还在。请在模型列表里重新选择，或恢复原模型后再 Reload。";
 const NO_OTHER_SESSION = "常驻助手的对话是一条连续的线，不另开会话、不切换或分叉。你可以直接继续说；要载入刚改过的人设和记忆，请用 Reload，重启也会保留这段对话。";
 
 /** The resident keeps one conversation and loads only the assistant's enabled extensions. */
@@ -386,11 +387,14 @@ class AssistantAgent implements WorkerAgent {
     }
     // Nothing of hers is on its way to Main when the Host starts counting from the reloaded conversation.
     await this.recorder.sync();
-    await this.engine.reload();
     await this.models.refresh({ allowNetwork: false });
     const previous = this.model;
-    if (previous) this.model = this.models.getModel(previous.provider, previous.id) ?? previous;
+    const selected = previous ?? this.conversationChoice().model;
+    this.model = selected ? this.availableModel(selected) : undefined;
+    if (this.model) this.thinkingLevel = clampThinkingLevel(this.model, this.thinkingLevel);
     await this.engine.modelSelected(previous);
+    // Reload can rewrite a handoff. Check access before that request, too.
+    await this.engine.reload();
     await this.loadExtensions("reload");
     this.refreshSkills();
     const sessionFile = this.session.getSessionFile();
@@ -401,6 +405,7 @@ class AssistantAgent implements WorkerAgent {
       ...(name === undefined ? {} : { name }),
     });
     this.showStatus();
+    if (previous && !this.model) this.tell(MODEL_UNAVAILABLE, "warning", operationId);
     return { cancelled: false };
   }
 
@@ -787,21 +792,34 @@ class AssistantAgent implements WorkerAgent {
 
   // ---- Model ----------------------------------------------------------------------------------
 
-  /** The model a conversation already chose, else the one chosen when the Work was created, else Pi's default. */
-  async chooseStartingModel(chosen: unknown, fresh: boolean, persistent: boolean): Promise<void> {
-    const recorded = this.session.buildSessionContext();
-    const starting = await resolvePiStartingModel(chosen, this.models, this.session);
+  private conversationChoice() {
+    const { model, thinkingLevel } = this.session.buildSessionContext();
     // An old request can finish after model.set. Its provider is history, not a newer choice.
-    const selected = this.session.getBranch().findLast((entry) => entry.type === "model_change") ?? recorded.model;
-    const fromSession = selected === null ? undefined : this.models.getModel(selected.provider, selected.modelId);
-    const provider = this.settings.getDefaultProvider(), modelId = this.settings.getDefaultModel();
-    const fromSettings = provider === undefined || modelId === undefined ? undefined : this.models.getModel(provider, modelId);
-    this.model = starting ?? fromSession ?? fromSettings ?? (await this.models.getAvailable())[0];
+    const selected = this.session.getBranch().findLast(entry => entry.type === "model_change") ?? model;
+    return { thinkingLevel, model: selected && { provider: selected.provider, id: selected.modelId } };
+  }
+
+  /** Creation and Reload refresh this list, including which accounts are signed in. */
+  private availableModel(selected: Pick<Model<Api>, "provider" | "id">) {
+    return this.models.getAvailableSnapshot().find(model => model.provider === selected.provider && model.id === selected.id);
+  }
+
+  async chooseStartingModel(chosen: unknown, fresh: boolean, persistent: boolean): Promise<void> {
+    const recorded = this.conversationChoice();
+    if (recorded.model) {
+      // A resident can open without a model. Never send her conversation to a different
+      // account just because the one she used is missing from today's list.
+      this.model = this.availableModel(recorded.model);
+    } else {
+      const provider = this.settings.getDefaultProvider(), modelId = this.settings.getDefaultModel();
+      const fromSettings = provider === undefined || modelId === undefined ? undefined : this.models.getModel(provider, modelId);
+      this.model = await resolvePiStartingModel(chosen, this.models) ?? fromSettings ?? (await this.models.getAvailable())[0];
+    }
     const level = (THINKING_LEVELS as readonly string[]).includes(recorded.thinkingLevel) && !fresh
       ? recorded.thinkingLevel as ThinkingLevel
       : this.settings.getDefaultThinkingLevel() as ThinkingLevel | undefined ?? "off";
     this.thinkingLevel = this.model === undefined ? level : clampThinkingLevel(this.model, level) as ThinkingLevel;
-    if (this.model === undefined) this.diagnostics.push("助手还没有可用的模型。请在这个 Work 的模型列表里选一个。");
+    if (this.model === undefined) this.diagnostics.push(recorded.model ? MODEL_UNAVAILABLE : "助手还没有可用的模型。请在这个 Work 的模型列表里选一个。");
     else if (fresh) {
       // A new conversation records what it starts with, so opening it again keeps the choice.
       this.session.appendModelChange(this.model.provider, this.model.id);

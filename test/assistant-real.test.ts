@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdir, rename, rmdir, writeFile } from "node:fs/promises";
+import { mkdir, readFile, rename, rmdir, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import test from "node:test";
 
@@ -98,6 +98,55 @@ test("a Work opened as the assistant is her: it loads her persona and notes, ans
   assert.ok(systemPrompt(dog.body).includes("狗叫豆包"), "A continued Work loads her again, as she is now");
   assert.ok(JSON.stringify(dog.body.messages).includes("团子呀，这都忘了？"), "A continued Work has its conversation back");
   dog.text("豆包。");
+  await settled(client, alu.id);
+});
+
+// Review: Reload kept a model that had lost access, then the same model's disappearance
+// stopped Main from opening the assistant. A different account must not get the conversation by default.
+test("when her model goes away, the assistant keeps the conversation open and waits for the owner's choice", { timeout: 60_000 }, async context => {
+  const team = await startNativeTeam(context, ["spare", "chosen"], { prefix: "alu-assistant-model-", assistant: true, modelService: true });
+  const { spare, chosen } = team.providers;
+  let client = await team.startHost();
+  const alu = await team.assistantWork();
+  assert.equal(alu.executor.model?.provider, "spare");
+  await client.setModel(alu.id, "chosen", "fixture");
+  await client.addAssistantMemory({ topic: "owner", text: "主人养了一只三花猫。", resident: true });
+  await client.prompt(alu.id, "它叫桂圆。");
+  (await chosen.request(0)).text("记住桂圆了。");
+  await settled(client, alu.id);
+
+  const path = join(team.agentDir, "models.json"), original = await readFile(path, "utf8");
+  const config = JSON.parse(original);
+  delete config.providers.chosen.apiKey;
+  await writeFile(path, JSON.stringify(config));
+  assert.equal((await client.reloadSession(alu.id)).instance.executor.model, undefined);
+  assert.deepEqual((await client.models(alu.id)).models.map(model => model.provider), ["spare"]);
+  await writeFile(path, original);
+  assert.equal((await client.reloadSession(alu.id)).instance.executor.model?.provider, "chosen");
+  await writeFile(path, JSON.stringify({ providers: {} }));
+  assert.equal((await client.reloadSession(alu.id)).instance.executor.model, undefined);
+  assert.deepEqual((await client.models(alu.id)).models, []);
+
+  client.closeActiveConnections();
+  await team.host!.stop();
+  delete config.providers.chosen;
+  await writeFile(path, JSON.stringify(config));
+  client = await team.startHost();
+  const reopened = await team.assistantWork();
+  assert.equal(reopened.executor.piSessionId, alu.executor.piSessionId);
+  assert.equal(reopened.executor.model, undefined);
+  assert.ok((await client.history(alu.id)).entries.some(entry => JSON.stringify(entry.content).includes("记住桂圆了。")));
+  await assert.rejects(client.prompt(alu.id, "先不换账号。"));
+  assert.equal(spare.requests.length, 0, "The other account must not receive anything before it is selected");
+  assert.deepEqual((await client.models(alu.id)).models.map(model => model.provider), ["spare"]);
+  await client.setModel(alu.id, "spare", "fixture");
+  await assert.rejects(client.setPersistent(alu.id, true), { code: "persistent_unsupported" });
+  await client.prompt(alu.id, "我养了什么？");
+  const continued = await spare.request(0);
+  assert.ok(systemPrompt(continued.body).includes("主人养了一只三花猫。"));
+  assert.match(JSON.stringify(continued.body.messages), /记住桂圆了。/u);
+  assert.doesNotMatch(JSON.stringify(continued.body.messages), /先不换账号。/u, "A rejected prompt must not be sent later to the new account");
+  continued.text("一只叫桂圆的三花猫。");
   await settled(client, alu.id);
 });
 
