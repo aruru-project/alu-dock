@@ -13,6 +13,9 @@ import { join } from "node:path";
 import type { AgentSessionEvent, SessionEntry } from "@earendil-works/pi-coding-agent";
 
 import { parseOptionalAgentErrorText } from "../control/protocol.js";
+import { workMessageInfo } from "../core/work-message.js";
+import { WORK_MESSAGE_TYPE } from "../worker/dock-tools-client.js";
+import { WORK_RECEIPT_TYPE } from "./work-message-receipts.js";
 import { AgentConversationCursorError } from "../core/agent-worker.js";
 import type {
   AgentConversationContentChunk,
@@ -47,6 +50,7 @@ import {
   type RecordUsageDto,
   type SystemPromptBlockDto,
   type SystemPromptChangeDto,
+  type WorkMessageInfo,
 } from "../core/instance-dto.js";
 import { projectJsonObject, type JsonValue } from "../core/json-value.js";
 import { isPortableAbsoluteLocalPath } from "../core/local-path.js";
@@ -569,10 +573,17 @@ function projectAgentSessionEvent(event: AgentSessionEvent | Record<string, unkn
   return source as AgentEvent;
 }
 
+/** Saved files can contain older mail with a relationship only. Keep its label; never infer an ID from text. */
+function workMessageFields(customType: unknown, details: unknown): { workMessage?: WorkMessageInfo } {
+  const info = customType === WORK_MESSAGE_TYPE ? workMessageInfo(details) : undefined;
+  return info ? { workMessage: info } : {};
+}
+
 function projectRuntimeMessage(message: Record<string, unknown>, publishedFiles?: TransientFileRegistry): Record<string, unknown> {
   const role = safeRequiredText(message.role, 64, "system");
   const projected: Record<string, unknown> = {
     role,
+    ...(role === "custom" ? { display: message.display, ...workMessageFields(message.customType, message.details) } : {}),
     content: role === "toolResult" ? projectPrivateToolContent(message.content, publishedFiles) : projectPrivateContent(message.content, publishedFiles, role === "user"),
   };
   const stopReason = safeOptionalText(message.stopReason, 128);
@@ -865,7 +876,7 @@ export class PiConversationProjector {
   private projectMessageEnd(event: AgentEvent): AgentEvent[] {
     const message = isRecord(event.message) ? event.message : undefined;
     // Pi 0.99 records system prompt and tool changes as system messages; they are not conversation.
-    if (!message || message.role === "system") return [];
+    if (!message || message.role === "system" || (message.role === "custom" && message.display === false)) return [];
     const role = typeof message.role === "string" ? message.role : "system";
     if (role === "toolResult") {
       const toolCallId = safeRequiredText(message.toolCallId, 128, "unknown");
@@ -894,6 +905,7 @@ export class PiConversationProjector {
     const projected = this.frame({ type: "message.completed", data: {
       messageId,
       role: dockRole,
+      ...(role === "custom" && message.workMessage ? { workMessage: message.workMessage as WorkMessageInfo } : {}),
       content: userProjection?.content ?? projectDockContent(message.content),
       ...(role !== "user" || (this.currentUserAttachments ?? userProjection?.attachments) === undefined ? {} : { attachments: structuredClone(this.currentUserAttachments ?? userProjection?.attachments) }),
       ...(typeof message.stopReason === "string" ? { stopReason: boundedString(message.stopReason, 128, "unknown") } : {}),
@@ -1117,7 +1129,7 @@ function projectHistoryEntry(
       ...(typeof message.errorMessage === "string" ? { error: message.errorMessage } : {}),
       ...(custom && typeof message.customType === "string" ? { customType: boundedString(message.customType, 256, "custom") } : {}),
       ...(custom && typeof message.display === "boolean" ? { display: message.display } : {}),
-      ...projectRecordMetadata(message.details),
+      ...(custom ? projectCustomMetadata(message.customType, message.details) : projectRecordMetadata(message.details)),
     };
   }
   if (entry.type === "custom_message") {
@@ -1129,7 +1141,7 @@ function projectHistoryEntry(
       content: projectDockContent(entry.content, undefined, publishedFiles),
       customType: boundedString(entry.customType, 256, "custom"),
       display: entry.display,
-      ...projectRecordMetadata(entry.details),
+      ...projectCustomMetadata(entry.customType, entry.details),
     };
   }
   if (entry.type === "custom") {
@@ -1140,7 +1152,8 @@ function projectHistoryEntry(
       visibility: "metadata",
       content: [],
       customType: boundedString(entry.customType, 256, "custom"),
-      ...projectRecordMetadata(entry.data),
+      // A recovery receipt carries the entire original message, even after a context edit.
+      ...(entry.customType === WORK_RECEIPT_TYPE ? {} : projectRecordMetadata(entry.data)),
     };
   }
   if (entry.type === "thinking_level_change") {
@@ -1398,6 +1411,11 @@ function boundConversationPreviewBlocks(blocks: ContentBlockDto[]): ContentBlock
     if (extra <= remaining) { remaining -= extra; return [block]; }
     return identity === undefined ? [] : [identity];
   });
+}
+
+function projectCustomMetadata(customType: unknown, details: unknown) {
+  const fields = workMessageFields(customType, details);
+  return fields.workMessage ? fields : projectRecordMetadata(details);
 }
 
 function projectRecordMetadata(value: unknown): { metadata?: JsonValue; metadataOmittedFields?: string[] } {

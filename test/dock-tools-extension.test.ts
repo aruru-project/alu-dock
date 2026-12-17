@@ -153,9 +153,8 @@ test("Dock tools extension exposes all owner-enabled tools only while enabled an
       };
       if (request.type === "create") return { type: "create", instance: notification.target };
       if (request.type === "send") return {
-        type: "send",
-        target: notification.target,
-        receipt: { delivery: "prompt", queued: false, acceptedAt: notification.firedAt },
+        type: "work_message", to: "peer",
+        target: notification.target, acceptedAt: notification.firedAt,
       };
       return listResult;
     },
@@ -397,7 +396,8 @@ test("a child Work that sends its final result alongside another call is not rep
       configure: async () => ({ enabled: true }),
       invoke: async (request) => { invoked.push(request); return { type: "unreported_stop", notified: true }; },
     }, "helper");
-    bridge.receivedTask();
+    bridge.attach(fakeApi().api as never, { isIdle: () => true } as never);
+    bridge.receive({ type: "message", from: { relation: "parent", id: "p", name: "Parent" }, text: "Review.", task: true, number: 0 });
     return { bridge, invoked };
   };
   const sent = { toolName: "dock_send", isError: false, result: { details: { type: "work_message", to: "parent", done: true } } };
@@ -460,7 +460,8 @@ test("a lead child Work reports a stop to its parent only while it owes a result
       },
       /** Its task comes, and it hands a review to a child Work of its own. */
       startsReview: async () => {
-        bridge.receivedTask();
+        bridge.receive({ type: "message", from: { relation: "parent", id: "p", name: "Parent" }, text: "Review.", task: true, number: 0 });
+        bridge.atStepEnd();
         await bridge.invoke({ type: "spawn", operationId: "spawn", name: "Review", task: "Review." });
       },
     };

@@ -33,7 +33,7 @@ import {
 } from "../core/assistant.js";
 import { localSpan } from "../core/local-time.js";
 import { MODEL_SPEED_TIERS, type ModelSpeedTier } from "../core/model-speed.js";
-import { ownerSpoke, type AssistantCallPort, type SessionRecorder } from "./recorder.js";
+import { latestOwnerInput, type AssistantCallPort, type SessionRecorder } from "./recorder.js";
 
 /*
  * Her own tools: search her memories, her timeline and her conversations, read around a hit, change
@@ -193,8 +193,8 @@ export function memoryTools({ port, session, recorder, models, attachmentContext
         /** The owner's latest words in this session, once they reached Main: where a memory said here came from, or where he asked for a change. */
         const saidHere = async (): Promise<{ sessionId: string; entryId: string } | undefined> => {
           await recorder.sync();
-          const said = session.getBranch().findLast((entry) => ownerSpoke(entry, attachmentContextKey));
-          return said === undefined ? undefined : { sessionId: session.getSessionId(), entryId: said.id };
+          const entryId = latestOwnerInput(session.getBranch(), attachmentContextKey);
+          return entryId === undefined ? undefined : { sessionId: session.getSessionId(), entryId };
         };
         const needId = (): string => {
           if (params.id === undefined) throw new Error(`${params.action} needs the memory's id.`);
@@ -391,7 +391,8 @@ function renderContext(result: AssistantContextResult, target: string): string {
   const header = [`Conversation ${where(result.session)}`.trim(), ...(result.session.sessionFile ? [`Session file: ${result.session.sessionFile}`] : [])];
   const lines = result.entries.map((entry) => {
     const marker = entry.entryId === target ? "▶ " : "";
-    const speaker = entry.kind === "tool_result" && entry.toolName ? `tool result (${entry.toolName})` : SPEAKERS[entry.kind];
+    const speaker = entry.workMessage ? `Work ${entry.workMessage.kind} from ${JSON.stringify(entry.workMessage.from)}`
+      : entry.kind === "tool_result" && entry.toolName ? `tool result (${entry.toolName})` : SPEAKERS[entry.kind];
     const calls = (entry.toolCalls ?? []).map((call) => `\n   ↳ called ${call.name} ${call.arguments}`).join("");
     const cutNote = entry.truncated ? "\n   [cut here; the whole text is in the session file]" : "";
     return `${marker}[${entry.at}] ${speaker} (entryId=${entry.entryId}):\n${entry.text}${calls}${cutNote}`;

@@ -13,7 +13,7 @@ import type { InstanceFactoryInput } from "../control/dock-registry.js";
 import { ProjectTrustCoordinator } from "../control/project-trust.js";
 import { MAX_HISTORY_ITEMS } from "../control/protocol.js";
 import type { AgentHistoryEntry } from "../core/agent-worker.js";
-import { childTaskOperation, type DockToolsHostPort } from "../core/dock-tools.js";
+import type { DockToolsHostPort } from "../core/dock-tools.js";
 import { ExtensionUiBroker } from "../core/extension-ui-broker.js";
 import type { InstanceAttachmentHostPort } from "../core/instance-attachments.js";
 import { ManagedInstance } from "../core/managed-instance.js";
@@ -31,7 +31,7 @@ export interface CreatePiInstanceOptions extends Partial<InstanceFactoryInput>, 
 }
 
 function workerInit(options: CreatePiInstanceOptions): PiWorkerInitOptions {
-  const { agentDir, sessionDir, sessionFile, name, child, creationOperationId } = options;
+  const { agentDir, sessionDir, sessionFile, name, child } = options;
   const common = {
     cwd: resolve(options.cwd),
     agentDir: resolve(agentDir ?? getAgentDir()),
@@ -47,7 +47,6 @@ function workerInit(options: CreatePiInstanceOptions): PiWorkerInitOptions {
     mode: "coding",
     projectTrusted: options.projectTrusted,
     child: child?.role,
-    taskOperationId: child && creationOperationId ? childTaskOperation(creationOperationId) : undefined,
     allowedTools: child?.allowedTools,
     parentConversation: options.parentConversation,
     forkFrom: options.forkFrom,

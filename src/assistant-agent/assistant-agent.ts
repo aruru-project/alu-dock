@@ -30,7 +30,7 @@ import { ASSISTANT_CLIENT_IDENTITY } from "../core/assistant-identity.js";
 import { MAX_TEXT_CHARS } from "../core/instance-dto.js";
 import { MAX_MESSAGE } from "../control/protocol.js";
 import { compareCommandDtos, compareToolDtos, type CommandDto, type DiagnosticDto, type ResourceDto } from "../core/config-projection.js";
-import { isDockMessageText, type WorkMessage } from "../core/dock-tools.js";
+import type { WorkMessage } from "../core/dock-tools.js";
 import type { ObservationNotification } from "../core/instance-observation.js";
 import { projectJsonObject } from "../core/json-value.js";
 import { localMinute, shortLocalTime } from "../core/local-time.js";
@@ -538,21 +538,26 @@ class AssistantAgent implements WorkerAgent {
       return null;
     }
     this.runOperationId = operationId;
-    await this.engine.prompt([userMessage], isDockMessageText(message) ? "别的 Work 发来的消息" : "主人的消息");
+    await this.engine.prompt([userMessage], "主人的消息");
     return null;
   }
 
   // ---- What reaches her from Works and from her own reminders ---------------------------------
 
-  /** A message from a child Work, or Dock's notice that one stopped without its result. */
+  /** Mail enters the conversation as data. It never runs a command or joins the owner's drafts. */
   private workSaid(message: WorkMessage): void {
+    if (message.type === "message" && message.delivery === "steer" && !this.engine.isStreaming) {
+      throw new AgentInvalidDeliveryModeError("steer", false);
+    }
     this.workReceipts.receive(message);
     this.desk.heard(message);
     const name = `「${firstLine(message.from.name, 60)}」`;
     const wokenBy = message.type === "child_stopped" ? `子 Work${name}没交结果就停下了`
-      : message.from.relation === "parent" ? `父 Work${name}的消息`
-        : `子 Work${name}${message.done ? "交来的结果" : "的消息"}`;
-    this.arrive(workMessageEntry(message, this.desk.owes(message.from.id), this.workReceipts.id(message)), wokenBy);
+      : message.from.relation === "peer" ? `别的 Work${name}发来的消息`
+        : message.from.relation === "parent" ? `父 Work${name}的消息`
+          : `子 Work${name}${message.done ? "交来的结果" : "的消息"}`;
+    const entry = workMessageEntry(message, this.desk.owes(message.from.id), this.workReceipts.workId, this.workReceipts.id(message));
+    this.arrive(entry, wokenBy, message.type === "message" && message.delivery === "followUp" ? "followUp" : "steer");
   }
 
   private watchFired(notification: ObservationNotification): void {
@@ -570,9 +575,9 @@ class AssistantAgent implements WorkerAgent {
    * Something that is not her owner speaking reached her. While she replies it joins the reply at
    * its next step; while she is idle it starts a reply. Without a model it waits in the conversation.
    */
-  private arrive(entry: { customType: string; content: string; display: boolean; details?: unknown }, wokenBy: string): void {
+  private arrive(entry: { customType: string; content: string; display: boolean; details?: unknown }, wokenBy: string, delivery?: "steer" | "followUp"): void {
     const message = customMessage(entry.customType, entry.content, entry.display, entry.details);
-    this.engine.arrive(message, wokenBy);
+    this.engine.arrive(message, wokenBy, delivery);
   }
 
   // ---- Her tools beyond memory ------------------------------------------------------------------

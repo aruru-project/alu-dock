@@ -1,4 +1,4 @@
-import { childTaskOperation } from "../core/dock-tools.js";
+import type { WorkDelivery, WorkDeliveryReceipt } from "../core/dock-tools.js";
 import type { AttachmentService } from "./attachment-service.js";
 import type { ImagePathDto } from "../core/instance-dto.js";
 import type { InstanceSnapshot } from "../core/managed-instance.js";
@@ -33,6 +33,7 @@ export interface RemoteProtocolEndpoint {
 /** Persistent remote-location backend used only by the global InstanceManager profile. */
 export interface RemoteInstanceDirectory {
   resolveInstance(instanceId: string): Promise<RemoteProtocolEndpoint | undefined>;
+  deliverWork(input: WorkDelivery): Promise<WorkDeliveryReceipt>;
   resolveHost(hostId: string): Promise<RemoteProtocolEndpoint | undefined>;
   currentSnapshot(instanceId: string): InstanceSnapshot | undefined;
   currentSnapshots(): InstanceSnapshot[];
@@ -172,6 +173,12 @@ export class InstanceManager {
     });
   }
 
+  /** Private Host delivery. A client command can never enter this path, even with the same operation ID. */
+  deliverWork(input: WorkDelivery): Promise<WorkDeliveryReceipt> {
+    if (this.remote?.currentSnapshot(input.instanceId)) return this.remote.deliverWork(input);
+    return this.registry.deliverWork(input);
+  }
+
   submit(input: SubmitCommandMutation) {
     return this.operationLedger.run(input.operationId, "command.submit", input, async () => {
       const instance = this.registry.get(input.instanceId);
@@ -181,7 +188,6 @@ export class InstanceManager {
       if (input.attachments !== undefined && attachments === undefined) {
         throw new ProtocolValidationError("capability_missing", "Attachment storage is unavailable");
       }
-      if (instance.parentId && input.operationId === childTaskOperation(instance.creationOperationId)) await this.registry.issueFirstTask(instance.id);
       const receipt = await instance.submit(input.message, input.delivery, input.operationId, input.images, attachments);
       return { receipt, instance: instance.snapshot() };
     });

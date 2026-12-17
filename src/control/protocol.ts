@@ -23,6 +23,7 @@ import { MAX_JSON_ARRAY_ITEMS, MAX_JSON_OBJECT_KEYS, MAX_JSON_OMITTED_FIELDS, MA
 import { cloneWorkerConfig } from "../core/worker-config.js";
 import { MAX_ALLOWED_TOOL_NAME_CHARS, parseAllowedTools } from "../core/worker-tool-policy.js";
 import type { DockChildSelection } from "../core/dock-tools.js";
+import { workMessageInfo } from "../core/work-message.js";
 import {
   AssistantError,
   MAX_ASSISTANT_REVISION_CHARS,
@@ -92,6 +93,7 @@ import {
 } from "../core/source-file.js";
 import {
   CONVERSATION_FRAME_TYPES,
+  MAX_INSTANCE_ID_CHARS,
   MAX_BASH_COMMAND_CHARS,
   MAX_CONVERSATION_CHUNK_CHARS,
   MAX_CONVERSATION_CONTENT_BLOCKS,
@@ -105,6 +107,7 @@ import {
   type RecordUsageDto,
   type SystemPromptBlockDto,
   type SystemPromptChangeDto,
+  type WorkMessageInfo,
 } from "../core/instance-dto.js";
 import {
   MAX_DOCK_TRANSFER_BYTES,
@@ -195,7 +198,7 @@ import { CATALOG_SCHEMA_VERSION, DOCK_VERSION, PI_SDK_VERSION } from "../version
 export const CONTROL_PROTOCOL_VERSION = 2 as const;
 export const MAX_CONTROL_LINE_BYTES = 1024 * 1024;
 export const MAX_CONTROL_REQUEST_ID_CHARS = 128;
-export const MAX_INSTANCE_ID_CHARS = 128;
+export { MAX_INSTANCE_ID_CHARS };
 export const MAX_INSTANCE_KEY_CHARS = 128;
 export const MAX_INSTANCE_NAME_CHARS = 256;
 export const MAX_CONTROL_CWD_CHARS = 16_384;
@@ -2950,7 +2953,7 @@ function parseEventData(type: keyof EventDataMap, input: unknown, field: string)
       return { operationId: text("operationId", 128), messageId: text("messageId", 128), role: enumeration(data.role, "role", ["user"]), text: boundedString(data.text, `${field}.text`, MAX_PROMPT_CHARS), ...(data.images === undefined ? {} : { images: parseImagePaths(data.images, `${field}.images`) }), ...(data.attachments === undefined ? {} : { attachments: parseAttachmentDtos(data.attachments, `${field}.attachments`) }), delivery, queueItemId };
     }
     case "message.delta": exact(data, ["messageId", "block", "delta"]); return { messageId: text("messageId", 128), block: enumeration(data.block, "block", ["text", "thinking"]), delta: boundedString(data.delta, `${field}.delta`, MAX_TEXT_CHARS) };
-    case "message.completed": exact(data, ["messageId", "role", "content", "attachments", "stopReason", "error"]); return { messageId: text("messageId", 128), role: enumeration(data.role, "role", ["user", "assistant", "tool", "system"]), content: parseContent(data.content, `${field}.content`), ...(data.attachments === undefined ? {} : { attachments: parseAttachmentDtos(data.attachments, `${field}.attachments`) }), stopReason: optionalText("stopReason", 128), error: parseOptionalAgentErrorText(data.error, `${field}.error`) };
+    case "message.completed": exact(data, ["messageId", "role", "content", "workMessage", "attachments", "stopReason", "error"]); return { messageId: text("messageId", 128), role: enumeration(data.role, "role", ["user", "assistant", "tool", "system"]), ...(data.role === "system" && data.workMessage !== undefined ? { workMessage: parseWorkMessageInfo(data.workMessage) } : {}), content: parseContent(data.content, `${field}.content`), ...(data.attachments === undefined ? {} : { attachments: parseAttachmentDtos(data.attachments, `${field}.attachments`) }), stopReason: optionalText("stopReason", 128), error: parseOptionalAgentErrorText(data.error, `${field}.error`) };
     case "tool.started": exact(data, ["toolCallId", "toolName", "args", "omittedFields"]); return toolArgs(data, field, true);
     case "tool.args_updated": exact(data, ["toolCallId", "args", "omittedFields"]); return toolArgs(data, field, false);
     case "tool.output_updated": {
@@ -3098,12 +3101,18 @@ function parseContent(input: unknown, field: string): ContentBlockDto[] {
     exact(block, ["type", "kind", "description"]); return { type, kind: enumeration(block.kind, "kind", ["image", "binary"]), description: string(block.description, "description", MAX_MESSAGE) };
   });
 }
+function parseWorkMessageInfo(input: unknown): WorkMessageInfo {
+  const info = workMessageInfo(input);
+  if (!info) throw validation("invalid_response", "Invalid Work message attribution");
+  return info;
+}
+
 /** Canonical persisted conversation record; Worker checkpoint/history validation shares it. */
 export function parseHistoryEntry(input: unknown, field: string): HistoryEntryDto {
   const entry = object(input, field);
   exact(entry, [
     "recordId", "entryId", "parentId", "kind", "source", "visibility", "timestamp", "content", "attachments",
-    "stopReason", "error", "toolCallId", "toolName", "isError", "customType", "display", "metadata",
+    "stopReason", "error", "toolCallId", "toolName", "isError", "customType", "workMessage", "display", "metadata",
     "metadataOmittedFields", "command", "exitCode", "cancelled", "truncated", "fullOutputPath", "excludeFromContext",
     "firstKeptEntryId", "tokensBefore", "fromEntryId", "targetEntryId", "label", "provider", "modelId",
     "thinkingLevel", "name", "systemPrompt", "usage", "contextEdit",
@@ -3129,6 +3138,7 @@ export function parseHistoryEntry(input: unknown, field: string): HistoryEntryDt
     toolName: optionalString(entry.toolName, `${field}.toolName`, 256),
     isError: optionalBoolean(entry.isError, `${field}.isError`, "invalid_response"),
     customType: optionalString(entry.customType, `${field}.customType`, 256),
+    ...(entry.kind === "custom_message" && entry.workMessage !== undefined ? { workMessage: parseWorkMessageInfo(entry.workMessage) } : {}),
     display: optionalBoolean(entry.display, `${field}.display`, "invalid_response"),
     metadata: entry.metadata === undefined ? undefined : parseJsonValue(entry.metadata, `${field}.metadata`, 0),
     metadataOmittedFields: omitted(entry.metadataOmittedFields, `${field}.metadataOmittedFields`),

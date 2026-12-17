@@ -706,9 +706,19 @@ export class ManagedInstance {
     await this.session.control({ type: "child_receipts_checked", id, ...(handed < 0 ? {} : { handed }) });
   }
 
-  /** Resolves once the Worker holds the message; it writes it into the conversation at the Agent's next step. */
-  deliverWorkMessage(message: WorkMessage): Promise<void> {
-    return this.session.control({ type: "work_message", message }).then(() => undefined);
+  /** A first delivery can create the file before there is a reply, or any model at all.
+   * Its acknowledgement includes the catalog write needed to recover that file after a crash. */
+  async deliverWorkMessage(message: WorkMessage): Promise<void> {
+    const first = !this.durableSessionFileValue;
+    await this.session.control({ type: "work_message", message });
+    if (first && this.runtimeDurableSessionFile()) {
+      await this.enqueueTransition(async () => {
+        this.catalogPort?.assertWritable();
+        if (this.state.lifecycle === "active" && !this.replacementIntent && !this.durableSessionFileValue) {
+          await this.commitCatalogTransition({ kind: "session.saved", effect: "post_effect", instanceId: this.id }, () => {});
+        }
+      });
+    }
   }
 
   /** The Agent's last saved reply, from the Host's own copy of the conversation, so it is there after the Worker is gone too. */

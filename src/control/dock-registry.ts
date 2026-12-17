@@ -1,4 +1,3 @@
-import { childTaskOperation } from "../core/dock-tools.js";
 import { unconfirmedDelivery, type RecoveredChildReceipt, type WorkRecovery } from "../core/work-progress.js";
 import { randomUUID } from "node:crypto";
 import { ASSISTANT_EXECUTOR_KIND, DEFAULT_ASSISTANT_DISPLAY_NAME } from "../core/assistant.js";
@@ -17,6 +16,7 @@ import { AgentModelNotFoundError, AgentStartupTimeoutError, AgentUnavailableBefo
 import { ResourceContentError } from "../core/resource-content.js";
 import type { ObservationDeliverySink } from "../core/instance-observation.js";
 import {
+  childTaskOperation,
   DOCK_REPORT_TOOL,
   DOCK_SPAWN_TOOL,
   type DockChildSelection,
@@ -27,6 +27,8 @@ import {
   type DockToolsResult,
   type LocalDockToolsHostPort,
   type MainParentRequest,
+  type WorkDelivery,
+  type WorkDeliveryReceipt,
   type WorkMessage,
 } from "../core/dock-tools.js";
 import type { InstanceAttachmentHostPort } from "../core/instance-attachments.js";
@@ -39,10 +41,11 @@ import type { CreateInstanceMutation } from "./instance-manager.js";
 import { controlledByOwnChild, InstanceObservationService, observationStatus } from "./instance-observation-service.js";
 import { boundedInstanceListPage } from "./instance-list-page.js";
 import { ProtocolValidationError, type ControlRequest } from "./protocol.js";
-import { assertChildMayRequest, childCreationOperation, sendDockMessage, spawnDockWorker } from "./native-collaboration.js";
+import { assertChildMayRequest, childCreationOperation, createDockWork, sendDockMessage, spawnDockWorker } from "./native-collaboration.js";
 import { inheritedModelSpeed, type ModelSpeedSelection, type ModelSpeedTier } from "../core/model-speed.js";
 import type { SettingDto, SettingUpdate } from "../core/config-projection.js";
-import { WorkMessages, type WorkMessageRecipient, type WorkParent } from "./work-messages.js";
+import { OperationLedger } from "./operation-ledger.js";
+import { WorkMessages, type MainIdentity, type WorkMessageRecipient, type WorkParent } from "./work-messages.js";
 import {
   catalogReopenSessionFile,
   catalogSnapshotFromRecord,
@@ -210,6 +213,8 @@ export class DockRegistry implements LocalDockToolsHostPort {
   private readonly catalogRemovalListeners = new Set<(instanceIds: readonly string[]) => void>();
   private readonly observationService: InstanceObservationService;
   private readonly workMessages: WorkMessages;
+  /** Private deliveries share one receipt ledger, independent of client-chosen command IDs. */
+  private readonly messageOperations = new OperationLedger();
   private readonly attachmentHostPort: InstanceAttachmentHostPort;
   private readonly dockToolsHostPort: DockToolsHostPort;
   private dockToolsMutationPort: DockToolsMutationPort | undefined;
@@ -290,7 +295,9 @@ export class DockRegistry implements LocalDockToolsHostPort {
     this.workMessages = new WorkMessages({
       children: (parentId) => this.catalog.current().instances.filter((record) => record.parentId === parentId).map((record) => this.safeSnapshot(record)),
       parent: (child) => this.workParent(child),
-      save: async (id, progress, effect) => this.instances.get(id)?.saveChildState({ workProgress: progress }, effect),
+      save: async (id, progress, effect, mainIdentity) => this.instances.get(id)?.saveChildState({
+        workProgress: progress, ...(mainIdentity ? { mainIdentity } : {}),
+      }, effect),
       now: () => new Date().toISOString(),
     });
   }
@@ -971,7 +978,20 @@ export class DockRegistry implements LocalDockToolsHostPort {
     return request.target !== undefined && this.workMessages.ownChild(source, request.target) !== undefined;
   }
 
-  issueFirstTask(childId: string): Promise<void> { return this.workMessages.issueFirstTask(childId); }
+  /** Private delivery to a Work this Host runs. Only its own creation can carry the initial assignment. */
+  deliverWork(input: WorkDelivery, mainIdentity?: MainIdentity): Promise<WorkDeliveryReceipt> {
+    const { instanceId, operationId, message } = input;
+    const key = message.task ? childTaskOperation(operationId) : operationId;
+    return this.messageOperations.run(key, "dock.work_message", input, () => {
+      this.assertCatalogReady();
+      const target = this.instances.get(instanceId);
+      if (!target) throw new Error("That Work is not running. Check dock_list before sending another message.");
+      if (message.task && target.creationOperationId !== operationId) throw new Error("That Work was created by another request. Use dock_list to check the target.");
+      if (message.from.relation === "peer") return this.workMessages.toPeer(target, message);
+      if (message.from.relation !== "parent" || !message.task) throw new Error("Only the Work that created this child can assign its task. Check dock_list.");
+      return this.workMessages.toChild(message.from, message.text, target, { task: true, mainIdentity });
+    });
+  }
 
   async noteSpawnedChild(sourceInstanceId: string, spawnOperationId: string, result: DockToolsResult): Promise<void> {
     if (result.type !== "spawn") return;
@@ -991,7 +1011,9 @@ export class DockRegistry implements LocalDockToolsHostPort {
     const child = request.type === "send" || request.type === "interrupt" || request.type === "stop" ? this.ownChild(source, request.target) : undefined;
     if (request.type === "send" && (source.parentId !== undefined || child !== undefined)) {
       if (request.done !== undefined && request.target !== undefined) throw new Error("done marks a result for your parent; leave it out when messaging your child Work.");
-      return this.workMessages.send(source, request, child === undefined ? undefined : await this.childForMessage(child, request.operationId));
+      // Retrying after losing a receipt must not reopen a child or assign it a second message number.
+      return this.messageOperations.run(request.operationId, "dock.send", { sourceInstanceId, request }, async () =>
+        this.workMessages.send(source, request, child === undefined ? undefined : await this.childForMessage(child, request.operationId)));
     }
     if (request.type === "list" || request.type === "inspect" || request.type === "watch" || request.type === "cancel") {
       return this.observationService.observe(sourceInstanceId, request);
@@ -1009,7 +1031,7 @@ export class DockRegistry implements LocalDockToolsHostPort {
     }
     if (request.type === "create" || request.type === "system") {
       if (request.machine !== undefined) throw new Error("Machine selection requires a connection to Main. No local fallback was used.");
-      return request.type === "create" ? mutations.create(request) : mutations.system(request);
+      return request.type === "create" ? createDockWork(source, request, mutations) : mutations.system(request);
     }
     // The list belongs to this Host's machine, where the source's child Works run.
     if (request.type === "models") return { type: "models", ...await mutations.childModels() };
@@ -1020,7 +1042,7 @@ export class DockRegistry implements LocalDockToolsHostPort {
           ? "Machine selection requires a connection to Main. No local fallback was used."
           : "A child Work runs on the Machine of the Work that starts it. Leave machine out, or use dock_create for a Work of its own on another Machine.");
       }
-      return spawnDockWorker(source, request, { create: (input) => mutations.create(input), send: (input) => mutations.send(input) }, resident);
+      return spawnDockWorker(source, request, mutations, resident);
     }
     if (request.type === "interrupt" || request.type === "stop") {
       if (child) return this.takeBack(child, request, mutations);
@@ -1061,7 +1083,8 @@ export class DockRegistry implements LocalDockToolsHostPort {
     const child = this.safeSnapshot(record);
     if (request.type === "send") {
       if (request.done !== undefined) throw new Error("done marks a child Work's result for its parent; leave it out when you message a child Work.");
-      return this.workMessages.toChild(parent, request.message, await this.childForMessage(child, request.operationId));
+      return this.messageOperations.run(request.operationId, "dock.send", { parentId: parent.id, childId, request }, async () =>
+        this.workMessages.toChild(parent, request.message, await this.childForMessage(child, request.operationId)));
     }
     const mutations = this.dockToolsMutationPort;
     if (!mutations) throw new Error("Dock tools are not connected to the Host mutation service");
@@ -1117,11 +1140,8 @@ export class DockRegistry implements LocalDockToolsHostPort {
     // Through the Host's Dock tools port: a SubHost Work's watches live on Main.
     const detachSink = this.dockToolsHostPort.attachObservationSink(instance.id, (notification) => instance.deliverObservation(notification));
     this.instanceObservationSinkDetachments.set(instance.id, detachSink);
-    this.instanceObservationSubscriptions.set(instance.id, instance.subscribe((event) => {
+    this.instanceObservationSubscriptions.set(instance.id, instance.subscribe(() => {
       if (this.instances.get(instance.id) !== instance) return;
-      if (instance.parentId && event.type === "message.submitted" && event.data.operationId === childTaskOperation(instance.creationOperationId)) {
-        void this.workMessages.receivedFirstTask(instance.id).catch(() => {}); // Post-effect write failure faults the catalog.
-      }
       const snapshot = instance.snapshot();
       // Children leave with their parent however it stops. The owning Host observes
       // the real runtime lifecycle, never Main's offline projection.

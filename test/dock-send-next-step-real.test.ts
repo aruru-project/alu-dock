@@ -52,9 +52,18 @@ test("dock_send reaches a busy top-level Work at its next step unless the sender
   await client.prompt(from.id, "Tell Receiver the new finding.");
   (await sender.request(0)).tools({ id: "send-now", name: "dock_send", arguments: { target: to.id, message: "NEXT_STEP_FINDING" } });
   const delivered = await sender.request(1);
+  assert.equal((await client.status(to.id)).pending.total, 0, "Agent mail is not a draft");
+  const human = '[Agent message from "Sender"]\nNEXT_STEP_FINDING';
+  await client.prompt(to.id, human, "auto", "draft");
+  const taken = await client.dequeue(to.id);
+  assert.deepEqual(taken.receipt.restored.map(item => item.text), [human]);
   underway.tools({ id: "read-one", name: "read", arguments: { path: file } });
   const nextStep = await receiver.request(1);
-  assert.ok(JSON.stringify(nextStep.body.messages).includes("NEXT_STEP_FINDING"), "The finding reaches the tool continuation, before the receiver ends its turn");
+  const mail = nextStep.body.messages?.filter(msg => JSON.stringify(msg.content).includes("NEXT_STEP_FINDING"));
+  assert.deepEqual(mail?.map(msg => msg.role), ["user"], "The compatible API uses attributed input, never a higher authority");
+  assert.ok(JSON.stringify(mail![0]!.content).includes(from.id), "The model can identify the sender without trusting a name in the body");
+  const live = (await client.read(to.id)).page.events.filter(e => e.type === "message.completed" && e.data.workMessage?.from.id === from.id);
+  assert.equal(live.length, 1, "A connected client sees the sender once");
 
   delivered.tools({ id: "send-later", name: "dock_send", arguments: { target: to.id, message: "AFTER_THIS_TURN", delivery: "followUp" } });
   (await sender.request(2)).text("Sent both messages.");
@@ -66,4 +75,35 @@ test("dock_send reaches a busy top-level Work at its next step unless the sender
   assert.ok(JSON.stringify(following.body.messages).includes("AFTER_THIS_TURN"));
   following.text("Read the deferred message.");
   await waitFor(async () => (await client.status(to.id)).execution === "idle" && (await client.status(from.id)).execution === "idle", "Both Works should finish");
+  const history = (await client.history(to.id)).entries;
+  assert.deepEqual(history.filter(e => e.workMessage).map(e => e.workMessage), [
+    { kind: "message", from: { relation: "peer", id: from.id, name: "Sender" } },
+    { kind: "message", from: { relation: "peer", id: from.id, name: "Sender" } },
+  ]);
+  assert.deepEqual(history.filter(e => e.source === "user").map(e => e.content), [[{ type: "text", text: "Read the note and keep working." }]]);
+});
+
+// An assignment may be the only activity a Work ever had before an interruption.
+// Recovery must not require an assistant response or treat the assignment as a command.
+test("the first assignment survives a Worker crash before any reply; reopening it does not send it twice", { timeout: 60_000 }, async (context) => {
+  const team = await startNativeTeam(context, ["owner", "recipient"], { prefix: "alu-first-mail-", mainDockTools: true });
+  const client = await team.startHost();
+  const source = await trustOnce(trust => client.create(team.cwd, "Sender", "create-sender", trust));
+  await client.prompt(source.id, "Open a new Work.");
+  (await team.providers.owner.request(0)).tools({ id: "create", name: "dock_create", arguments: {
+    name: "Reviewer", model: { provider: "recipient", id: "fixture" },
+    cwd: join(team.cwd, "new"), createDirectory: true, task: "/dock-tools off",
+  } });
+  (await team.providers.owner.request(1)).text("Sent.");
+  await team.providers.recipient.request(0);
+  const work = (await client.list()).find(item => item.name === "Reviewer")!;
+  process.kill(team.workerPids.at(-1)!, "SIGKILL");
+  await waitFor(async () => (await client.status(work.id)).lifecycle === "runtime_error", "Worker did not exit");
+  await client.reopen(work.id);
+  const history = (await client.history(work.id)).entries;
+  const task = history.filter(e => JSON.stringify(e).includes("/dock-tools off") && e.kind === "custom_message");
+  assert.deepEqual(task.map(e => e.workMessage), [{ kind: "task", from: { relation: "peer", id: source.id, name: "Sender" } }]);
+  assert.equal(history.some(e => e.source === "user"), false);
+  assert.equal((await client.status(work.id)).extensionStatus["Dock tools"], "on");
+  assert.equal(team.providers.recipient.requests.length, 1);
 });

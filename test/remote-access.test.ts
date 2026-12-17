@@ -136,6 +136,7 @@ test("listener startup failure closes the local and remote entry points", async 
   const registry = new DockRegistry(async () => { throw new Error("startup rollback must not construct a runtime"); });
   const remoteInstances = {
     resolveInstance: async () => undefined,
+    deliverWork: async () => { throw new Error("startup rollback must not send messages"); },
     resolveHost: async () => undefined,
     currentSnapshot: () => undefined,
     currentSnapshots: () => [],

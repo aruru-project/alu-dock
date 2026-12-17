@@ -14,9 +14,9 @@ import { DOCK_VERSION } from "../version.js";
 import { MAX_CATALOG_INSTANCES } from "../core/catalog.js";
 import { isNativeAbsoluteLocalPath, isPortableAbsoluteLocalPath, isPortableLocalRootPath } from "../core/local-path.js";
 import { StaleRuntimeGenerationError, type InstanceSnapshot } from "../core/managed-instance.js";
-import { MAX_DOCK_TOOL_NAME_CHARS, type DockToolsHostPort, type DockToolsRequest, type DockToolsResult, type LocalDockToolsHostPort, type MainParentRequest, type WorkMessage } from "../core/dock-tools.js";
-import { parseDockToolsRequest, parseDockToolsResult, parseWorkMessage } from "../core/dock-tools-codec.js";
-import type { WorkParent } from "./work-messages.js";
+import { MAX_DOCK_TOOL_NAME_CHARS, type DockToolsHostPort, type DockToolsRequest, type DockToolsResult, type LocalDockToolsHostPort, type MainParentRequest, type WorkDelivery, type WorkDeliveryReceipt, type WorkMessage } from "../core/dock-tools.js";
+import { parseDockToolsRequest, parseDockToolsResult, parseWorkDelivery, parseWorkMessage } from "../core/dock-tools-codec.js";
+import type { MainIdentity, WorkParent } from "./work-messages.js";
 import { MODEL_SPEED_TIERS, type ModelSpeedTier } from "../core/model-speed.js";
 import type { ObservationDeliverySink, ObservationNotification } from "../core/instance-observation.js";
 import { MACHINE_PLATFORMS, MAX_CONTROL_CWD_CHARS, MAX_CONTROL_LINE_BYTES, MAX_INSTANCE_LIST_RESULT_BYTES, type ControlError, type ControlRequest, type EnsureResult, type MachineDto, type MachinePlatform, ProtocolValidationError } from "./protocol.js";
@@ -57,6 +57,20 @@ const RECONNECT_DELAY_MS = 250;
 const MACHINE_HEARTBEAT_TIMEOUT_MS = 5_000;
 const MACHINE_LISTENER_RETRY_MS = 1_000;
 
+// The machine hello is closed on older releases. Negotiate before either side sends a new
+// private record; peers that offer no ALPN keep their existing machine link and operations.
+const MACHINE_V2 = "aludock-machine-v2";
+export function supportsMachineV2(socket: Pick<TLSSocket, "alpnProtocol">): boolean {
+  return socket.alpnProtocol === MACHINE_V2;
+}
+
+function needsMachineV2(request: DockToolsRequest): boolean {
+  return request.type === "send" || request.type === "spawn"
+    || (request.type === "create" && (request.task !== undefined || "persistent" in request));
+}
+
+const UPDATE_FOR_MESSAGES = "This request needs a newer version of Alu Dock. Update Main and the other Machine, then try again.";
+
 type MachineWireRecord =
   | { kind: "machine_hello"; machineId: string; machineName: string; platform: MachinePlatform; homePath: string; workspaceRoots: string[]; joinToken?: string; hostEpoch: string }
   | { kind: "machine_ready"; mainHostEpoch: string }
@@ -82,6 +96,8 @@ type MachineWireRecord =
    */
   | { kind: "machine_parent_message"; requestId: string; parentId: string; message: WorkMessage }
   | { kind: "machine_parent_message_ack"; requestId: string; error?: string }
+  /* Main hands the owner a peer message or task. Like child controls it receives a machine_child_action_result. */
+  | { kind: "machine_work_message"; requestId: string; delivery: WorkDelivery; mainIdentity?: MainIdentity }
   | { kind: "machine_child_action"; requestId: string; parent: WorkParent; childNativeId: string; request: MainParentRequest }
   | { kind: "machine_child_action_result"; requestId: string; ok: true; result: DockToolsResult }
   | { kind: "machine_child_action_result"; requestId: string; ok: false; error: string }
@@ -239,8 +255,8 @@ interface MainConnection {
    * which refuses rather than waits, so several at once would fail on a slow connection.
    */
   modelAnswers: Promise<void>;
-  /** What the resident assistant asked of her child Works on this SubHost, still unanswered. */
-  childActions: Map<string, { resolve: (result: DockToolsResult) => void; reject: (error: Error) => void }>;
+  /** Work messages and child controls awaiting the recipient Machine's answer. */
+  workActions: Map<string, { resolve: (result: DockToolsResult) => void; reject: (error: Error) => void }>;
 }
 
 /** Connection-fed remote directory/transport backend; InstanceManager remains the client request authority. */
@@ -402,6 +418,7 @@ export class MainMachineController implements RemoteInstanceDirectory {
     const identity = this.listenerIdentity;
     if (!identity) throw new Error("Machine identity is unavailable");
     const server = createServer({
+      ALPNProtocols: [MACHINE_V2],
       key: identity.privateKeyPem,
       cert: identity.certificatePem,
       requestCert: true,
@@ -462,27 +479,61 @@ export class MainMachineController implements RemoteInstanceDirectory {
     await writeMachine(connection.socket, { kind: "machine_tool_notification", sourceNativeId: route.nativeInstanceId, notification });
   }
 
-  /**
-   * The resident assistant messages, interrupts or stops her own child Work on a SubHost (card #676). That
-   * SubHost keeps what the child Work owes her, as it does for its own Works' child Works.
-   */
-  async actOnRemoteChild(parent: WorkParent, childMainId: string, request: MainParentRequest): Promise<DockToolsResult> {
-    const binding = this.instanceBindings.get(childMainId);
-    if (!binding) throw new Error("That child Work is no longer available. Check it with dock_list.");
+  /** Check before creating a Work with a task, and again on the actual delivery connection. */
+  requireWorkMessages(hostId: string): void {
+    if (hostId === this.mainId) return;
+    const connection = this.liveConnection(hostId);
+    if (!connection) throw new Error("That Machine is offline. Reconnect it and try again.");
+    if (!supportsMachineV2(connection.socket)) throw new Error(UPDATE_FOR_MESSAGES);
+  }
+
+  async deliverWork(input: WorkDelivery): Promise<WorkDeliveryReceipt> {
+    const result = await this.workAction(input.instanceId, (binding, requestId) => {
+      this.requireWorkMessages(binding.machineId);
+      const delivery = { ...input, instanceId: binding.route.nativeInstanceId };
+      const { from } = input.message;
+      // Peers address one another by Main's IDs. A child and its local parent use their own
+      // Host directly; the parent also knows the child's Main ID from spawn.
+      const parent = from.relation === "parent" ? this.instanceBindings.get(from.id) : undefined;
+      if (parent?.machineId === binding.machineId) {
+        delivery.message = { ...input.message, from: { ...from, id: parent.route.nativeInstanceId } };
+        return { kind: "machine_work_message", requestId, delivery, mainIdentity: { child: input.instanceId, parent: from.id } };
+      }
+      return { kind: "machine_work_message", requestId, delivery };
+    });
+    const expected = input.message.from.relation === "parent" ? "child" : "peer";
+    if (result.type !== "work_message" || result.to !== expected || result.target.id !== input.instanceId
+      || (result.to === "child" && result.number !== 0)) {
+      throw new Error("The Machine did not confirm delivery to that Work. Inspect it before sending again.");
+    }
+    return result;
+  }
+
+  /** The resident assistant messages, interrupts or stops her own child Work on a SubHost (card #676). */
+  actOnRemoteChild(parent: WorkParent, childMainId: string, request: MainParentRequest): Promise<DockToolsResult> {
+    return this.workAction(childMainId, (binding, requestId) => ({
+      kind: "machine_child_action", requestId, childNativeId: binding.route.nativeInstanceId, request,
+      parent: { id: parent.id, name: parent.name.slice(0, MAX_DOCK_TOOL_NAME_CHARS) },
+    }));
+  }
+
+  private async workAction(instanceId: string, build: (binding: RemoteInstanceBinding, requestId: string) =>
+    Extract<MachineWireRecord, { kind: "machine_child_action" | "machine_work_message" }>): Promise<DockToolsResult> {
+    const binding = this.instanceBindings.get(instanceId);
+    if (!binding) throw new Error("That Work is no longer available. Check it with dock_list.");
     const connection = this.liveConnection(binding.machineId);
-    if (!connection) throw new Error("That child Work's Machine is offline. It keeps its work until the Machine reconnects; try again then.");
+    if (!connection) throw new Error("That Work's Machine is offline. Reconnect it and try again.");
     const requestId = randomUUID();
-    // A record the SubHost cannot read drops the whole connection; her name fits a Work message's.
-    const sender = { id: parent.id, name: parent.name.slice(0, MAX_DOCK_TOOL_NAME_CHARS) };
+    const record = build(binding, requestId);
     const result = await new Promise<DockToolsResult>((resolve, reject) => {
-      connection.childActions.set(requestId, { resolve, reject });
-      void writeMachine(connection.socket, { kind: "machine_child_action", requestId, parent: sender, childNativeId: binding.route.nativeInstanceId, request }).catch((error: unknown) => {
-        connection.childActions.delete(requestId);
+      connection.workActions.set(requestId, { resolve, reject });
+      void writeMachine(connection.socket, record).catch((error: unknown) => {
+        connection.workActions.delete(requestId);
         reject(error instanceof Error ? error : new Error(String(error)));
       });
     });
     return dockResultForMain(result, this.routeWithParentIds({
-      hostId: binding.machineId, mainInstanceId: childMainId, nativeInstanceId: binding.route.nativeInstanceId,
+      hostId: binding.machineId, mainInstanceId: instanceId, nativeInstanceId: binding.route.nativeInstanceId,
       mainHostEpoch: this.options.mainHostEpoch, nativeHostEpoch: connection.hostEpoch,
     }));
   }
@@ -962,9 +1013,9 @@ export class MainMachineController implements RemoteInstanceDirectory {
     connection.streams.clear();
     for (const question of connection.modelQuestions.values()) question.abort();
     connection.modelQuestions.clear();
-    // Whether the SubHost did it is unknown; the child Work stays until its parent decides again.
-    for (const action of connection.childActions.values()) action.reject(new Error("The child Work's Machine went offline before it answered, so whether it took effect is unknown. Check the child Work with dock_list once the Machine reconnects."));
-    connection.childActions.clear();
+    // A lost answer cannot tell us whether the Machine took the message or acted on the child.
+    for (const action of connection.workActions.values()) action.reject(new Error("The Machine went offline before it answered. Check the Work with dock_inspect once the Machine reconnects before trying again."));
+    connection.workActions.clear();
     if (markRoutesOffline) void this.markOfflineUnlessConnected(connection.machine.id);
   }
 
@@ -1057,7 +1108,7 @@ export class MainMachineController implements RemoteInstanceDirectory {
       this.nextCandidateOrdinal += 1;
       return { machine, candidateOrdinal: this.nextCandidateOrdinal };
     });
-    return { machine: admitted.machine, socket, hostEpoch: hello.hostEpoch, streams: new Map(), lastSeenAt: Date.now(), candidateOrdinal: admitted.candidateOrdinal, closed: false, modelQuestions: new Map(), modelAnswers: Promise.resolve(), childActions: new Map() };
+    return { machine: admitted.machine, socket, hostEpoch: hello.hostEpoch, streams: new Map(), lastSeenAt: Date.now(), candidateOrdinal: admitted.candidateOrdinal, closed: false, modelQuestions: new Map(), modelAnswers: Promise.resolve(), workActions: new Map() };
   }
 
   private async consumeMainRecord(connection: MainConnection, record: MachineWireRecord): Promise<void> {
@@ -1080,10 +1131,12 @@ export class MainMachineController implements RemoteInstanceDirectory {
       const invokeDockTool = this.options.invokeDockTool;
       void (async () => {
         try {
+          // An older source would reject the new receipt and drop its entire machine link.
+          if (needsMachineV2(record.request) && !supportsMachineV2(connection.socket)) throw new Error(UPDATE_FOR_MESSAGES);
           const result = await invokeDockTool(source.mainInstanceId, connection.machine.id, record.request);
           await writeMachine(connection.socket, { kind: "machine_tool_response", requestId: record.requestId, ok: true, result });
         } catch (error) {
-          await writeMachine(connection.socket, { kind: "machine_tool_response", requestId: record.requestId, ok: false, error: error instanceof Error ? error.message : String(error) }).catch(() => {});
+          await writeMachine(connection.socket, { kind: "machine_tool_response", requestId: record.requestId, ok: false, error: machineError(error) }).catch(() => {});
         }
       })();
       return;
@@ -1098,9 +1151,9 @@ export class MainMachineController implements RemoteInstanceDirectory {
       return;
     }
     if (record.kind === "machine_child_action_result") {
-      const pending = connection.childActions.get(record.requestId);
+      const pending = connection.workActions.get(record.requestId);
       if (!pending) return;
-      connection.childActions.delete(record.requestId);
+      connection.workActions.delete(record.requestId);
       if (record.ok) pending.resolve(record.result);
       else pending.reject(new Error(record.error));
       return;
@@ -1608,6 +1661,8 @@ export class SubHostMachineConnection {
     snapshots: () => InstanceSnapshot[] | Promise<InstanceSnapshot[]>;
     acceptProtocolSocket: (socket: Socket) => void;
     onConnectionChanged?: (connected: boolean) => void | Promise<void>;
+    /** Main has identified the sender; this Host owns the recipient and the delivery receipt. */
+    workDelivery?: (input: WorkDelivery, mainIdentity?: MainIdentity) => Promise<WorkDeliveryReceipt>;
     /** What the resident assistant on Main asks of her own child Works here (card #676). */
     childActions?: (parent: WorkParent, childNativeId: string, request: MainParentRequest) => Promise<DockToolsResult>;
     /** The speed she passes to her child Works here now. */
@@ -1672,6 +1727,7 @@ export class SubHostMachineConnection {
   invokeDockTool(sourceNativeId: string, request: DockToolsRequest): Promise<DockToolsResult> {
     const socket = this.socket;
     if (!this.ready || !socket || socket.destroyed) return Promise.reject(new Error("Main is offline. Reconnect it before using Dock tools."));
+    if (needsMachineV2(request) && !supportsMachineV2(socket)) return Promise.reject(new Error(UPDATE_FOR_MESSAGES));
     const requestId = randomUUID();
     return new Promise<DockToolsResult>((resolve, reject) => {
       this.toolRequests.set(requestId, { resolve, reject });
@@ -1761,6 +1817,7 @@ export class SubHostMachineConnection {
   private async openConnection(): Promise<void> {
     const record = this.record as SubHostUpstreamRecord;
     const socket = connect({
+      ALPNProtocols: [MACHINE_V2],
       host: this.options.address,
       port: this.options.port,
       key: record.identity.privateKeyPem,
@@ -1922,12 +1979,17 @@ export class SubHostMachineConnection {
       void this.options.parentSpeed?.(record.parentId, record.tier).catch(() => { /* A child Work that cannot take it keeps its speed. */ });
       return;
     }
-    if (record.kind === "machine_child_action") {
-      const act = this.options.childActions;
+    if (record.kind === "machine_child_action" || record.kind === "machine_work_message") {
       void (async () => {
         try {
-          if (!act) throw new Error("This Machine does not run child Works for Main.");
-          const result = await act(record.parent, record.childNativeId, record.request);
+          let result: DockToolsResult;
+          if (record.kind === "machine_work_message") {
+            if (!supportsMachineV2(socket) || !this.options.workDelivery) throw new Error(UPDATE_FOR_MESSAGES);
+            result = await this.options.workDelivery(record.delivery, record.mainIdentity);
+          } else {
+            if (!this.options.childActions) throw new Error("This Machine does not run child Works for Main.");
+            result = await this.options.childActions(record.parent, record.childNativeId, record.request);
+          }
           await writeMachine(socket, { kind: "machine_child_action_result", requestId: record.requestId, ok: true, result });
         } catch (error) {
           await writeMachine(socket, { kind: "machine_child_action_result", requestId: record.requestId, ok: false, error: machineError(error) }).catch(() => {});
@@ -2070,8 +2132,10 @@ export class SubHostDockToolsPort implements DockToolsHostPort {
     if (request.type === "deliver" || request.type === "models" || local.answersLocally(sourceInstanceId, request)) return local.invokeDockTool(sourceInstanceId, request);
     if (!this.dockToolsEnabled(sourceInstanceId)) return Promise.reject(new Error("Dock tools are off for this instance. Use /dock-tools on first."));
     return this.options.upstream.invokeDockTool(sourceInstanceId, request).then(async (result) => {
-      // Main names the new child Work by its own ID; remember it so the parent can use that ID here.
-      if (request.type === "spawn") await local.noteSpawnedChild(sourceInstanceId, request.operationId, result);
+      // A task normally installs the IDs before delivery; creation alone still leaves a child to reach.
+      if (request.type === "spawn" && result.type === "spawn" && result.taskStatus === "failed") {
+        await local.noteSpawnedChild(sourceInstanceId, request.operationId, result);
+      }
       return withCurrentMachine(result, this.options.upstream.machineId());
     });
   }
@@ -2184,6 +2248,16 @@ function parseMachineRecord(line: string): MachineWireRecord {
   if (kind === "machine_parent_message_ack") {
     wireExact(value, ["kind", "requestId", "error"]);
     return { kind, requestId: wireText(value.requestId, "parent message ID", 128), ...(value.error === undefined ? {} : { error: wireText(value.error, "parent message error", 2_048) }) };
+  }
+  if (kind === "machine_work_message") {
+    wireExact(value, ["kind", "requestId", "delivery", "mainIdentity"]);
+    const delivery = parseWorkDelivery(value.delivery);
+    const requestId = wireText(value.requestId, "Work delivery ID", 128);
+    if (value.mainIdentity === undefined) return { kind, requestId, delivery };
+    const identity = wireObject(value.mainIdentity, "Main Work IDs");
+    wireExact(identity, ["child", "parent"]);
+    const mainIdentity = { child: wireText(identity.child, "child ID", 128), parent: wireText(identity.parent, "parent ID", 128) };
+    return { kind, requestId, delivery, mainIdentity };
   }
   if (kind === "machine_child_action") {
     wireExact(value, ["kind", "requestId", "parent", "childNativeId", "request"]);

@@ -250,22 +250,7 @@ export class DockHost {
       stop: async (instanceId, operationId) => { const result = await this.registry.stop(instanceId, operationId); return observationStatus(result.instance); },
       create: (input) => this.operationLedger.run(systemToolOperation(input.operationId, "intent"), "dock.create", input, () => createDockSystem(systemPort, input)),
       system: (input) => readDockSystem(systemPort, input),
-      send: async (input) => {
-        const result = await this.instanceManager.submit({
-          operationId: input.operationId,
-          instanceId: input.instanceId,
-          message: input.message,
-          delivery: input.delivery,
-        });
-        return {
-          target: this.registry.observationStatus(result.instance.id),
-          receipt: {
-            delivery: result.receipt.delivery,
-            queued: result.receipt.queued,
-            acceptedAt: result.receipt.acceptedAt,
-          },
-        };
-      },
+      send: (input) => this.instanceManager.deliverWork(input),
     });
     this.faultDrainTimeoutMs = Math.max(1, options.faultDrainTimeoutMs ?? 5_000);
     this.initialize = options.initialize;

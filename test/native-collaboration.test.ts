@@ -58,15 +58,6 @@ test("spawn preserves a visible child and never sends an unconfirmed task twice"
   assert.ok(result.error, "the parent is told to inspect before sending again"); assert.equal(sends, 1);
 });
 
-test("a delegated task reaches the child as the parent's words, never as an owner slash command", async () => {
-  let message = "";
-  await spawnDockWorker(source, { ...request, task: "/extension-write" }, {
-    create: async () => ({ type: "create", instance: child }),
-    send: async input => { message = input.message; return { target: child } as never; },
-  });
-  assert.equal(message, `[Agent message from "Coordinator"]\n/extension-write`);
-});
-
 test("native collaboration wire validates tool selections, delivery and terminal controls", async () => {
   const { parseDockToolsRequest, parseDockToolsResult } = await import("../src/core/dock-tools-codec.js");
   const spawn = { ...request, createDirectory: true, model: { provider: "local", id: "model" }, thinkingLevel: "low", allowedTools: ["read", "grep"] };
@@ -224,8 +215,7 @@ test("what a child Work owes its parent is settled by the numbers of the message
   const helper = new ManagedInstance({ id: "helper", name: "Helper", cwd: process.cwd(), session: new DelayedAgentWorkerConnection("helper"), parentId: parent.id });
   works.set(helper.id, helper);
   messages.childStarted(helper.id);
-  await messages.issueFirstTask(helper.id);
-  await messages.receivedFirstTask(helper.id);
+  await messages.toChild({ id: parent.id, name: "alu" }, "Review.", helper, { task: true });
   parentView.noteWork({ type: "spawn", taskStatus: "accepted", instance: { ...child, id: helper.id, name: "Helper" } });
   sessions.parent.failWorkMessages = 1;
   messages.childLeaving(helper);

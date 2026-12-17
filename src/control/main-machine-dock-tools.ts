@@ -1,6 +1,6 @@
 import { requireHumanTarget } from "../human-target.js";
 import type { AssistantChildrenElsewhere } from "./assistant-children-elsewhere.js";
-import { assertChildMayRequest, sendDockMessage, spawnDockWorker } from "./native-collaboration.js";
+import { assertChildMayRequest, createDockWork, sendDockMessage, spawnDockWorker } from "./native-collaboration.js";
 import { OperationLedger } from "./operation-ledger.js";
 import { createDockSystem, readDockSystem } from "./system-tools.js";
 import { withCurrentMachine, type DockToolsHostPort, type DockToolsMutationPort, type DockToolsRequest, type DockToolsResult, type LocalDockToolsHostPort, type ObservationDeliverySink } from "../core/dock-tools.js";
@@ -69,18 +69,25 @@ export class MainMachineDockToolsAuthority {
     // Alu Dock, whose child Works are all helpers.
     assertChildMayRequest(source, request, false);
     this.ensureSource(sourceMainId, sourceMachineId);
+    const execute = () => this.perform(source, snapshots, sourceMachineId, request);
+    if (request.type === "create" || request.type === "spawn" || request.type === "send") {
+      return this.toolOperations.run(request.operationId, `dock.${request.type}`, { sourceMainId, request }, execute);
+    }
+    return execute();
+  }
+
+  private async perform(source: InstanceSnapshot, snapshots: InstanceSnapshot[], sourceMachineId: string, request: DockToolsRequest): Promise<DockToolsResult> {
+    const sourceMainId = source.id;
     if (request.type === "list" || request.type === "inspect" || request.type === "watch" || request.type === "cancel") {
       const result = await this.observation.observe(sourceMainId, request);
       if (result.type !== "watch" || result.status !== "completed" || !await this.onSubHost(sourceMachineId)) return result;
       return { ...result, completion: withReplyShortened(result.completion, SUBHOST_REPLY_CHARS) };
     }
-    const send: DockToolsMutationPort["send"] = async (input) => {
-      const result = await this.options.localClient.prompt(input.instanceId, input.message, input.delivery, input.operationId);
-      return { target: observationStatus(result.instance), receipt: result.receipt };
-    };
+    const send: DockToolsMutationPort["send"] = (input) => this.options.instances().deliverWork(input);
     if (request.type === "spawn") {
       const resident = this.options.isResidentAssistant?.(sourceMainId) === true;
       const hostId = request.machine === undefined ? sourceMachineId : await this.spawnMachine(request, sourceMachineId, resident);
+      this.options.controller().requireWorkMessages(hostId);
       const elsewhere = hostId === sourceMachineId ? undefined : this.options.childrenElsewhere;
       if (hostId !== sourceMachineId && !elsewhere) throw new Error("This Main cannot start child Works on other Machines. No Work was created.");
       return spawnDockWorker(source, request, {
@@ -120,14 +127,13 @@ export class MainMachineDockToolsAuthority {
     }
     if (request.type === "machines") return { type: "machines", machines: await this.options.controller().machines() };
     if (request.type === "create" || request.type === "system") {
-      const execute = async () => {
-        const targetMachine = resolveCreateMachine(await this.options.controller().machines(), sourceMachineId, request.machine);
-        if (!targetMachine.available) throw new Error(`Machine ${JSON.stringify(targetMachine.name)} is offline. Reconnect it and try again.`);
-        return request.type === "create"
-          ? createDockSystem(this.options.localClient, request, targetMachine.hostId)
-          : readDockSystem(this.options.localClient, request, targetMachine.hostId);
-      };
-      return request.type === "create" ? this.toolOperations.run(request.operationId, "dock.create", { sourceMainId, request }, execute) : execute();
+      const targetMachine = resolveCreateMachine(await controller.machines(), sourceMachineId, request.machine);
+      if (!targetMachine.available) throw new Error(`Machine ${JSON.stringify(targetMachine.name)} is offline. Reconnect it and try again.`);
+      if (request.type === "system") return readDockSystem(this.options.localClient, request, targetMachine.hostId);
+      if (request.task !== undefined) controller.requireWorkMessages(targetMachine.hostId);
+      return createDockWork(source, request, {
+        create: (input) => createDockSystem(this.options.localClient, input, targetMachine.hostId), send,
+      });
     }
     if (request.type === "send") return sendDockMessage(source, request, {
       send,

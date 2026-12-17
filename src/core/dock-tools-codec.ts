@@ -1,4 +1,5 @@
 import { MAX_MODEL_ID_CHARS, MAX_MODEL_PROVIDER_CHARS, parseControlRequest, parseModelRef, parseResourceContentResult, parseSystemCatalogResult, parseSettingDto } from "../control/protocol.js";
+import { workMessageSender } from "./work-message.js";
 import { parseModelSpeedSelection } from "./model-speed.js";
 import {
   MAX_CHILD_LAST_WORDS_CHARS,
@@ -9,8 +10,8 @@ import {
   MAX_CHILD_MODEL_PROBLEM_CHARS,
   parseChildModelEntries,
   type DockToolsRequest,
+  type WorkDelivery,
   type WorkMessage,
-  type WorkMessageSender,
 } from "./dock-tools.js";
 import { parseDeliverableDto } from "./instance-deliverables.js";
 import {
@@ -139,10 +140,27 @@ export function parseDockToolsRequest(raw: unknown): DockToolsRequest {
   };
 }
 
+/** Private Main → owner delivery, never a Dock tool argument or public command. */
+export function parseWorkDelivery(raw: unknown): WorkDelivery {
+  const value = record(raw, "Work delivery");
+  exactKeys(value, ["operationId", "instanceId", "message"], "Work delivery");
+  const message = parseWorkMessage(value.message);
+  if (message.type !== "message" || !(message.from.relation === "peer" || (message.from.relation === "parent" && message.task))) {
+    throw new Error("Only peer messages and initial tasks use this delivery");
+  }
+  return {
+    operationId: boundedString(value.operationId, 128, "Work delivery operation ID"),
+    instanceId: boundedString(value.instanceId, 128, "Work delivery recipient ID"),
+    message,
+  };
+}
+
 /** Shared by the Host that writes a Work message and the Worker that receives it. */
 export function parseWorkMessage(raw: unknown): WorkMessage {
   const value = record(raw, "Work message");
-  const from = parseWorkMessageSender(value.from);
+  exactKeys(record(value.from, "Work message sender"), ["relation", "id", "name"], "Work message sender");
+  const from = workMessageSender(value.from);
+  if (!from) throw new Error("Work message sender is invalid");
   if (value.type === "message") {
     exactKeys(value, ["type", "from", "text", "task", "delivery", "done", "number", "settlesThrough"], "Work message");
     if (value.task !== undefined && (value.task !== true || from.relation === "child")) throw new Error("Work message task flag is invalid");
@@ -168,16 +186,6 @@ export function parseWorkMessage(raw: unknown): WorkMessage {
     ...(value.error === undefined ? {} : { error: boundedString(value.error, MAX_CHILD_LAST_WORDS_CHARS, "Child stop error") }),
     ...(value.lastWords === undefined ? {} : { lastWords: boundedString(value.lastWords, MAX_CHILD_LAST_WORDS_CHARS, "Child last words") }),
     ...(value.settlesThrough === undefined ? {} : { settlesThrough: nonNegativeInteger(value.settlesThrough, "Messages settled") }),
-  };
-}
-
-function parseWorkMessageSender(raw: unknown): WorkMessageSender {
-  const value = record(raw, "Work message sender");
-  exactKeys(value, ["relation", "id", "name"], "Work message sender");
-  return {
-    relation: oneOf(value.relation, ["parent", "child", "peer"] as const, "Work message sender relation"),
-    id: boundedString(value.id, 128, "Work message sender ID"),
-    name: boundedString(value.name, MAX_DOCK_TOOL_NAME_CHARS, "Work message sender name"),
   };
 }
 

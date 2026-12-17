@@ -204,11 +204,6 @@ export interface DockToolsMutationPort {
   send(input: WorkDelivery): Promise<WorkDeliveryReceipt>;
 }
 
-/** Whether a Work's input is another Work's message that dockMessageText wrapped, not its user speaking. */
-export function isDockMessageText(text: string): boolean {
-  return /^\[Agent message from "(?:[^"\\\n]|\\.)*"\]\n/u.test(text);
-}
-
 /**
  * The Host a Work runs on marks that Work's Machine in Main's list. Main's answer to a SubHost never
  * carries the mark, so a SubHost of an earlier release still accepts it.

@@ -11,7 +11,7 @@ import {
   type AssistantRequest,
   type AssistantResultFor,
 } from "../core/assistant.js";
-import { isDockMessageText } from "../core/dock-tools.js";
+import { workMessageInfo } from "../core/work-message.js";
 import { extractDockAttachmentContext } from "../pi/dock-attachment-context.js";
 import { WATCH_NOTICE_TYPE, WORK_MESSAGE_TYPE, WORK_WAKE_TYPE } from "../worker/dock-tools-client.js";
 
@@ -131,9 +131,11 @@ const WORK_SPEAKS = new Set<string>([WORK_MESSAGE_TYPE, WATCH_NOTICE_TYPE]);
 const DOCK_ONLY = new Set<string>([WORK_WAKE_TYPE, ASSISTANT_STATUS_NOTE, ASSISTANT_DOCK_NOTE]);
 
 /** A message that is neither the owner's nor hers: another Work's words, or another notice; undefined for Dock's own notes to the model. */
-function extensionEntry(base: { entryId: string; at: string }, customType: unknown, content: string | readonly Block[] | undefined): Omit<AssistantEntry, "parentId"> | undefined {
+function extensionEntry(base: { entryId: string; at: string }, customType: unknown, content: string | readonly Block[] | undefined, details: unknown): Omit<AssistantEntry, "parentId"> | undefined {
   if (typeof customType === "string" && DOCK_ONLY.has(customType)) return undefined;
-  return withText({ ...base, kind: typeof customType === "string" && WORK_SPEAKS.has(customType) ? "work" : "notice" }, contentText(content));
+  const workMessage = customType === WORK_MESSAGE_TYPE ? workMessageInfo(details) : undefined;
+  const kind = typeof customType === "string" && WORK_SPEAKS.has(customType) ? "work" : "notice";
+  return withText({ ...base, kind, ...(workMessage ? { workMessage } : {}) }, contentText(content));
 }
 
 /**
@@ -145,7 +147,7 @@ function extensionEntry(base: { entryId: string; at: string }, customType: unkno
 export function assistantEntryOf(entry: SessionEntry, attachmentContextKey: Uint8Array): Omit<AssistantEntry, "parentId"> | undefined {
   const base = { entryId: entry.id, at: entry.timestamp };
   if (entry.type === "compaction" || entry.type === "branch_summary") return withText({ ...base, kind: "summary" }, entry.summary);
-  if (entry.type === "custom_message") return extensionEntry(base, entry.customType, entry.content as string | Block[]);
+  if (entry.type === "custom_message") return extensionEntry(base, entry.customType, entry.content as string | Block[], entry.details);
   if (entry.type !== "message") return undefined;
   const message = entry.message as unknown as { role: string } & Record<string, unknown>;
   switch (message.role) {
@@ -153,8 +155,7 @@ export function assistantEntryOf(entry: SessionEntry, attachmentContextKey: Uint
       const raw = contentText(message.content as string | Block[]);
       const { text, attachments } = extractDockAttachmentContext(raw, attachmentContextKey);
       const files = attachments?.length ? `\n[attachments: ${attachments.map((attachment) => attachment.name).join(", ")}]` : "";
-      // Another Work's message delivered into her input, as dock_send between top-level Works does.
-      return withText({ ...base, kind: isDockMessageText(text) ? "work" : "user" }, `${text}${files}`);
+      return withText({ ...base, kind: "user" }, `${text}${files}`);
     }
     case "assistant": {
       const blocks = Array.isArray(message.content) ? message.content as Block[] : [];
@@ -170,7 +171,7 @@ export function assistantEntryOf(entry: SessionEntry, attachmentContextKey: Uint
     case "bashExecution":
       return withText({ ...base, kind: "bash" }, `$ ${String(message.command ?? "")}\n${String(message.output ?? "")}`);
     case "custom":
-      return extensionEntry(base, message.customType, message.content as string | Block[]);
+      return extensionEntry(base, message.customType, message.content as string | Block[], message.details);
     case "branchSummary":
     case "compactionSummary":
       return withText({ ...base, kind: "summary" }, String(message.summary ?? ""));
@@ -179,9 +180,16 @@ export function assistantEntryOf(entry: SessionEntry, attachmentContextKey: Uint
   }
 }
 
-/** Whether this session entry is the owner speaking: his own message, not one another Work sent into her input. */
-export function ownerSpoke(entry: SessionEntry, attachmentContextKey: Uint8Array): boolean {
-  return assistantEntryOf(entry, attachmentContextKey)?.kind === "user";
+/** An unrelated earlier user prompt must not become the source of a new Work report or reminder. */
+export function latestOwnerInput(branch: SessionEntry[], attachmentContextKey: Uint8Array): string | undefined {
+  for (let index = branch.length - 1; index >= 0; index--) {
+    const entry = branch[index]!;
+    if (entry.type === "message" && entry.message.role === "user") return entry.id;
+    if (entry.type !== "custom_message" && !(entry.type === "message" && entry.message.role === "custom")) continue;
+    const kind = assistantEntryOf(entry, attachmentContextKey)?.kind;
+    if (kind === "work" || kind === "notice") break;
+  }
+  return undefined;
 }
 
 function ownToolAction(input: unknown): Record<string, unknown> {

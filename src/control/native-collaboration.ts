@@ -1,5 +1,5 @@
-import { ASSISTANT_CHILD_THINKING_LEVEL, childTaskOperation, dockMessageText } from "../core/dock-tools.js";
-import type { DockToolsMutationPort, DockToolsRequest, DockToolsResult } from "../core/dock-tools.js";
+import { ASSISTANT_CHILD_THINKING_LEVEL } from "../core/dock-tools.js";
+import type { DockToolsMutationPort, DockToolsRequest, DockToolsResult, WorkDeliveryReceipt } from "../core/dock-tools.js";
 import type { InstanceSnapshot } from "../core/instance-dto.js";
 import { MISSING_WORKING_DIRECTORY } from "../core/local-path.js";
 import { systemToolOperation } from "./system-tools.js";
@@ -30,7 +30,7 @@ export function childCreationOperation(spawnOperationId: string): string {
  */
 const CHILD_MESSAGES_ELSEWHERE = "Messages between a Work and its child Works are delivered by the machine they run on, and that machine did not take this one. Name the child Work as dock_list shows it; if that does not help, update Alu Dock on that machine.";
 
-/** A top-level Work's message to another top-level Work, through the target's input, for local and Main-routed sources. */
+/** The Host names the source; neither the sender nor the message text may supply an identity. */
 export async function sendDockMessage(
   source: InstanceSnapshot,
   request: Extract<DockToolsRequest, { type: "send" }>,
@@ -38,29 +38,58 @@ export async function sendDockMessage(
     /** Resolves a named target among the Works this source may see. */
     resolveTarget(target: string): InstanceSnapshot;
   },
-): Promise<Extract<DockToolsResult, { type: "send" }>> {
+): Promise<WorkDeliveryReceipt> {
   if (source.parentId !== undefined) throw new Error(CHILD_MESSAGES_ELSEWHERE);
   if (request.target === undefined) throw new Error("Name the Work to message with target.");
   const target = port.resolveTarget(request.target);
-  if (target.parentId === source.id || request.done !== undefined) throw new Error(CHILD_MESSAGES_ELSEWHERE);
-  const { target: delivered, receipt } = await port.send({
+  if (target.parentId !== undefined || request.done !== undefined) throw new Error(CHILD_MESSAGES_ELSEWHERE);
+  return port.send({
     operationId: request.operationId,
     instanceId: target.id,
-    message: dockMessageText(source.displayName, request.message),
-    // The target Worker decides atomically: start now if idle, otherwise join its next step.
-    delivery: request.delivery ?? "auto",
+    message: {
+      type: "message", from: { relation: "peer", id: source.id, name: source.displayName },
+      text: request.message, delivery: request.delivery ?? "auto",
+    },
   });
-  return { type: "send", target: delivered, receipt: { delivery: receipt.delivery, queued: receipt.queued, acceptedAt: receipt.acceptedAt } };
 }
 
-/**
- * One orchestration path for local and Main-routed children. The owning Host performs each effect. The task
- * reaches the child as its first prompt, since its conversation has not started; its result comes back as a message.
- */
+type CreatePort = Pick<DockToolsMutationPort, "create" | "send">;
+
+/** Creation and handing over a task are separate outcomes. Only the creator can mark a first assignment. */
+export async function createDockWork(
+  source: InstanceSnapshot,
+  request: Extract<DockToolsRequest, { type: "create" }>,
+  port: CreatePort,
+): Promise<DockToolsResult> {
+  const created = await port.create(request);
+  if (created.type !== "create") throw new Error("Work creation returned an unexpected result. Inspect Dock before retrying.");
+  if (request.task === undefined) return created;
+  return { ...created, ...await assignTask(source, created, request.operationId, request.task, "peer", port) };
+}
+
+async function assignTask(
+  source: InstanceSnapshot, created: Extract<DockToolsResult, { type: "create" }>,
+  operationId: string, text: string, relation: "peer" | "parent", port: CreatePort,
+): Promise<Omit<Extract<DockToolsResult, { type: "spawn" }>, "type">> {
+  try {
+    const sent = await port.send({
+      operationId, instanceId: created.instance.id,
+      message: {
+        type: "message", from: { relation, id: source.id, name: source.displayName },
+        text, task: true, ...(relation === "parent" ? { number: 0 } : {}),
+      },
+    });
+    return { instance: sent.target, taskStatus: "accepted" };
+  } catch (error) {
+    return { instance: created.instance, taskStatus: "failed", error: `Work created, but task acceptance was not confirmed. Inspect it before sending the task again. ${error instanceof Error ? error.message : String(error)}` };
+  }
+}
+
+/** One orchestration path for local and Main-routed children. The owning Host performs each effect. */
 export async function spawnDockWorker(
   source: InstanceSnapshot,
   request: Extract<DockToolsRequest, { type: "spawn" }>,
-  port: Pick<DockToolsMutationPort, "create" | "send">,
+  port: CreatePort,
   /** Supplied only by the Host's resident-assistant identity check, never by the request. */
   residentAssistant = false,
 ): Promise<Extract<DockToolsResult, { type: "spawn" }>> {
@@ -68,10 +97,11 @@ export async function spawnDockWorker(
   // model goes through the target's normal Pi default; her chat settings are not engineering defaults.
   // Pi still clamps the requested thinking level to what the selected model supports.
   const thinkingLevel = request.thinkingLevel ?? (request.sessionFile ? undefined : residentAssistant ? ASSISTANT_CHILD_THINKING_LEVEL : source.executor.thinkingLevel);
+  const operationId = childCreationOperation(request.operationId);
   let created: Awaited<ReturnType<typeof port.create>>;
   try {
     created = await port.create({
-      type: "create", operationId: childCreationOperation(request.operationId),
+      type: "create", operationId, task: request.task,
       cwd: request.cwd ?? source.cwd, name: request.name,
       ...(request.createDirectory ? { createDirectory: true } : {}),
       model: request.model ?? (residentAssistant || request.sessionFile ? undefined : source.executor.model),
@@ -89,12 +119,5 @@ export async function spawnDockWorker(
     throw new Error(`${error.message}. If the task calls for this new directory, start the child Work again with createDirectory=true.`);
   }
   if (created.type !== "create") throw new Error("Worker creation returned an unexpected result. Inspect Dock before retrying.");
-  let sent: Awaited<ReturnType<typeof port.send>>;
-  try {
-    sent = await port.send({ operationId: childTaskOperation(childCreationOperation(request.operationId)), instanceId: created.instance.id, message: dockMessageText(source.displayName, request.task), delivery: "followUp" });
-  } catch (error) {
-    // The child exists; an interrupted response cannot prove the task was never accepted.
-    return { type: "spawn", instance: created.instance, taskStatus: "failed", error: `Worker created, but task acceptance was not confirmed. Inspect this worker before sending the task again. ${error instanceof Error ? error.message : String(error)}` };
-  }
-  return { type: "spawn", instance: sent.target, taskStatus: "accepted" };
+  return { type: "spawn", ...await assignTask(source, created, operationId, request.task, "parent", port) };
 }

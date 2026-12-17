@@ -75,7 +75,7 @@ export class AssistantChildrenElsewhere implements MainRemoteChildren, RemoteChi
     const child = this.children.get(route.snapshot.creationOperationId);
     if (child?.machineId !== machineId || route.snapshot.parentId !== parentId || !this.hers(child, parentId)) throw new Error(PARENT_GONE);
     // She knows it by Main's ID, from her dock_spawn result and dock_list.
-    await this.port.deliver(parentId, { ...message, from: { ...message.from, id: route.mainInstanceId } });
+    await this.port.deliver(parentId, { ...message, from: { relation: "child", id: route.mainInstanceId, name: route.snapshot.displayName } });
   }
 
   reconciled(machineId: string, routes: readonly MachineRouteRecord[], connected: boolean): void {

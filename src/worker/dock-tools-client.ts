@@ -6,14 +6,12 @@ import {
   type ObservedInstanceStatus,
 } from "../core/instance-observation.js";
 import { MAX_CHILD_LAST_WORDS_CHARS, type DockToolsResult, type ChildModelList, type ChildStopReason, type WorkMessage } from "../core/dock-tools.js";
+import type { WorkMessageInfo } from "../core/instance-dto.js";
 import { modelLabel } from "../core/instance-display-name.js";
 import { MAX_MODEL_ID_CHARS, MAX_MODEL_PROVIDER_CHARS } from "../control/protocol.js";
 import type { ChildWaitResult } from "./child-messages.js";
 
-/**
- * A message between a Work and its parent or child Work in the conversation (card #666). The model reads it
- * as user text, so its first line says whose words it is; clients show it as a message from that Work.
- */
+/** The engine keeps Work mail distinct from human input across replay and provider changes. */
 export const WORK_MESSAGE_TYPE = "dock-work-message";
 /** Where a Work shows whether its Dock tools are on; clients read the switch's state under this key. */
 export const DOCK_TOOLS_STATUS_KEY = "Dock tools";
@@ -29,13 +27,10 @@ export const WORK_WAKE_TYPE = "dock-work-wake";
 /** A dock_watch notice in the conversation. */
 export const WATCH_NOTICE_TYPE = "dock-tools-watch";
 
-/** What clients use to style a Work message; its first line already says it to the model and the reader. */
-export interface WorkMessageDetails {
-  /** Session receipt when this Worker keeps its inbox with the conversation. */
+/** Persist addresses separately from rendered content, including when another Work copies this history. */
+interface WorkMessageDetails extends WorkMessageInfo {
+  recipient?: string;
   receiptId?: string;
-  from: "parent" | "child";
-  done?: true;
-  stopped?: true;
 }
 
 const CHILD_STOP_REASONS: Record<ChildStopReason, string> = {
@@ -53,6 +48,8 @@ const CHILD_STOP_REASONS: Record<ChildStopReason, string> = {
 export function workMessageSourceLine(message: WorkMessage, stillOwed = false): string {
   const name = inline(message.from.name);
   if (message.type === "child_stopped") return `[子 Work「${name}」异常停止]`;
+  if (message.task) return `[来自${message.from.relation === "parent" ? "父 " : ""}Work「${name}」· 初始任务]`;
+  if (message.from.relation === "peer") return `[来自 Work「${name}」]`;
   if (message.from.relation === "parent") return `[来自父 Work「${name}」]`;
   if (!message.done) return `[来自子 Work「${name}」]`;
   return stillOwed ? `[来自子 Work「${name}」· 已完成，你后来发的消息它还没回]` : `[来自子 Work「${name}」· 已完成]`;
@@ -76,12 +73,12 @@ export function watchNoticeEntry(notification: ObservationNotification): { custo
 }
 
 /** The custom message Pi records for a Work message. */
-export function workMessageEntry(message: WorkMessage, stillOwed = false, receiptId?: string): { customType: string; content: string; display: true; details: WorkMessageDetails } {
+export function workMessageEntry(message: WorkMessage, stillOwed: boolean, recipient?: string, receiptId?: string): { customType: string; content: string; display: true; details: WorkMessageDetails } {
+  const kind = message.type === "child_stopped" ? "stopped" : message.task ? "task"
+    : message.done ? "result" : message.from.relation === "child" ? "progress" : "message";
   const details: WorkMessageDetails = {
-    from: message.from.relation,
-    ...(receiptId === undefined ? {} : { receiptId }),
-    ...(message.type === "message" && message.done ? { done: true as const } : {}),
-    ...(message.type === "child_stopped" ? { stopped: true as const } : {}),
+    kind, from: message.from, recipient, receiptId,
+    ...(kind === "result" && stillOwed ? { stillOwed: true } : {}),
   };
   return { customType: WORK_MESSAGE_TYPE, content: renderWorkMessage(message, stillOwed), display: true, details };
 }
@@ -158,12 +155,11 @@ export function renderDockToolsResult(result: DockToolsResult, context: RenderCo
     return `Made ${inline(result.deliverable.name)} available for temporary download (${result.deliverable.sizeBytes} bytes). A client supporting Dock downloads lists it under this Work's files. This does not create a URL: tell the user the filename, do not invent sandbox: or file: download links. The source file must remain unchanged and available.`;
   }
   if (result.type === "create") {
-    return `${result.defaultSaved ? "Directory default saved. " : ""}Created ${identity(result.instance)} in ${inline(result.instance.cwd, 180)}. Collaboration tools are available in the new work.`;
-  }
-  if (result.type === "send") {
-    return `Sent a Dock message to ${identity(result.target)}${result.receipt.queued ? "; it is waiting in that instance’s Queue" : ""}. The message carries your worker identity.${result.error === undefined ? "" : ` ${result.error}`}`;
+    const task = result.taskStatus === "accepted" ? " Initial assignment received." : result.error ? ` ${result.error}` : "";
+    return `${result.defaultSaved ? "Directory default saved. " : ""}Created ${identity(result.instance)} in ${inline(result.instance.cwd, 180)}.${task} Collaboration tools are available in the new work.`;
   }
   if (result.type === "work_message") {
+    if (result.to === "peer") return `Sent a Dock message to ${identity(result.target)}. It was received as a message from your Work.`;
     if (result.to === "parent") return result.done
       ? "Your final result reached your parent Work. Your turn ends here."
       : "Your message reached your parent Work. Keep working; its answer arrives as a message from it.";

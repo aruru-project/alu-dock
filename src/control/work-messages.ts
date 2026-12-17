@@ -1,5 +1,5 @@
 import { INITIAL_WORK_PROGRESS, type WorkProgress } from "../core/work-progress.js";
-import { shortenLastWords, type DockToolsRequest, type DockToolsResult, type WorkMessage, type WorkMessageSender } from "../core/dock-tools.js";
+import { shortenLastWords, type DockToolsRequest, type DockToolsResult, type WorkDelivery, type WorkDeliveryReceipt, type WorkMessage, type WorkMessageSender } from "../core/dock-tools.js";
 import type { InstanceSnapshot } from "../core/instance-dto.js";
 import type { ObservedInstanceStatus } from "../core/instance-observation.js";
 import type { ManagedInstance } from "../core/managed-instance.js";
@@ -19,12 +19,12 @@ interface WorkMessagesPort {
   children(parentId: string): InstanceSnapshot[];
   /** A child Work's parent while it can take messages: one running here, or the resident assistant on Main. */
   parent(child: InstanceSnapshot): WorkMessageRecipient | undefined;
-  save?(childId: string, progress: WorkProgress, effect: "pre_effect" | "post_effect"): Promise<void>;
+  save?(childId: string, progress: WorkProgress, effect: "pre_effect" | "post_effect", mainIdentity?: MainIdentity): Promise<void>;
   now(): string;
 }
 
 /** The IDs Main gave a child Work created on this SubHost and its parent; the parent names them by these. */
-interface MainIdentity { child: string; parent?: string }
+export interface MainIdentity { child: string; parent?: string }
 
 type SendRequest = Extract<DockToolsRequest, { type: "send" }>;
 type WorkMessageResult = Extract<DockToolsResult, { type: "work_message" }>;
@@ -67,24 +67,18 @@ export class WorkMessages {
     this.ledgers.set(childId, { ...progress, takingBack: 0, held: [] });
   }
 
-  async issueFirstTask(id: string): Promise<void> {
-    const ledger = this.ledger(id);
-    if (ledger.next !== 0) return;
-    ledger.next = 1;
-    await this.save(id, ledger, "pre_effect");
-  }
-
   restoreInbox(id: string, progress: WorkProgress): void {
     const ledger = this.ledger(id);
     ledger.handed = Math.max(ledger.handed, progress.handed);
     if (progress.checkedThrough !== undefined) ledger.checkedThrough = Math.max(ledger.checkedThrough ?? -1, progress.checkedThrough);
   }
 
-  async receivedFirstTask(id: string): Promise<void> {
-    const ledger = this.ledger(id);
-    if (ledger.handed >= 0) return;
-    ledger.handed = 0;
-    await this.save(id, ledger);
+  /** A top-level Work accepts peer messages in the same order as its other Work messages. */
+  async toPeer(target: ManagedInstance, message: WorkDelivery["message"]): Promise<WorkDeliveryReceipt> {
+    if (target.parentId !== undefined || message.from.relation !== "peer") throw new Error("Only top-level Works can exchange peer messages. Check dock_list.");
+    if (target.snapshot().lifecycle !== "active") throw new Error("That Work is not running. Check dock_list before sending another message.");
+    await this.deliver(target, message);
+    return { type: "work_message", to: "peer", target: observationStatus(target.snapshot()), acceptedAt: this.port.now() };
   }
 
   /** The source's own child Work that `target` names, by ID, Main's ID, key, name or ID prefix. */
@@ -122,15 +116,16 @@ export class WorkMessages {
   }
 
   /** A parent's message to its own child Work; a parent on Main sends it through Main. */
-  async toChild(parent: WorkParent, text: string, child: ManagedInstance): Promise<WorkMessageResult> {
-    if (child.snapshot().lifecycle !== "active") throw new Error("That child Work is no longer running, so it cannot receive messages. Check it with dock_list.");
+  async toChild(parent: WorkParent, text: string, child: ManagedInstance, initial?: { task: true; mainIdentity?: MainIdentity }): Promise<WorkDeliveryReceipt> {
+    if (child.parentId !== parent.id || child.snapshot().lifecycle !== "active") throw new Error("That child Work is no longer running, so it cannot receive messages. Check it with dock_list.");
     const ledger = this.ledger(child.id);
-    const number = Math.max(1, ledger.next); // 0 belongs only to the initial spawn prompt.
-    ledger.next = number + 1;
+    const number = initial ? 0 : Math.max(1, ledger.next);
+    ledger.next = Math.max(ledger.next, number + 1);
     await this.deliver(child, async () => {
-      // Never send a number another Host run could reuse.
-      await this.save(child.id, ledger, "pre_effect");
-      return { type: "message", from: { relation: "parent", id: parent.id, name: parent.name }, text, number };
+      // Save the number and Main's IDs before a fast child can answer, even before spawn returns.
+      await this.save(child.id, ledger, "pre_effect", initial?.mainIdentity);
+      if (initial?.mainIdentity) this.rememberMainIdentity(child.id, initial.mainIdentity);
+      return { type: "message", from: { relation: "parent", id: parent.id, name: parent.name }, text, number, ...(initial ? { task: true } : {}) };
     }, () => {
       ledger.handed = Math.max(ledger.handed, number);
       return this.save(child.id, ledger);
@@ -249,8 +244,8 @@ export class WorkMessages {
     return ledger;
   }
 
-  private save(id: string, { held: _held, takingBack: _takingBack, ...progress }: Ledger, effect: "pre_effect" | "post_effect" = "post_effect"): Promise<void> | undefined {
-    return this.port.save?.(id, progress, effect);
+  private save(id: string, { held: _held, takingBack: _takingBack, ...progress }: Ledger, effect: "pre_effect" | "post_effect" = "post_effect", mainIdentity?: MainIdentity): Promise<void> | undefined {
+    return this.port.save?.(id, progress, effect, mainIdentity);
   }
 
   private childSender(child: InstanceSnapshot): WorkMessageSender {

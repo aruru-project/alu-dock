@@ -128,6 +128,7 @@ const SYSTEM_SCHEMA = {
 const CREATE_SCHEMA = {
   type: "object",
   properties: {
+    task: { type: "string", minLength: 1, maxLength: MAX_DOCK_TOOL_MESSAGE_CHARS, description: "Initial assignment from your Work. Omit to create an idle Work. If delivery is unconfirmed, inspect it before resending." },
     cwd: { type: "string", minLength: 1, maxLength: MAX_DOCK_TOOL_CWD_CHARS },
     systemId: { type: "string", minLength: 1, maxLength: 128, description: "A candidate's id read with dock_system. Omit to use the directory default, then the target Machine setting, then Pi." },
     saveDefault: { type: "boolean" },
@@ -211,7 +212,7 @@ export function topLevelDockTools(options: DockToolOptions = {}): Array<DockTool
     },
     {
       name: "dock_wait", label: "Wait for child Works",
-      description: toolDescription("Wait in this turn for your child Works: until the first message from any of them, until target sends its final result, or with all=true until every child Work you handed work to has sent its final result or stopped. Messages from child Works that arrive meanwhile come back here instead of separately; one that is not a final result, such as a question or a finding, ends the wait at once so you can answer it. Returns early when the user's message, or for a child Work its parent's, reaches you, or the user cancels. Use it only when your turn must not end, such as during a Dock Goal, whose next round would start as soon as your turn ends; otherwise end your turn and the messages wake you."),
+      description: toolDescription("Wait in this turn for your child Works: until the first message from any of them, until target sends its final result, or with all=true until every child Work you handed work to has sent its final result or stopped. Messages from child Works that arrive meanwhile come back here instead of separately; one that is not a final result, such as a question or a finding, ends the wait at once so you can answer it. Returns early for the user's input, a message due now from another Work, or cancellation. Use it only when your turn must not end, such as during a Dock Goal, whose next round would start as soon as your turn ends; otherwise end your turn and the messages wake you."),
       parameters: WAIT_SCHEMA,
       execute: async (params: { target?: string; all?: boolean; timeoutSeconds?: number }, runtime, signal) => {
         if (!runtime.wait) throw new Error("dock_wait is not available in this Work.");
@@ -311,6 +312,7 @@ export function topLevelDockTools(options: DockToolOptions = {}): Array<DockTool
         type: "create",
         operationId: randomUUID(),
         cwd: params.cwd,
+        ...(params.task === undefined ? {} : { task: params.task }),
         ...(params.createDirectory ? { createDirectory: true } : {}),
         ...(params.systemId === undefined ? {} : { systemId: params.systemId }),
         ...(params.saveDefault === undefined ? {} : { saveDefault: params.saveDefault }),

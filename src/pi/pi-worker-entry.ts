@@ -3,7 +3,6 @@ import { join, resolve } from "node:path";
 import { ModelRuntime } from "@earendil-works/pi-coding-agent";
 
 import type { AgentWorkerState } from "../core/agent-worker.js";
-import type { ConversationFrame } from "../core/instance-dto.js";
 import { mainModelOwner } from "../model-service/owner.js";
 import { ModelSpeedRuntime } from "../worker/model-speed-runtime.js";
 import type { UiCapability } from "../worker/worker-protocol.js";
@@ -61,6 +60,7 @@ async function createPiWorkerAgent(init: PiWorkerInitOptions, host: WorkerHost):
   const dockToolsBridge: DockToolsBridge = new DockToolsBridge(host.dockToolsEnabled(), {
     configure: async (action) => ({ enabled: action === "status" ? dockToolsBridge.enabled : await host.configureDockTools(action === "on") }),
     invoke: host.invokeDockTool,
+    wake: () => runtime.currentSession().persistent.wake(),
   }, init.child, receipts);
   const recoveredChildReceipts = reopened && init.workRecovery ? dockToolsBridge.restore(init.workRecovery) : undefined;
   runtime = await createPiAgentAdapter({
@@ -95,13 +95,7 @@ async function createPiWorkerAgent(init: PiWorkerInitOptions, host: WorkerHost):
       return runtime.control(control);
     },
     hostCall: (capability, args) => dispatchHostUi(ui, capability, args),
-    subscribe: (listener) => runtime.subscribe((event) => {
-      if (event.type === "dock_conversation_frame" && init.taskOperationId) {
-        const frame = event.frame as ConversationFrame;
-        if (frame.type === "message.submitted" && frame.data.operationId === init.taskOperationId) dockToolsBridge.receivedTask();
-      }
-      listener(event);
-    }),
+    subscribe: (listener) => runtime.subscribe(listener),
     state: () => captureState(runtime),
     dispose: () => runtime.dispose(),
     diagnostics: runtime.diagnostics,

@@ -1,5 +1,6 @@
 import { DatabaseSync, type SQLInputValue, type StatementSync } from "node:sqlite";
 import { ASSISTANT_DB_BUSY_TIMEOUT_MS } from "./backup.js";
+import { workMessageInfo } from "../core/work-message.js";
 
 import {
   ASSISTANT_SPOKEN_KINDS,
@@ -63,7 +64,7 @@ CREATE TABLE IF NOT EXISTS entries (
   session_id TEXT NOT NULL REFERENCES sessions(session_id),
   entry_id TEXT NOT NULL, parent_id TEXT,
   at TEXT NOT NULL, at_ms INTEGER NOT NULL,
-  work_id TEXT, machine TEXT,
+  work_id TEXT, machine TEXT, work_message TEXT,
   kind TEXT NOT NULL, text TEXT NOT NULL, tool_name TEXT, tool_calls TEXT, truncated INTEGER NOT NULL DEFAULT 0,
   search_text TEXT NOT NULL,
   -- How many forgotten memories name this entry as where they were said; while any do, it is not found.
@@ -211,6 +212,7 @@ export interface EntryRow {
   machine: string | null;
   kind: string;
   text: string;
+  work_message: string | null;
   tool_name: string | null;
   tool_calls: string | null;
   truncated: number;
@@ -251,7 +253,13 @@ export class AssistantStore {
       if (!(version === SCHEMA_VERSION || (fresh && !options.reader))) {
         throw new Error(`The assistant's memory at ${path} has ${fresh ? "not been set up" : `layout ${version ?? "unknown"}`}, which this Dock cannot read. It is left as it is.`);
       }
-      if (!options.reader) this.db.exec(SCHEMA);
+      if (!options.reader) {
+        this.db.exec(SCHEMA);
+        // Nullable and additive: older writers use named columns; existing records remain unchanged.
+        if (!this.db.prepare("SELECT 1 FROM pragma_table_info('entries') WHERE name = 'work_message'").get()) {
+          this.db.exec("ALTER TABLE entries ADD COLUMN work_message TEXT");
+        }
+      }
     } catch (error) {
       this.db.close();
       throw error;
@@ -307,8 +315,8 @@ export class AssistantStore {
       const known = this.db.prepare("SELECT id, forgotten, kind FROM entries WHERE session_id = ? AND entry_id = ?");
       const latestIn = this.db.prepare("SELECT max(id) AS id FROM entries WHERE id >= ? AND id < ?");
       const insert = this.db.prepare(`
-        INSERT INTO entries (id, session_id, entry_id, parent_id, at, at_ms, work_id, machine, kind, text, tool_name, tool_calls, truncated, search_text, forgotten)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        INSERT INTO entries (id, session_id, entry_id, parent_id, at, at_ms, work_id, machine, kind, text, tool_name, tool_calls, truncated, search_text, forgotten, work_message)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       `);
       const hide = this.db.prepare("INSERT OR IGNORE INTO memory_hides (memory_id, entry_row) VALUES (?, ?)");
       let shift = 0;
@@ -326,7 +334,7 @@ export class AssistantStore {
         if (ASSISTANT_SPOKEN_KINDS.includes(entry.kind) && entry.text.length > 0) waiting += entry.text.length;
         inserted += 1;
         insert.run(id, session.sessionId, entry.entryId, parent ? entry.parentId! : null, entry.at, ms, source.workId ?? null, source.machine ?? null,
-          entry.kind, entry.text, entry.toolName ?? null, entry.toolCalls === undefined ? null : JSON.stringify(entry.toolCalls), entry.truncated ? 1 : 0, searched, hiding.length);
+          entry.kind, entry.text, entry.toolName ?? null, entry.toolCalls === undefined ? null : JSON.stringify(entry.toolCalls), entry.truncated ? 1 : 0, searched, hiding.length, entry.workMessage ? JSON.stringify(entry.workMessage) : null);
         for (const memoryId of hiding) hide.run(memoryId, id);
       }
       // Anything said or done keeps the conversation going; only words said wait to be read.
@@ -578,6 +586,7 @@ export function entryOf(row: EntryRow): AssistantEntry {
     at: row.at,
     kind: row.kind as AssistantEntryKind,
     text: row.text,
+    ...(row.work_message ? { workMessage: workMessageInfo(JSON.parse(row.work_message)) } : {}),
     ...(row.tool_name === null ? {} : { toolName: row.tool_name }),
     ...(toolCalls === undefined || toolCalls.length === 0 ? {} : { toolCalls }),
     ...(row.truncated ? { truncated: true as const } : {}),

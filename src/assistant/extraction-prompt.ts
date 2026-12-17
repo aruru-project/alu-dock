@@ -238,7 +238,9 @@ export function spokenLine(row: EntryRow, tail?: number): string | undefined {
   if (speaker === undefined || words.length === 0) return undefined;
   const characters = [...words];
   const kept = tail !== undefined && characters.length > tail ? `……${characters.slice(characters.length - tail).join("")}` : words;
-  return `${localMinute(new Date(row.at))} ${speaker}：${kept}`;
+  // A report may quote the owner's words. Keep every quoted line in the Work's own voice.
+  const body = row.kind === "work" ? kept.replace(/\r\n?|[\n\u2028\u2029]/gu, "\n│ ") : kept;
+  return `${localMinute(new Date(row.at))} ${speaker}：${body}`;
 }
 
 export type ExtractionChange =

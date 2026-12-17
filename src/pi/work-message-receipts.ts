@@ -6,7 +6,7 @@ import type { WorkMessage } from "../core/dock-tools.js";
 import { WORK_MESSAGE_TYPE, workMessageEntry } from "../worker/dock-tools-client.js";
 
 const TASK_RECEIVED = "dock-work-task-received";
-const RECEIVED = "dock-work-received";
+export const WORK_RECEIPT_TYPE = "dock-work-received";
 const IN_WAIT = "dock-work-in-wait";
 
 /** Pi may defer a custom message until a step ends. Keep what the Worker acknowledges in its own
@@ -14,13 +14,11 @@ const IN_WAIT = "dock-work-in-wait";
 export class WorkMessageReceipts {
   private readonly ids = new WeakMap<WorkMessage, string>();
 
-  constructor(private readonly workId: string, private readonly session: () => SessionManager) {}
+  constructor(readonly workId: string, private readonly session: () => SessionManager) {}
 
   receive(message: WorkMessage): void {
-    this.ids.set(message, this.session().appendCustomEntry(RECEIVED, { workId: this.workId, message }));
+    this.ids.set(message, this.session().appendCustomEntry(WORK_RECEIPT_TYPE, { workId: this.workId, message }, { durable: true }));
   }
-
-  receiveTask(): void { this.session().appendCustomEntry(TASK_RECEIVED, { workId: this.workId }); }
 
   id(message: WorkMessage): string | undefined { return this.ids.get(message); }
 
@@ -47,7 +45,7 @@ export class WorkMessageReceipts {
       if (entry.id === notes?.checkpoint) afterCheckpoint = true;
       if (entry.type === "custom" && entry.customType === TASK_RECEIVED && (entry.data as { workId?: string })?.workId === this.workId
         && recovery.own && recovery.own.next > 0) parentRead = Math.max(parentRead, 0);
-      if (entry.type === "custom" && entry.customType === RECEIVED) {
+      if (entry.type === "custom" && entry.customType === WORK_RECEIPT_TYPE) {
         const data = entry.data as { workId?: unknown; message?: unknown } | undefined;
         if (data?.workId !== this.workId) continue;
         const message = parseWorkMessage(data.message);
@@ -81,7 +79,7 @@ export class WorkMessageReceipts {
       }
     }
     for (const [id, message] of pending) {
-      const entry = workMessageEntry(message, children.owes(message.from.id), id);
+      const entry = workMessageEntry(message, children.owes(message.from.id), this.workId, id);
       session.appendCustomMessageEntry(entry.customType, entry.content, entry.display, entry.details);
     }
     if (recovery.own && parentRead > recovery.own.handed) corrections.set(this.workId, { id: this.workId, handed: parentRead });
