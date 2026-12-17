@@ -209,11 +209,18 @@ Host control 提供 workspace list、instance create、ensure、list、get/get-b
 
 Inventory 按 `lastActivityAt` 从新到旧分页。不带 `cursor` 的请求就是第一页，内容和返回格式与不分页时一致；还有后续时结果带 `nextCursor`。要继续读，把它原样作为 `cursor`（连同原来的 `cwd`、`scope`、`hostId`）再次请求，并在这次连接的 hello 里要求 `session.inventory.pages.v1`；直到结果不再带 `nextCursor`。每页的 `total` 都是整个范围的总数。`nextCursor` 是不透明的字符串，不要解析或拼装；翻页期间有新对话的 session 会移到最前面，重新读第一页才能看到它的新位置。`sessionFile` 和 tree `entryId` 仍是客户端选中后提交的协议值，不应直接作为人类选择界面的标题或命令参数。
 
-Agent session 能力包括 prompt、abort、Queue、conversation、model、thinking、tools、settings、resources、session replacement、tree、compaction 和 Extension UI。实际可用能力以 hello capability negotiation 为准。
+Agent session 能力包括 prompt、abort、Queue、conversation、model、thinking、持续模式、tools、settings、resources、session replacement、tree、compaction 和 Extension UI。实际可用能力以 hello capability negotiation 为准。
 
 想像 Pi 按 Esc 那样“中止并把排队消息放回输入框”的客户端，调用 `command.abort_restore_queue`（`run.abort-restore-queue.v1`）。它在 Host 一步完成取回与中止，结果与 `queue.dequeue` 相同：把 `receipt.restored` 按顺序放回输入框，`receipt.inFlight` 是已被 Agent 取走、会出现在对话里的消息。不要先调 `queue.dequeue` 再调 `command.abort`：两次请求之间可能只成功一半，或让别处刚排进来的消息在中止后开始执行。只调 `command.abort` 时，Queue 中的消息会在当前回复停下后继续执行。
 
 Agent session replacement 会保留 `instanceId`，但推进 `runtimeGeneration`。旧 generation 的 event、cursor 和 interaction response 不能继续使用。Tool、setting、resource 和 command catalog 也是 generation-scoped projection；客户端若缓存它们，观察到 generation 改变后必须丢弃旧缓存，并按需重新读取相应 Protocol V2 能力。清空旧显示后，新 generation 的 catalog 处于待读取状态；只有 Host 返回空结果时才显示为空。
+
+### 持续模式与选择器
+
+- 新建时，只有明确开启才传 `workerConfig.persistent: true`，额外要求 `persistent.v1`。恢复原会话由 Worker 读取保存的选择，不重放创建参数。已打开的 Work 用 `persistent.set {instanceId, operationId, enabled, expectedRuntimeGeneration?}`，返回 `{instance}`。不支持开启时报告 `persistent_unsupported`，不能静默改回普通创建。
+- 模型列表上的 `persistent` 是能力；活动 Work 的 `executor.persistent` 才是实际状态。缺省表示当前不可用，`enabled: false` 表示能用但没开。`persistent.changed` 和 `model.changed` 到达时用 `data.persistent` 整体替换旧状态，字段缺省也要清掉旧值。断线、停止后不要继续显示正在等待。可选的 `deadline` 和 `waitingUntil` 是 UTC 时间，分别表示本轮可续的预算和当前等待；不是费用上限或应用强制停止时间。
+- `enabled && overridesThinking` 时，普通档位不是主对话实际推理方式。仍要允许修改它，编码内置压缩也会用到。速度是独立选择。
+- 把操作绑定到打开控件时的 Host、Work 和会话。对 `persistent.set` 直接带上当时的 `runtimeGeneration` 作为 `expectedRuntimeGeneration`。目标快照有 `supportsSessionTarget: true` 时，`command.submit`（例如 `/persistent`）、`model.set`、`thinking.set` 和 `tool.set_active` 也可带此选项，并要求 `session.target.v1`。遇到 `stale_runtime_generation` 时保留草稿，请用户确认现在的会话；不要去掉条件重发。见[控制层](agent_maps/control.md#持续模式与会话代次)。
 
 ## Mutation
 
@@ -246,6 +253,13 @@ Live `messageId` / `toolCallId` 属于当前 event lifecycle，与 persisted `re
 Data URI、base64 和长文本都是普通内容。客户端根据结构处理 image block，不从普通文本猜测内容类型。
 
 一个工具在运行中自己调用的其他工具（例如 codemode 脚本里调用的 MCP 工具）不会成为模型的 tool call，也没有自己的 `tool.started`/`tool.completed`。它们以可选的 `nestedCalls {calls, complete}` 出现在调用它们的那个工具上：`tool.output_updated` 携带当前完整清单（运行中实时增加），`tool.completed` 携带最终清单，history preview 的 `tool_result` block 携带会话记录里的同一份清单。每项是 `toolName`、可选 `argumentsJson`（调用参数的 JSON 文本，与 Pi 会话记录逐字一致）、`status`（`running` 只在实时出现；`ok`、`error`，以及调用方结束时仍未完成的 `unfinished`）、可选 `durationMs` 和失败时截短的 `error`。上限只有 Pi 会话记录自己的那一套（最多 256 项；单项参数 8 KiB、全部参数 32 KiB；错误 500 字符）：参数要么完整，要么整份省略，不会截短；`complete: false` 表示有调用未完成、有参数被省略，或之后的调用超出条数没有保留。调用方工具因运行停止而没有 `tool.completed` 时，客户端把清单里仍为 `running` 的项显示为未完成。history 页预算不足时，清单和 `presentation` 一样从 preview block 中移除并在 `omittedFields` 记录 `/nestedCalls`（`contentComplete` 随之为 false）；`conversation.content` 在完成该 `tool_result` block 的那一个 chunk 上带回完整清单。不渲染此字段的客户端直接忽略它。
+
+### Work 消息与结果回执
+
+实时读 `message.completed.data.workMessage`（事件角色为 `system`），重建读记录上的 `workMessage`（`custom_message`，`customType: "dock-work-message"`）。这是 Work 来信，不是系统指令或用户发言。初始任务也能作为一轮的开头；收信不会让 `queue.dequeue` 或 `command.abort_restore_queue` 多出一条草稿。
+
+- `kind` 区分 `task`、`message`、`progress`、`result` 和 `stopped`。`from` 有 `id`、`name` 及 `relation`（`parent`、`child` 或 `peer`）。按身份区分同名来源，不从标题或正文补猜来源。`stillOwed: true` 表示较新的任务仍待答复。长文依次连接文字块，`preview: true` 时提示用户按历史记录读取全文。通过 `dock_wait` 接收的报告只出现在工具结果中。
+- 发件方的最终送达状态用 `tool.completed.data.workResult`（`delivered` 或 `unconfirmed`）。历史工具记录的 `metadata` 可能直接带 `workResultDelivered: true` 或 `workResultUnconfirmed: true`，即使外层脚本随后失败也要保留回执。普通未裁剪的直接调用读成功工具结果的 `type: "work_message", to: "parent"`，`done: true` 表示确认，`unconfirmed: true` 且 `done` 非 false 表示未确认。进度不等于完成；未确认时先核对接收方会话，不能自动重发。
 
 ## 图片
 
