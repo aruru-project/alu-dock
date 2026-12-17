@@ -42,7 +42,7 @@ interface ChildLedger extends OwedChild {
 export class ChildMessages {
   /** Oldest first, so the child Works that owe nothing longest are forgotten first. */
   private readonly ledgers = new Map<string, ChildLedger>();
-  private waiter: { take(message: WorkMessage): void; chosenIds: Set<string> } | undefined;
+  private waiter: { take(message: WorkMessage): void; chosenIds: Set<string>; finishIfSettled(): void } | undefined;
 
   progress(id: string): Pick<ChildLedger, "handed" | "settled"> | undefined {
     const child = this.ledgers.get(id);
@@ -65,9 +65,19 @@ export class ChildMessages {
     const child = this.ledgers.get(previousId);
     if (!child) return;
     this.ledgers.delete(previousId);
+    // A tool receipt takes a different path from the ordered inbox. If it
+    // already used the new address, retain both facts, in either order.
+    const early = this.ledgers.get(id);
+    if (early) {
+      child.handed = Math.max(child.handed, early.handed);
+      child.settled = Math.max(child.settled, early.settled);
+    }
     child.id = id;
     this.ledgers.set(id, child);
-    if (this.waiter?.chosenIds.delete(previousId)) this.waiter.chosenIds.add(id);
+    if (this.waiter?.chosenIds.delete(previousId)) {
+      this.waiter.chosenIds.add(id);
+      this.waiter.finishIfSettled();
+    }
   }
 
   checked(id: string, handed = -1, retired = false): void {
@@ -78,6 +88,7 @@ export class ChildMessages {
     if (retired) child.settled = Math.max(child.settled, child.handed);
     else child.handed = Math.max(child.handed, handed);
     this.forgetSettled();
+    if (retired) this.waiter?.finishIfSettled();
   }
 
   get unconfirmed(): OwedChild[] {
@@ -102,6 +113,7 @@ export class ChildMessages {
       const ledger = this.ledger(result.instance.id, result.instance.name ?? result.instance.id);
       ledger.settled = Math.max(ledger.settled, result.settlesThrough ?? ledger.handed);
       this.forgetSettled();
+      this.waiter?.finishIfSettled();
       return;
     }
     if (result.type === "spawn" && result.taskStatus === "accepted" && result.error === undefined) this.hand(result.instance, 0);
@@ -178,12 +190,13 @@ export class ChildMessages {
     let wake!: () => void;
     const woken = new Promise<void>((resolve) => { wake = resolve; });
     const finish = (reason: ChildWaitResult["ended"]): void => { ended ??= reason; wake(); };
+    const allSettled = () => [...chosenIds].every(id => !this.owes(id));
     const take = (message: WorkMessage): void => {
       messages.push(message);
       // A question, a finding, or a final result for earlier work: answer it now. receive() counted it already.
       const final = message.type === "child_stopped" || message.done === true;
       if (!final || this.owes(message.from.id)) finish("received");
-      else if (request.all === true ? [...chosenIds].every(id => !this.owes(id)) : request.target === undefined || chosenIds.has(message.from.id)) finish("received");
+      else if (request.all === true ? allSettled() : request.target === undefined || chosenIds.has(message.from.id)) finish("received");
     };
     // Only transfer custody after validating the request. In particular, an ambiguous name
     // or a concurrent wait must leave messages available for the ordinary step boundary.
@@ -198,7 +211,12 @@ export class ChildMessages {
       ended = this.unconfirmed.some((child) => request.target === undefined || named(child)) ? "unconfirmed" : "nothing_pending";
       return result();
     }
-    const waiter = { take, chosenIds };
+    // A concurrent Stop or interrupt settles the work by receipt. There is
+    // deliberately no second message from the child to wake this wait.
+    const finishIfSettled = () => {
+      if (allSettled()) finish(messages.length ? "received" : "nothing_pending");
+    };
+    const waiter = { take, chosenIds, finishIfSettled };
     this.waiter = waiter;
     const timer = setTimeout(() => finish("timeout"), timeoutSeconds * 1_000);
     const poll = setInterval(() => { if (hasPendingMessages()) finish("message"); }, WAIT_POLL_MS);

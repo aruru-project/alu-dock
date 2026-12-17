@@ -14,7 +14,7 @@ import {
 } from "../core/catalog.js";
 import { AgentModelNotFoundError, AgentStartupTimeoutError, AgentUnavailableBeforeEffectError } from "../core/agent-worker.js";
 import { ResourceContentError } from "../core/resource-content.js";
-import type { ObservationDeliverySink } from "../core/instance-observation.js";
+import type { ObservationDeliverySink, ObservedInstanceStatus } from "../core/instance-observation.js";
 import {
   childTaskOperation,
   DOCK_REPORT_TOOL,
@@ -1146,16 +1146,15 @@ export class DockRegistry implements LocalDockToolsHostPort {
   /** The parent interrupts or stops its own child Work, taking back the work it handed out: nothing is owed for it any more. */
   private async takeBack(child: InstanceSnapshot, request: Extract<DockToolsRequest, { type: "interrupt" | "stop" }>, mutations: DockToolsMutationPort): Promise<DockToolsResult> {
     const takeBack = this.workMessages.takeBack(child.id);
-    const identity = this.workMessages.forParent(child);
-    let succeeded = false;
+    let updated: ObservedInstanceStatus | undefined;
     try {
-      const updated = await mutations[request.type](child.id, request.operationId);
-      succeeded = true;
-      return { type: request.type, instance: { ...updated, id: identity.id, parentId: identity.parentId }, settlesThrough: takeBack.settlesThrough };
+      updated = await mutations[request.type](child.id, request.operationId);
     } finally {
       // Refused, or not known to have happened: the child may still be at work on it.
-      await takeBack.answered(succeeded);
+      await takeBack.answered(updated !== undefined);
     }
+    // Freeze the message number at admission, but use the address at completion.
+    return { type: request.type, instance: takeBack.forParent(updated), settlesThrough: takeBack.settlesThrough };
   }
 
   /** On a SubHost: what the resident assistant asks of her own child Work here, through Main (card #676). */

@@ -52,6 +52,9 @@ export function childAliasRoute(sourceId: string, selector: string, works: reado
  * apart, so none undoes another.
  */
 interface Ledger extends WorkProgress {
+  /** A Stop may already have retired this ledger before its own receipt is sent.
+   * In-flight actions still see the last address assigned to this child. */
+  mainIdentity?: MainIdentity;
   /** The parent's interrupts and stops of it still under way. */
   takingBack: number;
   /**
@@ -72,13 +75,12 @@ export class WorkMessages {
   private readonly ledgers = new Map<string, Ledger>();
   /** Per recipient, so the messages between one pair arrive in the order they were sent. */
   private readonly deliveries = new Map<string, Promise<void>>();
-  private readonly mainIdentities = new Map<string, MainIdentity>();
 
   constructor(private readonly port: WorkMessagesPort) {}
 
   /** Creation alone hands the child no task. */
   childStarted(childId: string, progress: WorkProgress = INITIAL_WORK_PROGRESS): void {
-    this.ledgers.set(childId, { ...progress, takingBack: 0, held: [] });
+    Object.assign(this.ledger(childId), progress);
   }
 
   restoreInbox(id: string, progress: WorkProgress): void {
@@ -147,13 +149,13 @@ export class WorkMessages {
       if (initial?.mainIdentity) this.rememberMainIdentity(child.id, initial.mainIdentity);
       // Check ownership with the local ID above, but quote the same address that Main's
       // list and the parent's other messages use, including on the very first request.
-      const id = this.mainIdentities.get(child.id)?.parent ?? parent.id;
+      const id = ledger.mainIdentity?.parent ?? parent.id;
       return { type: "message", from: { relation: "parent", id, name: parent.name }, text, number, ...(initial ? { task: true } : {}) };
     }, () => {
       ledger.handed = Math.max(ledger.handed, number);
       return this.save(child.id, ledger);
     });
-    return { type: "work_message", to: "child", target: this.forParent(child.snapshot()), acceptedAt: this.port.now(), number };
+    return { type: "work_message", to: "child", target: parentView(observationStatus(child.snapshot()), ledger.mainIdentity), acceptedAt: this.port.now(), number };
   }
 
   /**
@@ -171,13 +173,14 @@ export class WorkMessages {
    * too. Nothing changes until `answered` says whether the request went through; stop reports that come
    * meanwhile are decided then.
    */
-  takeBack(childId: string): { settlesThrough: number; answered(succeeded: boolean): Promise<void> } {
+  takeBack(childId: string) {
     const ledger = this.ledger(childId);
     const through = ledger.next - 1;
     ledger.takingBack += 1;
     return {
       settlesThrough: through,
-      answered: async (succeeded) => {
+      forParent: (status: ObservedInstanceStatus) => parentView(status, ledger.mainIdentity),
+      answered: async (succeeded: boolean) => {
         ledger.takingBack -= 1;
         if (succeeded) {
           ledger.closed = Math.max(ledger.closed, through);
@@ -200,10 +203,9 @@ export class WorkMessages {
     if (ledger) this.leaving(snapshot, ledger);
   }
 
-  private leaving(snapshot: InstanceSnapshot, ledger: Ledger, live?: ManagedInstance, from = this.childSender(snapshot)): void {
+  private leaving(snapshot: InstanceSnapshot, ledger: Ledger, live?: ManagedInstance): void {
     if (ledger.takingBack > 0) {
-      // Keep Main's ID even if Stop has already removed the child when the parent gets its receipt.
-      ledger.held.push(() => this.leaving(snapshot, ledger, live, from));
+      ledger.held.push(() => this.leaving(snapshot, ledger, live));
       return;
     }
     // An interrupted child has no Worker left to check its inbox. Stop settles any
@@ -213,6 +215,7 @@ export class WorkMessages {
     if (!owes()) return;
     const parent = snapshot.parentId === undefined ? undefined : this.port.parent(snapshot);
     if (!parent) return;
+    const from = this.childSender(snapshot, ledger);
     const crashed = snapshot.lifecycle === "runtime_error";
     const lastWords = live?.lastAgentReply();
     // Decide again when its turn comes: a final result ahead of the notice can still settle it.
@@ -241,7 +244,7 @@ export class WorkMessages {
     // The parent took back all that turn carried; a newer message that reaches it is owed a report again.
     if (ledger && readThrough <= Math.max(ledger.answered, ledger.closed)) return { type: "unreported_stop", notified: false };
     await this.deliver(parent, {
-      type: "child_stopped", from: this.childSender(source), reason: request.reason,
+      type: "child_stopped", from: this.childSender(source, ledger), reason: request.reason,
       ...(request.error === undefined ? {} : { error: request.error }),
       ...(request.lastWords === undefined ? {} : { lastWords: request.lastWords }),
       settlesThrough: readThrough,
@@ -251,10 +254,10 @@ export class WorkMessages {
 
   /** What Main calls a child Work created here through Main, and its parent. */
   rememberMainIdentity(childId: string, identity: MainIdentity): void {
-    this.mainIdentities.set(childId, identity); // forgotten with the catalog record, never while still reachable
+    this.ledger(childId).mainIdentity = identity;
   }
 
-  mainId(id: string): string | undefined { return this.mainIdentities.get(id)?.child; }
+  mainId(id: string): string | undefined { return this.ledgers.get(id)?.mainIdentity?.child; }
 
   /** Old reports keep their address. A wait already in progress moves with
    * the child, in between reports addressed before and after reconnection. */
@@ -272,15 +275,11 @@ export class WorkMessages {
   }
 
   addressedToParent(id: string, status: ObservedInstanceStatus): ObservedInstanceStatus {
-    const main = this.mainIdentities.get(id);
-    return main === undefined ? status : { ...status, id: main.child, ...(main.parent === undefined ? {} : { parentId: main.parent }) };
+    return parentView(status, this.ledgers.get(id)?.mainIdentity);
   }
 
   forget(instanceIds: readonly string[]): void {
-    for (const id of instanceIds) {
-      this.ledgers.delete(id);
-      this.mainIdentities.delete(id);
-    }
+    for (const id of instanceIds) this.ledgers.delete(id);
   }
 
   private ledger(childId: string): Ledger {
@@ -289,12 +288,12 @@ export class WorkMessages {
     return ledger;
   }
 
-  private save(id: string, { held: _held, takingBack: _takingBack, ...progress }: Ledger, effect: "pre_effect" | "post_effect" = "post_effect", mainIdentity?: MainIdentity): Promise<void> | undefined {
+  private save(id: string, { held: _held, takingBack: _takingBack, mainIdentity: _address, ...progress }: Ledger, effect: "pre_effect" | "post_effect" = "post_effect", mainIdentity?: MainIdentity): Promise<void> | undefined {
     return this.port.save?.(id, progress, effect, mainIdentity);
   }
 
-  private childSender(child: InstanceSnapshot): WorkMessageSender {
-    return { relation: "child", id: this.mainId(child.id) ?? child.id, name: child.displayName };
+  private childSender(child: InstanceSnapshot, ledger = this.ledgers.get(child.id)): WorkMessageSender {
+    return { relation: "child", id: ledger?.mainIdentity?.child ?? child.id, name: child.displayName };
   }
 
   /**
@@ -317,4 +316,8 @@ export class WorkMessages {
     void tail.finally(() => { if (this.deliveries.get(id) === tail) this.deliveries.delete(id); });
     return delivery;
   }
+}
+
+function parentView(status: ObservedInstanceStatus, main?: MainIdentity): ObservedInstanceStatus {
+  return main === undefined ? status : { ...status, id: main.child, ...(main.parent === undefined ? {} : { parentId: main.parent }) };
 }

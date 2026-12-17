@@ -225,7 +225,7 @@ export function renderChildWait(result: ChildWaitResult): string {
   const head = {
     received,
     unconfirmed: "The Host stopped before delivery was confirmed.",
-    nothing_pending: result.unconfirmed?.length ? "No confirmed result is pending for this wait." : "No child Work owes you a result: every child Work you handed work to has sent its final result or stopped.",
+    nothing_pending: result.waiting.length || result.unconfirmed?.length ? "No confirmed result is pending for this wait." : "No child Work owes you a result: every child Work you handed work to has sent its final result or stopped.",
     message: `Stopped waiting because a message reached you; it follows this result.${received ? ` ${received}` : ""}`,
     timeout: `Stopped waiting after ${result.timeoutSeconds} seconds.${received ? ` ${received}` : ""}`,
     cancelled: `Stopped waiting.${received ? ` ${received}` : ""}`,

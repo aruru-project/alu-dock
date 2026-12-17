@@ -383,7 +383,11 @@ test("dock_wait waits only for child Works that still owe a result", async () =>
 
   // Astra review of #666: a child Work its parent interrupted owes nothing more, so waiting for all does not wait for it.
   await bridge.invoke({ type: "spawn", operationId: "spawn-taken-back", name: "taken-back", task: "Review." });
+  // Issuing interrupt and wait in the same batch used to leave the wait asleep
+  // until timeout, even after the interrupt returned and the list was empty.
+  const inProgress = bridge.children.wait({ all: true, timeoutSeconds: 1 }, undefined, () => false);
   await bridge.invoke({ type: "interrupt", operationId: "interrupt-taken-back", target: "taken-back" });
+  assert.equal((await inProgress).ended, "nothing_pending");
   assert.equal((await bridge.children.wait({ all: true, timeoutSeconds: 1 }, undefined, () => false)).ended, "nothing_pending");
 });
 

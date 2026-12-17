@@ -224,4 +224,24 @@ test("a peer on another Machine can reply to its creator and recognize a child t
   const sent = await away.invokeDockTool(reviewer.id, { ...follow, operationId: "new-address", target: current.id });
   assert.ok(sent.type === "work_message" && sent.to === "child" && sent.number === 2);
   assert.equal(sent.target.id, current.id);
+
+  // The parent's Stop began under one address, but dock_wait moved to the
+  // next address before the helper exited. Its receipt used to settle only the old ID.
+  await upstream.stop();
+  await waitFor(async () => (await client.list()).some(item => item.id === current.id && item.lifecycle === "host_lost"), "Not offline");
+  await client.stop(current.id);
+  const closing = workers.get("Helper")!.blockDispose();
+  const stopping = away.invokeDockTool(reviewer.id, { type: "stop", target: current.id, operationId: "take-back" });
+  let finalAddress: string;
+  try {
+    await closing.entered;
+    await upstream.start();
+    await waitFor(() => upstream.connected(), "Not reconnected during Stop");
+    finalAddress = (await client.list()).find(item => item.parentId === result.instance.id)!.id;
+  } finally { closing.release(); }
+  assert.notEqual(finalAddress, current.id);
+  const stopped = await stopping;
+  assert.ok(stopped.type === "stop");
+  assert.equal(stopped.instance.id, finalAddress);
+  assert.equal(stopped.settlesThrough, 2);
 });
