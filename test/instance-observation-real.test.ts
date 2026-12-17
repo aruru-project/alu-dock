@@ -78,13 +78,14 @@ export default function(pi) {
   assert.match(String(watching.body.messages?.at(-1)?.content), /Watching Writer/u);
   watching.text("Waiting.");
   const first = await writer.request(0);
-  assert.match(JSON.stringify(first.body.messages?.at(-1)), /USER_FIRST/u);
-  first.text("First step.");
-  const second = await writer.request(1);
-  assert.match(JSON.stringify(second.body.messages?.at(-1)), /PEER_MAIL/u);
-  second.text("MAIL_ANSWER");
+  // Neither input was in flight yet. The user's turn owns both, in arrival
+  // order, without requiring an extra request just to notice the letter.
+  assert.deepEqual(JSON.stringify(first.body.messages).match(/USER_FIRST|PEER_MAIL/gu), ["USER_FIRST", "PEER_MAIL"]);
+  first.text("MAIL_ANSWER");
   const complete = await peer.request(3);
   assert.match(JSON.stringify(complete.body.messages?.at(-1)), /Dock watch completed[\s\S]*MAIL_ANSWER/u);
+  const runs = (await client.read(target.id)).page.events.flatMap(event => event.type === "run.started" ? [event.data.operationId] : []);
+  assert.deepEqual(runs, ["owner"]);
   complete.text("Received.");
   await waitFor(async () => (await client.status(sender.id)).execution === "idle", "Watcher did not finish");
   assert.equal((await client.history(sender.id)).entries.filter(item => item.customType === "dock-tools-watch").length, 1);
