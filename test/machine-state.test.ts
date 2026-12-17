@@ -853,7 +853,7 @@ test("SubHost file delivery remains local while Main is offline", async () => {
     configureDockTools: async () => ({ enabled: true }),
     invokeDockTool: async (_source: string, request: { type: string }) => { delivered = request.type === "deliver"; return { type: "deliver" as const, deliverable: { deliveryRef: "delivery", name: "file.txt", sizeBytes: 1 } }; },
     attachObservationSink: () => () => {},
-    answersLocally: () => false,
+    localToolRoute: () => "main",
     noteSpawnedChild: async () => {},
   } as LocalDockToolsHostPort;
   const upstream = { invokeDockTool: async () => { throw new Error("Main offline"); } } as unknown as SubHostMachineConnection;

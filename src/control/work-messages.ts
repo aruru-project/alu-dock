@@ -1,5 +1,5 @@
 import { INITIAL_WORK_PROGRESS, unconfirmedDelivery, type WorkProgress } from "../core/work-progress.js";
-import { shortenLastWords, type DockToolsRequest, type DockToolsResult, type WorkDelivery, type WorkDeliveryReceipt, type WorkMessage, type WorkMessageSender } from "../core/dock-tools.js";
+import { isDockWorkId, shortenLastWords, type DockToolsRequest, type DockToolsResult, type WorkDelivery, type WorkDeliveryReceipt, type WorkMessage, type WorkMessageSender } from "../core/dock-tools.js";
 import type { InstanceSnapshot } from "../core/instance-dto.js";
 import type { ObservedInstanceStatus } from "../core/instance-observation.js";
 import type { ManagedInstance } from "../core/managed-instance.js";
@@ -33,6 +33,18 @@ export interface MainIdentity { child: string; parent?: string }
 
 type SendRequest = Extract<DockToolsRequest, { type: "send" }>;
 type WorkMessageResult = Extract<DockToolsResult, { type: "work_message" }>;
+
+/** A selector already matches a local child by name or prefix. A peer's full ID
+ * wins; other matches need the caller to choose. Never consider other families. */
+export function childAliasRoute(sourceId: string, selector: string, works: readonly InstanceSnapshot[]): "local" | "peer" | "ambiguous" {
+  let ambiguous = false;
+  for (const item of works) {
+    if (item.parentId !== undefined || item.id === sourceId) continue;
+    if (item.id === selector) return "peer";
+    if (item.name === selector || item.id.startsWith(selector) || item.key === selector) ambiguous = true;
+  }
+  return ambiguous ? "ambiguous" : "local";
+}
 
 /**
  * What a child Work owes its parent, counted by the numbers of the parent's messages to it; its task counts
@@ -84,12 +96,18 @@ export class WorkMessages {
     return { type: "work_message", to: "peer", target: observationStatus(target.snapshot()), acceptedAt: this.port.now() };
   }
 
+  isChildId(id: string, selector: string): boolean {
+    return id === selector || this.mainIdentities.get(id)?.child === selector;
+  }
+
   /** The source's own child Work that `target` names, by ID, Main's ID, key, name or ID prefix. */
   ownChild(source: InstanceSnapshot, target: string): InstanceSnapshot | "ambiguous" | undefined {
     const children = this.port.children(source.id);
     const mainId = (child: InstanceSnapshot) => this.mainIdentities.get(child.id)?.child;
-    const exact = children.find((child) => child.id === target || mainId(child) === target) ?? children.find((child) => child.key === target);
-    if (exact) return exact;
+    const exact = children.find((child) => this.isChildId(child.id, target));
+    if (exact || isDockWorkId(target)) return exact;
+    const keyed = children.find((child) => child.key === target);
+    if (keyed) return keyed;
     const matches = children.filter((child) => child.name === target || child.id.startsWith(target) || mainId(child)?.startsWith(target) === true);
     return matches.length > 1 ? "ambiguous" : matches[0];
   }

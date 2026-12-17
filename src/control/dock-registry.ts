@@ -46,7 +46,7 @@ import { assertChildMayRequest, childCreationOperation, createDockWork, sendDock
 import { inheritedModelSpeed, type ModelSpeedSelection, type ModelSpeedTier } from "../core/model-speed.js";
 import type { SettingDto, SettingUpdate } from "../core/config-projection.js";
 import { OperationLedger } from "./operation-ledger.js";
-import { WorkMessages, type MainIdentity, type WorkMessageRecipient, type WorkParent } from "./work-messages.js";
+import { childAliasRoute, WorkMessages, type MainIdentity, type WorkMessageRecipient, type WorkParent } from "./work-messages.js";
 import {
   catalogReopenSessionFile,
   catalogSnapshotFromRecord,
@@ -1008,17 +1008,18 @@ export class DockRegistry implements LocalDockToolsHostPort {
     return this.observationService.attachSink(sourceInstanceId, sink);
   }
 
-  /** What passes between a Work and its own child Works: they all run here, so this Host answers it without Main. */
-  answersLocally(sourceInstanceId: string, request: DockToolsRequest): boolean {
-    let source: InstanceSnapshot;
-    try { source = this.getSnapshot(sourceInstanceId); } catch { return false; }
-    if (source.parentId !== undefined) return this.instances.has(sourceInstanceId);
-    // Only the resident assistant can have a child on a different machine.
-    if (request.type === "persistent") return request.target === undefined || !this.isResidentAssistant(source.id)
-      || this.workMessages.ownChild(source, request.target) !== undefined;
-    if (request.type === "speed" && request.target === undefined) return true;
-    if (request.type !== "send" && request.type !== "interrupt" && request.type !== "stop" && request.type !== "speed") return false;
-    return request.target !== undefined && this.workMessages.ownChild(source, request.target) !== undefined;
+  /** Direct child IDs and all requests from a child stay local, even offline. */
+  localToolRoute(sourceInstanceId: string, request: DockToolsRequest): ReturnType<LocalDockToolsHostPort["localToolRoute"]> {
+    const source = this.getSnapshot(sourceInstanceId);
+    if (source.parentId !== undefined) return "local";
+    if (request.type !== "send" && request.type !== "interrupt" && request.type !== "stop"
+      && request.type !== "persistent" && request.type !== "speed") return "main";
+    if (request.target === undefined) return request.type === "send" ? "main" : "local";
+    const child = this.workMessages.ownChild(source, request.target);
+    if (!child) return request.type === "persistent" ? "local" : "main";
+    if (child === "ambiguous") throw new Error("More than one child matches. Use the full Work ID from dock_list.");
+    if (this.workMessages.isChildId(child.id, request.target)) return "local";
+    return { selector: request.target, childId: child.id, runtimeGeneration: child.runtimeGeneration };
   }
 
   /** Private delivery to a Work this Host runs. Only its own creation can carry the initial assignment. */
@@ -1071,7 +1072,7 @@ export class DockRegistry implements LocalDockToolsHostPort {
       const target = request.target === undefined ? source : this.ownChild(source, request.target);
       if (!target) throw new Error("Omit target for yourself, or name one of your own child Works from dock_list.");
       const updated = request.enabled === undefined ? undefined
-        : await mutations.setPersistent(target.id, request.enabled, request.operationId);
+        : await mutations.setPersistent(target.id, request.enabled, request.operationId, target.runtimeGeneration);
       return { type: "persistent", instance: this.workMessages.forParent(target, updated) };
     }
     if (request.type === "speed") {
@@ -1194,6 +1195,11 @@ export class DockRegistry implements LocalDockToolsHostPort {
   private ownChild(source: InstanceSnapshot, target: string | undefined): InstanceSnapshot | undefined {
     if (target === undefined) return undefined;
     const child = this.workMessages.ownChild(source, target);
+    if (source.parentId === undefined && child && (child === "ambiguous" || !this.workMessages.isChildId(child.id, target))) {
+      const route = childAliasRoute(source.id, target, this.list());
+      if (route === "peer") return undefined;
+      if (route === "ambiguous") throw new Error("More than one Work matches. Use the full Work ID from dock_list.");
+    }
     if (child === "ambiguous") throw new Error(`More than one of your child Works matches ${target}; use its id from dock_list.`);
     return child;
   }

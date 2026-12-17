@@ -240,7 +240,8 @@ export class DockHost {
     };
     this.registry.bindDockToolsMutationPort({
       childModels: async () => this.childModels ? await this.childModels.read() : { models: [] },
-      setPersistent: async (instanceId, enabled, operationId) => observationStatus((await this.setPersistent({ instanceId, enabled, operationId })).instance),
+      setPersistent: async (instanceId, enabled, operationId, expectedRuntimeGeneration) =>
+        observationStatus((await this.setPersistent({ instanceId, enabled, operationId, expectedRuntimeGeneration })).instance),
       speed: async (instanceId, operationId, selection) => {
         if (selection !== undefined) return this.operationLedger.run(operationId, "settings.update", { instanceId, update: { key: "modelSpeed", value: selection } }, () => this.registry.updateSetting(instanceId, { key: "modelSpeed", value: selection }, operationId));
         const setting = (await this.registry.get(instanceId).getSettings()).find(item => item.key === "modelSpeed");

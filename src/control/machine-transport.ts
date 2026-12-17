@@ -14,9 +14,9 @@ import { DOCK_VERSION } from "../version.js";
 import { MAX_CATALOG_INSTANCES } from "../core/catalog.js";
 import { isNativeAbsoluteLocalPath, isPortableAbsoluteLocalPath, isPortableLocalRootPath } from "../core/local-path.js";
 import { StaleRuntimeGenerationError, type InstanceSnapshot } from "../core/managed-instance.js";
-import { MAX_DOCK_TOOL_NAME_CHARS, type DockToolsHostPort, type DockToolsRequest, type DockToolsResult, type LocalDockToolsHostPort, type MainParentRequest, type WorkDelivery, type WorkDeliveryReceipt, type WorkMessage } from "../core/dock-tools.js";
+import { MAX_DOCK_TOOL_NAME_CHARS, MAX_DOCK_TOOL_TARGET_CHARS, type DockToolsHostPort, type DockToolsRequest, type DockToolsResult, type LocalDockToolsHostPort, type MainParentRequest, type WorkDelivery, type WorkDeliveryReceipt, type WorkMessage } from "../core/dock-tools.js";
 import { parseDockToolsRequest, parseDockToolsResult, parseWorkDelivery, parseWorkMessage } from "../core/dock-tools-codec.js";
-import { UnconfirmedParentDelivery, type MainIdentity, type WorkParent } from "./work-messages.js";
+import { childAliasRoute, UnconfirmedParentDelivery, type MainIdentity, type WorkParent } from "./work-messages.js";
 import { OperationLedger } from "./operation-ledger.js";
 import type { TargetWatch, WatchOnOwner } from "./instance-observation-service.js";
 import { MODEL_SPEED_TIERS, type ModelSpeedTier } from "../core/model-speed.js";
@@ -85,6 +85,9 @@ type MachineWireRecord =
   | { kind: "machine_tool_response"; requestId: string; ok: true; result: DockToolsResult }
   | { kind: "machine_tool_response"; requestId: string; ok: false; error: string }
   | { kind: "machine_tool_notification"; sourceNativeId: string; notification: ObservationNotification }
+  /** Check only a name, never a local parent-child message or action. */
+  | { kind: "machine_child_alias"; requestId: string; sourceNativeId: string; selector: string }
+  | { kind: "machine_child_alias_result"; requestId: string; route: ReturnType<typeof childAliasRoute> }
   /* A Work's owner knows when the Worker starts preparing a reply, before the inventory changes. */
   | { kind: "machine_watch"; watchId: string; nativeId: string }
   | { kind: "machine_watch_state"; watchId: string; snapshot?: InstanceSnapshot; watching?: true }
@@ -1219,6 +1222,15 @@ export class MainMachineController implements RemoteInstanceDirectory {
       await writeMachine(connection.socket, { kind: "machine_tool_source_off_ack", requestId: record.requestId });
       return;
     }
+    if (record.kind === "machine_child_alias") {
+      const source = [...this.instanceBindings.values()].find(item => item.machineId === connection.machine.id
+        && item.route.nativeInstanceId === record.sourceNativeId)?.route;
+      const route = source && source.snapshot.parentId === undefined && supportsMachineV2(connection.socket)
+        ? childAliasRoute(source.mainInstanceId, record.selector, [...this.options.localSnapshots(), ...this.currentSnapshots()])
+        : "ambiguous";
+      await writeMachine(connection.socket, { kind: "machine_child_alias_result", requestId: record.requestId, route });
+      return;
+    }
     if (record.kind === "machine_tool_request") {
       const currentMachine = await this.options.state.get(connection.machine.id);
       const source = currentMachine?.routes.find((route) => route.nativeInstanceId === record.sourceNativeId);
@@ -1778,6 +1790,7 @@ export class SubHostMachineConnection {
   private inventoryTimer: NodeJS.Timeout | undefined;
   private streams: StreamAcceptor | undefined;
   private readonly toolRequests = new Map<string, { resolve: (result: DockToolsResult) => void; reject: (error: Error) => void }>();
+  private readonly aliasRequests = new Map<string, { resolve: (route: ReturnType<typeof childAliasRoute>) => void; reject: (error: Error) => void }>();
   private readonly sourceOffRequests = new Map<string, { resolve: () => void; reject: (error: Error) => void }>();
   /** Messages from child Works here to the resident assistant on Main, until Main delivered them. */
   private readonly parentMessages = new Map<string, {
@@ -1859,6 +1872,8 @@ export class SubHostMachineConnection {
     this.targetWatches.clear();
     for (const pending of this.toolRequests.values()) pending.reject(new Error("Main went offline before the Dock tool completed"));
     this.toolRequests.clear();
+    for (const pending of this.aliasRequests.values()) pending.reject(new Error("Main went offline while matching that name. Use the full child Work ID."));
+    this.aliasRequests.clear();
     for (const pending of this.sourceOffRequests.values()) pending.reject(new Error("Main went offline before Dock tools were disabled"));
     this.sourceOffRequests.clear();
     for (const [id, pending] of this.parentMessages) {
@@ -1874,6 +1889,19 @@ export class SubHostMachineConnection {
 
   /** This SubHost's ID in Main's Machines, once its join record is loaded. */
   machineId(): string | undefined { return this.record?.machineId; }
+
+  /** Only a name or prefix matching a child needs disambiguation. Direct IDs,
+   * local-only families and offline operation do not require a round trip. */
+  checkChildAlias(sourceNativeId: string, selector: string): Promise<ReturnType<typeof childAliasRoute>> | undefined {
+    const socket = this.socket;
+    if (!this.ready || !socket || socket.destroyed || !supportsMachineV2(socket)) return undefined;
+    const requestId = randomUUID();
+    return new Promise((resolve, reject) => {
+      this.aliasRequests.set(requestId, { resolve, reject });
+      void writeMachine(socket, { kind: "machine_child_alias", requestId, sourceNativeId, selector })
+        .catch(error => { this.aliasRequests.delete(requestId); reject(error); });
+    });
+  }
 
   invokeDockTool(sourceNativeId: string, request: DockToolsRequest): Promise<DockToolsResult> {
     const socket = this.socket;
@@ -2108,6 +2136,11 @@ export class SubHostMachineConnection {
       if (pending) { this.sourceOffRequests.delete(record.requestId); pending.resolve(); }
       return;
     }
+    if (record.kind === "machine_child_alias_result") {
+      this.aliasRequests.get(record.requestId)?.resolve(record.route);
+      this.aliasRequests.delete(record.requestId);
+      return;
+    }
     if (record.kind === "machine_tool_response") {
       const pending = this.toolRequests.get(record.requestId);
       if (!pending) return;
@@ -2323,19 +2356,33 @@ export class SubHostDockToolsPort implements DockToolsHostPort {
     if (!result.enabled) await this.options.upstream.disableDockToolsSource(sourceInstanceId);
     return result;
   }
-  invokeDockTool(sourceInstanceId: string, request: DockToolsRequest): Promise<DockToolsResult> {
-    // File delivery, the model list for child Works and what passes between a Work and its own
-    // child Works belong to this machine, which runs them all.
+  async invokeDockTool(sourceInstanceId: string, request: DockToolsRequest): Promise<DockToolsResult> {
+    const { upstream } = this.options;
     const local = this.options.local();
-    if (request.type === "deliver" || request.type === "models" || local.answersLocally(sourceInstanceId, request)) return local.invokeDockTool(sourceInstanceId, request);
-    if (!this.dockToolsEnabled(sourceInstanceId)) return Promise.reject(new Error("Dock tools are off for this instance. Use /dock-tools on first."));
-    return this.options.upstream.invokeDockTool(sourceInstanceId, request).then(async (result) => {
-      // A task normally installs the IDs before delivery; creation alone still leaves a child to reach.
-      if (request.type === "spawn" && result.type === "spawn" && result.taskStatus === "failed") {
-        await local.noteSpawnedChild(sourceInstanceId, request.operationId, result);
+    if (request.type === "deliver" || request.type === "models") return local.invokeDockTool(sourceInstanceId, request);
+    if (!this.dockToolsEnabled(sourceInstanceId)) throw new Error("Dock tools are off for this instance. Use /dock-tools on first.");
+    const route = local.localToolRoute(sourceInstanceId, request);
+    if (route === "local") return local.invokeDockTool(sourceInstanceId, request);
+    if (route !== "main") {
+      const check = upstream.checkChildAlias(sourceInstanceId, route.selector);
+      if (!check) return local.invokeDockTool(sourceInstanceId, request);
+      const choice = await check;
+      if (choice === "ambiguous") throw new Error("No single Work matches. Use the full Work ID from dock_list.");
+      if (choice === "local") {
+        const now = local.localToolRoute(sourceInstanceId, request);
+        if (typeof now === "string" || now.childId !== route.childId
+          || (request.type === "persistent" && now.runtimeGeneration !== route.runtimeGeneration)) {
+          throw new Error("That Work changed. Check dock_list before trying again.");
+        }
+        return local.invokeDockTool(sourceInstanceId, request);
       }
-      return withCurrentMachine(result, this.options.upstream.machineId());
-    });
+    }
+    const result = await upstream.invokeDockTool(sourceInstanceId, request);
+    // A task normally installs the IDs before delivery; creation alone still leaves a child to reach.
+    if (request.type === "spawn" && result.type === "spawn" && result.taskStatus === "failed") {
+      await local.noteSpawnedChild(sourceInstanceId, request.operationId, result);
+    }
+    return withCurrentMachine(result, upstream.machineId());
   }
   attachObservationSink(sourceInstanceId: string, sink: ObservationDeliverySink): () => void {
     return this.options.upstream.attachObservationSink(sourceInstanceId, sink);
@@ -2409,6 +2456,18 @@ function parseMachineRecord(line: string): MachineWireRecord {
   if (kind === "machine_stream_open" || kind === "machine_stream_close") { wireExact(value, ["kind", "streamId"]); return { kind, streamId: streamId() }; }
   if (kind === "machine_stream_reset") { wireExact(value, ["kind", "streamId", "reason"]); return { kind, streamId: streamId(), reason: wireText(value.reason, "machine stream reset reason", 256) }; }
   if (kind === "machine_stream_data") { wireExact(value, ["kind", "streamId", "data"]); return { kind, streamId: streamId(), data: wirePayload(value.data, "machine stream data", MAX_CONTROL_LINE_BYTES) }; }
+  if (kind === "machine_child_alias") {
+    wireExact(value, ["kind", "requestId", "sourceNativeId", "selector"]);
+    return { kind, requestId: wireText(value.requestId, "alias request ID", 128),
+      sourceNativeId: wireText(value.sourceNativeId, "tool source ID", 128),
+      selector: wireText(value.selector, "Work selector", MAX_DOCK_TOOL_TARGET_CHARS) };
+  }
+  if (kind === "machine_child_alias_result") {
+    wireExact(value, ["kind", "requestId", "route"]);
+    const route = value.route;
+    if (route !== "local" && route !== "peer" && route !== "ambiguous") throw new Error("Invalid child alias route");
+    return { kind, requestId: wireText(value.requestId, "alias request ID", 128), route };
+  }
   if (kind === "machine_tool_request") {
     wireExact(value, ["kind", "requestId", "sourceNativeId", "request"]);
     return { kind, requestId: wireText(value.requestId, "tool request ID", 128), sourceNativeId: wireText(value.sourceNativeId, "tool source ID", 128), request: parseDockToolsRequest(value.request) };

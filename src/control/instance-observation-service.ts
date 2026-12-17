@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { resolveHumanTarget } from "../human-target.js";
+import { isDockWorkId } from "../core/dock-tools.js";
 
 import { AgentUnavailableBeforeEffectError } from "../core/agent-worker.js";
 import type {
@@ -491,28 +492,14 @@ export class InstanceObservationService {
   resolveTarget(sourceInstanceId: string, selector: string, access: "read" | "control" = "control"): InstanceSnapshot {
     if (selector === sourceInstanceId) throw new Error("An instance cannot observe itself");
     const candidates = this.visibleTargets(sourceInstanceId, access);
-    const exactId = candidates.find((item) => item.id === selector);
-    if (exactId) return this.assertNotSelf(sourceInstanceId, exactId);
-    const live = candidates.filter((item) => item.lifecycle === "active" || item.lifecycle === "stopping");
-    const exactKey = live.find((item) => item.key === selector);
-    if (exactKey) return this.assertNotSelf(sourceInstanceId, exactKey);
-    const matches = new Map<string, InstanceSnapshot>();
-    for (const item of live) {
-      if (item.id.startsWith(selector) || item.name === selector) matches.set(item.id, item);
-    }
-    if (matches.size !== 1) throw new Error(`No single live Work you can see matches ${selector}; run dock_list and use its id.`);
-    return this.assertNotSelf(sourceInstanceId, [...matches.values()][0]!);
+    return requireToolTarget(candidates.filter(item =>
+      item.id === selector || item.lifecycle === "active" || item.lifecycle === "stopping"), selector);
   }
 
   private visibleTargets(sourceInstanceId: string, access: "read" | "control"): InstanceSnapshot[] {
     const source = this.port.getSnapshot(sourceInstanceId);
     const residentRead = access === "read" && source.parentId === undefined && this.port.isResidentAssistant?.(sourceInstanceId) === true;
     return this.port.listSnapshots().filter((target) => residentRead ? target.id !== source.id : dockTargetVisible(source, target));
-  }
-
-  private assertNotSelf(sourceInstanceId: string, target: InstanceSnapshot): InstanceSnapshot {
-    if (target.id === sourceInstanceId) throw new Error("An instance cannot observe itself");
-    return target;
   }
 
   private assertSourceAuthorized(sourceInstanceId: string): void {
@@ -816,6 +803,19 @@ export function dockTargetVisible(source: InstanceSnapshot, target: InstanceSnap
   if (source.id === target.id) return false;
   if (source.parentId !== undefined) return target.parentId === source.id;
   return target.parentId === undefined || target.parentId === source.id;
+}
+
+/** Inspection and actions share one address order: ID, key, unambiguous name or prefix. */
+export function requireToolTarget(candidates: readonly InstanceSnapshot[], selector: string): InstanceSnapshot {
+  const exact = candidates.find(item => item.id === selector);
+  if (exact) return exact;
+  if (!isDockWorkId(selector)) {
+    const keyed = candidates.find(item => item.key === selector);
+    if (keyed) return keyed;
+    const result = resolveHumanTarget(candidates, selector);
+    if (result.kind === "resolved") return result.instance;
+  }
+  throw new Error(`No single Work matches ${JSON.stringify(selector)}. Use the full Work ID from dock_list.`);
 }
 
 /**

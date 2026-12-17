@@ -77,8 +77,35 @@ async function machinePair(context: TestContext, remoteFactory?: InstanceFactory
   await main.start(); await sub.start(); await upstream.start();
   for (let attempt = 0; attempt < 200 && !upstream.connected(); attempt++) await new Promise(resolve => setTimeout(resolve, 10));
   assert.ok(upstream.connected());
-  return { root, client, local, remote, away, workers };
+  return { root, client, local, remote, away, workers, upstream };
 }
+
+// A child named after a peer used to intercept even mail sent to the peer's full ID.
+// Exercise the SubHost's local fast path as well as Main's global name resolution.
+test("a child with a peer's name cannot steal a message or an ambiguous Stop", { timeout: 15_000 }, async context => {
+  const { root, client, local, remote, away, workers, upstream } = await machinePair(context);
+  const peer = await client.create(root, "Editor", "editor");
+  const sender = await local.invokeDockTool(peer.id, {
+    type: "create", name: "Author", cwd: root, machine: "Other", operationId: "author",
+  });
+  assert.ok(sender.type === "create");
+  const source = remote.list().find(item => item.name === "Author")!;
+  const messages = workers.get("Editor")!.workMessages;
+  const alias = await away.invokeDockTool(source.id, { type: "spawn", operationId: "alias", name: peer.id, task: "Review" });
+  assert.ok(alias.type === "spawn" && alias.taskStatus === "accepted");
+  const send = (target: string, operationId: string) =>
+    away.invokeDockTool(source.id, { type: "send", target, operationId, message: operationId });
+  const receipt = await send(peer.id, "private");
+  assert.ok(receipt.type === "work_message" && receipt.to === "peer" && receipt.target.id === peer.id);
+  assert.deepEqual(messages.map(message => message.type === "message" && message.text), ["private"]);
+  const same = await remote.create({ cwd: root, name: "Editor", operationId: "same", child: { parentId: source.id } });
+  await assert.rejects(away.invokeDockTool(source.id, { type: "stop", target: "Editor", operationId: "ambiguous" }), /full Work ID/u);
+  assert.equal(same.lifecycle, "active");
+  await upstream.stop();
+  await assert.rejects(send(peer.id, "private again"), /offline/u);
+  const detached = await send(alias.instance.id, "continue offline");
+  assert.ok(detached.type === "work_message" && detached.to === "child" && detached.target.id === alias.instance.id);
+});
 
 // Main used to answer "idle" from its previous inventory, even while the recipient was preparing the next turn.
 test("a cross-machine watch follows a private assignment and later messages through preparation to the actual reply", { timeout: 45_000 }, async context => {

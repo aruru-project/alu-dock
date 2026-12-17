@@ -1,5 +1,5 @@
 import { unconfirmedDelivery, type WorkRecovery } from "../core/work-progress.js";
-import type { DockToolsResult, WorkMessage } from "../core/dock-tools.js";
+import { isDockWorkId, type DockToolsResult, type WorkMessage } from "../core/dock-tools.js";
 
 export const DEFAULT_WAIT_SECONDS = 1_800;
 export const MAX_WAIT_SECONDS = 7_200;
@@ -154,7 +154,8 @@ export class ChildMessages {
   ): Promise<ChildWaitResult> {
     if (this.waiter) throw new Error("dock_wait is already waiting in another call.");
     const owed = this.waiting;
-    const named = (child: { id: string; name: string }) => child.id === request.target || child.name === request.target;
+    const allowName = request.target !== undefined && !isDockWorkId(request.target);
+    const named = (child: { id: string; name: string }) => child.id === request.target || (allowName && child.name === request.target);
     const exact = owed.find(child => child.id === request.target);
     const chosen = request.target === undefined ? owed : exact ? [exact] : owed.filter(named);
     if (chosen.length > 1 && request.target !== undefined) throw new Error(`More than one child Work is named ${request.target}; use its id.`);

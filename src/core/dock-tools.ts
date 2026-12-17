@@ -15,6 +15,13 @@ export const MAX_DOCK_TOOL_TARGET_CHARS = 256;
 export const MAX_DOCK_TOOL_CWD_CHARS = 16_384;
 export const MAX_DOCK_TOOL_NAME_CHARS = 256;
 export const MAX_DOCK_TOOL_MESSAGE_CHARS = 254_000;
+
+/** Both Dock hosts allocate UUIDs. If the named Work disappears, its full
+ * address must never be reinterpreted as another Work's name or key. */
+export function isDockWorkId(selector: string): boolean {
+  return /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/iu.test(selector);
+}
+
 /** The resident assistant delegates engineering work independently of her chat thinking level (#671). */
 export const ASSISTANT_CHILD_THINKING_LEVEL: ThinkingLevel = "high";
 /**
@@ -182,7 +189,8 @@ export interface DockToolsHostPort {
  * its own child Works itself, so those messages need neither Main nor a SubHost's link to it.
  */
 export interface LocalDockToolsHostPort extends DockToolsHostPort {
-  answersLocally(sourceInstanceId: string, request: DockToolsRequest): boolean;
+  /** A child's name or ID prefix can also identify a top-level Work on another machine. */
+  localToolRoute(sourceInstanceId: string, request: DockToolsRequest): "local" | "main" | { selector: string; childId: string; runtimeGeneration: number };
   /** A SubHost learns the ID Main gave a child Work created here through Main, so its parent can name it by that ID. */
   noteSpawnedChild(sourceInstanceId: string, spawnOperationId: string, result: DockToolsResult): Promise<void>;
 }
@@ -199,7 +207,7 @@ export type WorkDeliveryReceipt = Extract<DockToolsResult, { to: "peer" | "child
 export interface DockToolsMutationPort {
   /** This machine's list of models for child Works. */
   childModels(): Promise<ChildModelList>;
-  setPersistent(instanceId: string, enabled: boolean, operationId: string): Promise<ObservedInstanceStatus>;
+  setPersistent(instanceId: string, enabled: boolean, operationId: string, expectedRuntimeGeneration: number): Promise<ObservedInstanceStatus>;
   speed?(instanceId: string, operationId: string, selection?: ModelSpeedSelection | null): Promise<SettingDto>;
   interrupt(instanceId: string, operationId: string): Promise<ObservedInstanceStatus>;
   stop(instanceId: string, operationId: string): Promise<ObservedInstanceStatus>;

@@ -1,4 +1,3 @@
-import { resolveHumanTarget } from "../human-target.js";
 import type { AssistantChildrenElsewhere } from "./assistant-children-elsewhere.js";
 import { assertChildMayRequest, createDockWork, sendDockMessage, spawnDockWorker } from "./native-collaboration.js";
 import { OperationLedger } from "./operation-ledger.js";
@@ -7,8 +6,7 @@ import { withCurrentMachine, type DockToolsHostPort, type DockToolsMutationPort,
 import type { InstanceSnapshot } from "../core/managed-instance.js";
 import type { ObservationNotification } from "../core/instance-observation.js";
 import { DockClient } from "./dock-client.js";
-import { InstanceObservationService } from "./instance-observation-service.js";
-import { controlledByOwnChild, dockTargetVisible, observationStatus, withReplyShortened } from "./instance-observation-service.js";
+import { controlledByOwnChild, dockTargetVisible, InstanceObservationService, observationStatus, requireToolTarget, withReplyShortened } from "./instance-observation-service.js";
 import type { InstanceManager } from "./instance-manager.js";
 import type { MainMachineController } from "./machine-transport.js";
 import type { InstanceReadResult, MachineDto } from "./protocol.js";
@@ -62,19 +60,17 @@ export class MainMachineDockToolsAuthority {
     options.controller().onInstancesDisconnected((instanceIds) => { void this.forgetInstances(instanceIds); });
   }
 
-  /** Only the resident can have children on multiple machines. A local name must
-   * not shadow another child's full ID or silently win a cross-machine tie. */
-  private resolveResidentTarget(sourceId: string, request: DockToolsRequest): { request: DockToolsRequest; localChild: boolean } | undefined {
+  /** A local child's name must not shadow a peer's ID or win a cross-machine tie. */
+  private resolveMainTarget(sourceId: string, request: DockToolsRequest): { request: DockToolsRequest; localChild: boolean } | undefined {
     if ((request.type !== "persistent" && request.type !== "send" && request.type !== "stop"
-      && request.type !== "interrupt" && request.type !== "speed") || request.target === undefined
-      || !this.options.isResidentAssistant?.(sourceId)) return undefined;
+      && request.type !== "interrupt" && request.type !== "speed") || request.target === undefined) return undefined;
     const snapshots = this.options.instances().snapshots();
     const source = snapshots.find(item => item.id === sourceId);
     if (!source) throw new Error("This Work is no longer available. Check dock_list.");
-    const target = request.type === "persistent"
-      ? requireToolTarget(snapshots.filter(item => item.parentId === sourceId), request.target)
-      : controlTarget(source, snapshots, request.target);
+    if (source.parentId !== undefined) return undefined;
+    const target = controlTarget(source, snapshots, request.target);
     const own = target.parentId === sourceId;
+    if (request.type === "persistent" && !own) throw new Error("Omit target for yourself, or use an ID of your own child Work from dock_list.");
     const remote = this.options.controller().currentSnapshot(target.id) !== undefined;
     if (own && remote) this.options.controller().requireAssistantChild(target.id, sourceId);
     return { request: { ...request, target: target.id }, localChild: own && !remote };
@@ -83,9 +79,9 @@ export class MainMachineDockToolsAuthority {
   async invokeFromMain(local: LocalDockToolsHostPort, sourceId: string, request: DockToolsRequest): Promise<DockToolsResult> {
     // Resolve and dispatch in one step: do not look an ID up by name after waiting
     // for the machine list, when a child may already have disappeared.
-    const resolved = this.resolveResidentTarget(sourceId, request);
+    const resolved = this.resolveMainTarget(sourceId, request);
     const action = resolved?.request ?? request;
-    if (resolved?.localChild ?? local.answersLocally(sourceId, request)) return local.invokeDockTool(sourceId, action);
+    if (resolved ? resolved.localChild : local.localToolRoute(sourceId, request) === "local") return local.invokeDockTool(sourceId, action);
     const hostId = this.options.controller().mainHostId();
     return withCurrentMachine(await this.invoke(sourceId, hostId, action), hostId);
   }
@@ -147,7 +143,7 @@ export class MainMachineDockToolsAuthority {
       controller.requireAssistantChild(target.id, source.id);
       const current = request.enabled === undefined
         ? await this.options.localClient.status(target.id)
-        : (await this.options.localClient.setPersistent(target.id, request.enabled, request.operationId)).instance;
+        : (await this.options.localClient.setPersistent(target.id, request.enabled, request.operationId, target.runtimeGeneration)).instance;
       return { type: "persistent", instance: observationStatus(current) };
     }
     if (request.type === "speed") {
@@ -269,11 +265,4 @@ function controlTarget(source: InstanceSnapshot, snapshots: readonly InstanceSna
   const owned = controlledByOwnChild(source, snapshots, target);
   if (owned !== undefined) throw new Error(owned);
   return requireToolTarget(snapshots.filter((item) => dockTargetVisible(source, item)), target);
-}
-
-function requireToolTarget(candidates: readonly InstanceSnapshot[], target: string): InstanceSnapshot {
-  const result = resolveHumanTarget(candidates, target);
-  if (result.kind === "resolved") return result.instance;
-  const reason = result.kind === "ambiguous" ? "Several Works match" : "No available Work matches";
-  throw new Error(`${reason} ${JSON.stringify(target)}. Use the full Work ID from dock_list.`);
 }
