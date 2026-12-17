@@ -161,6 +161,14 @@ export interface AgentCompactionResult {
 
 export type AgentCompactionFailureReason = "nothing_to_compact" | "already_compacted" | "cancelled" | "failed";
 
+/** The same Work started answering before the engine could begin a reload. */
+export class AgentReloadBusyError extends Error {
+  constructor() {
+    super("Work 正在回复或整理对话，请等它完成后再重新加载。");
+    this.name = "AgentReloadBusyError";
+  }
+}
+
 /** Definitive runtime evidence that a failed compaction appended no session entry. */
 export class AgentCompactionKnownFailureError extends Error {
   constructor(

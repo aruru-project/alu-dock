@@ -13,7 +13,7 @@ import { piWorkerLaunch, type PiWorkerInitOptions } from "../pi/pi-worker-launch
 import { WorkerProcess, type WorkerProcessTimeouts } from "./worker-process.js";
 import { captureWorkspaceShellEnvironment } from "../platform/workspace-shell-environment.js";
 import {
-  ORDINARY_REVERSE_WORKER_CAPABILITIES, OrderedWorkerSender, WorkerFrameReceiver, decodeWorkerError, encodeWorkerError, isWorkScopedCall, validateAgentWorkerResult,
+  ORDINARY_REVERSE_WORKER_CAPABILITIES, OrderedWorkerSender, WorkerFrameReceiver, decodeWorkerError, encodeWorkerError, isSameSessionReload, isWorkScopedCall, validateAgentWorkerResult,
   type DockCapability, type ReverseWorkerCapability, type UiCapability, type WorkerEnvelope, type WorkerIdentity,
 } from "./worker-protocol.js";
 
@@ -248,7 +248,7 @@ export class AgentWorkerConnection implements AgentWorkerConnectionPort {
         const previous = this.expectedGeneration;
         this.expectedGeneration += 1;
         this.sender.updateRuntimeGeneration(this.expectedGeneration);
-        this.cancelGenerationCalls(previous);
+        this.cancelGenerationCalls(previous, isSameSessionReload(envelope.event));
       }
       const replaced = envelope.event.type === "dock_session_replaced";
       this.applyState(envelope.state, !replaced);
@@ -432,9 +432,15 @@ export class AgentWorkerConnection implements AgentWorkerConnectionPort {
     }
     this.pending.clear(); for (const controller of this.uiAbort.values()) controller.abort(); this.uiAbort.clear();
   }
-  private cancelGenerationCalls(generation: number): void {
+  private cancelGenerationCalls(generation: number, reload: boolean): void {
     for (const [callId, pending] of this.pending) {
       if (pending.generation !== generation || pending.survivesSessionReplacement || isReplacementRequest(pending.label)) continue;
+      // The original delivery can still be on the wire. Keep its one acknowledgement,
+      // but a subsequent switch to a different conversation must still retire it.
+      if (reload && pending.label === "agent.work_message") {
+        pending.generation = this.expectedGeneration;
+        continue;
+      }
       this.pending.delete(callId); if (pending.timer) clearTimeout(pending.timer);
       pending.reject(pending.accepted
         ? new AgentMutationEffectUnknownError(`Runtime generation changed after accepting ${pending.label}`)

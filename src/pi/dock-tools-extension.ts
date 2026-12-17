@@ -170,7 +170,7 @@ export class DockToolsBridge {
   /** Watches whose notice went into the inbox: at most one notice per watch. */
   private readonly deliveredWatchIds = new Set<string>();
   private readonly suppressedWatchIds = new Set<string>();
-  /** While choosing the opening user input or cancelling a watch, the inbox still accepts mail. */
+  /** During prompt preparation, reload and watch cancellation the inbox still accepts mail. */
   private deliveryFenceDepth = 0;
   /**
    * What reached this Worker and is not in the conversation yet, oldest first: Work messages and watch
@@ -479,9 +479,9 @@ export class DockToolsBridge {
     this.deliverWorkMessages();
   }
 
-  /** A user prompt that already owns the idle turn may still be reading attachments or
-   * running input hooks. Mail must not start a rival run with the user's operation ID. */
-  reservePrompt(): () => void {
+  /** Accept mail, but keep it in the inbox until the pending user prompt owns its turn
+   * or a reload has finished installing the extensions that will handle the reply. */
+  holdDelivery(): () => void {
     this.beginDeliveryFence();
     let released = false;
     return () => {

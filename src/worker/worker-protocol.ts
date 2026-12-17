@@ -9,6 +9,7 @@ import {
   AgentPersistentUnsupportedError,
   AgentQueueEffectUnknownError,
   AgentQueueRejectedBeforeEffectError,
+  AgentReloadBusyError,
   AgentSettingsWriteError,
   AgentUnknownToolError,
   survivesSessionReplacement,
@@ -106,12 +107,17 @@ export interface WorkerFrame {
 
 export interface WorkerErrorDto {
   code:
-    | "compaction_known_failure" | "queue_rejected" | "queue_effect_unknown"
+    | "compaction_known_failure" | "reload_busy" | "queue_rejected" | "queue_effect_unknown"
     | "unknown_tool" | "model_not_found" | "persistent_unsupported" | "invalid_setting" | "settings_write"
     | "conversation_cursor" | "file_unavailable" | "resource_unavailable" | "invalid_tree_target" | "invalid_delivery" | "runtime_error";
   name: string;
   message: string;
   details?: Record<string, unknown>;
+}
+
+/** Unlike switching, an in-place reload keeps mail addressed to the same conversation. */
+export function isSameSessionReload(event: Record<string, unknown>): boolean {
+  return event.type === "dock_session_replaced" && event.reason === "reload" && event.previousSessionFile === event.sessionFile;
 }
 
 export type WorkerEnvelope =
@@ -604,6 +610,7 @@ export function validateUiCapabilityResult(capability: UiCapability, result: unk
 
 export function encodeWorkerError(error: unknown): WorkerErrorDto {
   const base = { name: error instanceof Error ? error.name : "Error", message: boundedErrorMessage(error) };
+  if (error instanceof AgentReloadBusyError) return { ...base, code: "reload_busy" };
   if (error instanceof AgentCompactionKnownFailureError) return { ...base, code: "compaction_known_failure", details: { reason: error.reason } };
   if (error instanceof AgentConversationCursorError) return { ...base, code: "conversation_cursor" };
   if (error instanceof PublishedFileUnavailableError) return { ...base, code: "file_unavailable" };
@@ -622,6 +629,7 @@ export function encodeWorkerError(error: unknown): WorkerErrorDto {
 
 export function decodeWorkerError(error: WorkerErrorDto): Error {
   switch (error.code) {
+    case "reload_busy": return new AgentReloadBusyError();
     case "compaction_known_failure": return new AgentCompactionKnownFailureError(oneOfValue(error.details?.reason, ["nothing_to_compact", "already_compacted", "cancelled", "failed"], "failed"), error.message);
     case "conversation_cursor": return new AgentConversationCursorError(error.message);
     case "file_unavailable": return new PublishedFileUnavailableError(error.message);
@@ -653,14 +661,14 @@ export function decodeWorkerError(error: WorkerErrorDto): Error {
 function parseWorkerError(raw: unknown): WorkerErrorDto {
   const value = record(raw, "Worker error");
   exactKeys(value, ["code", "name", "message", "details"], "Worker error");
-  const code = oneOf(value.code, ["compaction_known_failure", "queue_rejected", "queue_effect_unknown", "unknown_tool", "model_not_found", "persistent_unsupported", "invalid_setting", "settings_write", "conversation_cursor", "file_unavailable", "resource_unavailable", "invalid_tree_target", "invalid_delivery", "runtime_error"] as const, "Worker error code");
+  const code = oneOf(value.code, ["compaction_known_failure", "reload_busy", "queue_rejected", "queue_effect_unknown", "unknown_tool", "model_not_found", "persistent_unsupported", "invalid_setting", "settings_write", "conversation_cursor", "file_unavailable", "resource_unavailable", "invalid_tree_target", "invalid_delivery", "runtime_error"] as const, "Worker error code");
   const details = value.details === undefined ? undefined : record(value.details, "Worker error details");
   validateWorkerErrorDetails(code, details);
   return { code, name: boundedString(value.name, 128, "Worker error name"), message: boundedString(value.message, 2_048, "Worker error message", true), ...(details === undefined ? {} : { details }) };
 }
 
 function validateWorkerErrorDetails(code: WorkerErrorDto["code"], details: Record<string, unknown> | undefined): void {
-  if (code === "runtime_error" || code === "persistent_unsupported" || code === "conversation_cursor" || code === "file_unavailable" || code === "resource_unavailable" || code === "invalid_tree_target" || code === "queue_rejected" || code === "queue_effect_unknown") {
+  if (code === "runtime_error" || code === "reload_busy" || code === "persistent_unsupported" || code === "conversation_cursor" || code === "file_unavailable" || code === "resource_unavailable" || code === "invalid_tree_target" || code === "queue_rejected" || code === "queue_effect_unknown") {
     if (details !== undefined && Object.keys(details).length > 0) throw new Error(`${code} details are invalid`);
     return;
   }

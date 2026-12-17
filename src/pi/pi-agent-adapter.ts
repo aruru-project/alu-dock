@@ -57,6 +57,7 @@ import {
   AgentInvalidTreeTargetError,
   AgentQueueEffectUnknownError,
   AgentQueueRejectedBeforeEffectError,
+  AgentReloadBusyError,
 } from "../core/agent-worker.js";
 import type {
   ClearedAgentQueue,
@@ -1167,27 +1168,18 @@ export class PiAgentAdapter {
     return this.serialize(async () => {
       const previousSessionFile = this.sessionFile;
       const binding = this.requireActive();
-      // Refuse a bad target before buffering events or invalidating this live session.
-      const finishChange = change && await this.options.prepareSystemReload!(change.workerConfig, binding.services);
+      const release = this.options.dockToolsBridge?.holdDelivery();
+      let finishChange: ((success: boolean) => void) | undefined;
+      let started = false;
       let reloaded = false;
       const buffered: AgentEvent[] = [];
       const originalBuffer = binding.buffered;
-      binding.buffered = buffered;
-      binding.bufferEvents = true;
       try {
-        await this.options.extensionUiBroker?.beginGenerationChange("reload");
-        let seamCalls = 0;
-        await binding.session.reload({
-          beforeSessionStart: async () => {
-            seamCalls += 1;
-            // Extension providers have been re-registered by this point, so
-            // refresh models only now rather than against the old runner.
-            await refreshSessionModels(binding.session, binding.services);
-            syncAgentRuntimeSettings(binding.session, binding.services.settingsManager);
-            this.options.configureNetwork?.(binding.services.settingsManager);
-          },
-        });
-        if (seamCalls !== 1) throw new Error(`Reload rebind seam ran ${seamCalls} times`);
+        // Refuse a bad target before buffering events or invalidating this live session.
+        finishChange = change && await this.options.prepareSystemReload!(change.workerConfig, binding.services);
+        binding.buffered = buffered;
+        binding.bufferEvents = true;
+        await this.reloadResources(binding.session, binding.services, () => { started = true; });
         await this.options.commitReplacement?.({ operationId, kind: "reload", previousSessionFile, sessionFile: binding.session.sessionFile });
         binding.bufferEvents = false;
         reloaded = true;
@@ -1197,6 +1189,12 @@ export class PiAgentAdapter {
         this.publishReplacementBuffer(buffered);
         return { cancelled: false };
       } catch (error) {
+        if (!started) {
+          binding.bufferEvents = false;
+          // No replacement event follows. Keep even the old binding's branch updates.
+          for (const event of buffered) this.publish(event);
+          throw error;
+        }
         binding.token.active = false;
         releaseSettledWaiters(binding);
         binding.unsubscribe();
@@ -1211,8 +1209,36 @@ export class PiAgentAdapter {
         finishChange?.(reloaded);
         binding.bufferEvents = false;
         binding.buffered = originalBuffer;
+        if (this.disposed || this.unavailable) this.options.dockToolsBridge?.holdAfterStop();
+        release?.();
       }
     });
+  }
+
+  /** Both Reload and an extension's ctx.reload() reuse the live session. A reply can
+   * have started since Host admission; recheck immediately before the engine call,
+   * with no await between its idle check and the start of resource teardown. */
+  private async reloadResources(session: AgentSession, services: AgentSessionServices, starting: () => void): Promise<void> {
+    if (!session.isIdle) throw new AgentReloadBusyError();
+    try {
+      await this.options.extensionUiBroker?.beginGenerationChange("reload");
+      if (!session.isIdle) throw new AgentReloadBusyError();
+    } catch (error) {
+      await this.options.extensionUiBroker?.completeGenerationChange();
+      throw error;
+    }
+    starting();
+    let seamCalls = 0;
+    await session.reload({
+      beforeSessionStart: async () => {
+        seamCalls += 1;
+        // Refresh models only after the new extension providers are registered.
+        await refreshSessionModels(session, services);
+        syncAgentRuntimeSettings(session, services.settingsManager);
+        this.options.configureNetwork?.(services.settingsManager);
+      },
+    });
+    if (seamCalls !== 1) throw new Error(`Reload rebind seam ran ${seamCalls} times`);
   }
 
   dispose(): Promise<AgentCleanupResult> {
@@ -1417,19 +1443,17 @@ export class PiAgentAdapter {
       navigateTree: unavailable,
       switchSession: unavailable,
       reload: async () => {
-        await this.options.extensionUiBroker?.beginGenerationChange("reload");
+        const release = this.options.dockToolsBridge?.holdDelivery();
+        let started = false;
         try {
-          await session.reload({
-            beforeSessionStart: async () => {
-              await refreshSessionModels(session, services);
-              syncAgentRuntimeSettings(session, services.settingsManager);
-              this.options.configureNetwork?.(services.settingsManager);
-            },
-          });
+          await this.reloadResources(session, services, () => { started = true; });
           await this.options.extensionUiBroker?.completeGenerationChange();
         } catch (error) {
-          await this.options.extensionUiBroker?.failGenerationChange();
+          if (started) await this.options.extensionUiBroker?.failGenerationChange();
           throw error;
+        } finally {
+          if (this.disposed) this.options.dockToolsBridge?.holdAfterStop();
+          release?.();
         }
       },
     };

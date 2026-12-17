@@ -32,6 +32,7 @@ import {
   AgentInvalidTreeTargetError,
   AgentMutationEffectUnknownError,
   AgentQueueRejectedBeforeEffectError,
+  AgentReloadBusyError,
   AgentSettingsWriteError,
   AgentUnavailableBeforeEffectError,
 } from "./agent-worker.js";
@@ -727,7 +728,10 @@ export class ManagedInstance {
     if (first && this.runtimeDurableSessionFile()) {
       await this.enqueueTransition(async () => {
         this.catalogPort?.assertWritable();
-        if (this.state.lifecycle === "active" && !this.replacementIntent && !this.durableSessionFileValue) {
+        // Reload keeps the file, so its first receipt must be recoverable even before
+        // resource discovery finishes. A switch to another file still owns its own commit.
+        const sameFile = !this.replacementIntent || this.replacementIntent.kind === "reload";
+        if (this.state.lifecycle === "active" && sameFile && !this.durableSessionFileValue) {
           await this.commitCatalogTransition({ kind: "session.saved", effect: "post_effect", instanceId: this.id }, () => {});
         }
       });
@@ -2564,6 +2568,9 @@ export class ManagedInstance {
       () => {
         this.stopRequestedWhileRunning = this.state.execution === "running" || this.agentState().isStreaming;
         this.stopRequestedAt = requestedAt;
+        // Stop supersedes an in-place Reload. It keeps the same file and there is
+        // no second conversation to recover if the Host stops during cleanup.
+        if (this.replacementIntent?.kind === "reload") this.replacementIntent = undefined;
         // A committed explicit stop retires this instance from its business
         // entry immediately. Cleanup continues by instance ID and must not
         // block a fresh keyed instance in a corrected or moved workspace.
@@ -2879,6 +2886,7 @@ export class ManagedInstance {
     if (durable === undefined) return;
     this.durableSessionFileValue = durable;
     if (this.replacementIntent === undefined) this.recoverySessionFile = undefined;
+    else if (this.replacementIntent.kind === "reload") this.replacementIntent.previousSessionFile = durable;
   }
 
   private async withCommittedProjectionRead<T>(read: () => T): Promise<T> {
@@ -2987,6 +2995,11 @@ export class ManagedInstance {
     const configuration = await this.beginConfiguration(action);
     try {
       await validateTarget?.();
+      // Private mail can wake an idle Work while Reload waits for a read or a system selection.
+      if (kind === "reload") {
+        this.assertActive();
+        if (this.state.execution === "running" || this.workerBusy() || this.compactionActive) throw new InstanceBusyError(this.id, action);
+      }
       const startedAt = this.timestamp();
       const currentDurableSessionFile = this.runtimeDurableSessionFile();
       const previousRecoverySessionFile = currentDurableSessionFile
@@ -3028,6 +3041,7 @@ export class ManagedInstance {
             () => { this.replacementIntent = undefined; restoreCurrentSessionRecovery(); this.touch(); },
           ));
         }
+        if (error instanceof AgentReloadBusyError) throw new InstanceBusyError(this.id, action);
         throw error;
       }
       await this.closeRuntimeOperationBoundary(operationId);
@@ -3182,7 +3196,8 @@ export class ManagedInstance {
       this.admissionBufferedEvents.push(received);
       return;
     }
-    if (!this.catalogPort) {
+    // A failed replacement has to release the Worker even without a durable catalog.
+    if (!this.catalogPort && event.type !== "dock_runtime_error") {
       try {
         this.handleAgentEvent(received);
         if (event.type === "conversation_checkpoint") this.installConversationCheckpoint(event);
@@ -3205,6 +3220,12 @@ export class ManagedInstance {
   private enqueueCatalogAgentEvent(received: AgentEventReceipt): Promise<void> {
     const { event } = received;
     return this.enqueueTransition(async () => {
+      // A broken Agent cannot answer again, but its Worker is still alive. Release it
+      // before offering to reopen the file. A dock_runtime_lost Worker was already reaped.
+      if (event.type === "dock_runtime_error") {
+        await this.disposeRuntimeOnce();
+        if (this.stopRequestedAt !== undefined) return; // Explicit Stop owns the terminal state.
+      }
       try {
         await this.handleCatalogAgentEvent(received);
         // Pi writes a new session during its first turn, after admission. A long tool call

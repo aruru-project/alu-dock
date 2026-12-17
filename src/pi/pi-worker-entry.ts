@@ -89,7 +89,7 @@ async function createPiWorkerAgent(init: PiWorkerInitOptions, host: WorkerHost):
         return ui.withCommandNotificationOrigin(request.params.operationId, dispatch);
       }
       if (runtime.isStreaming || context?.type === "defer_to_host") return dispatch();
-      const release = dockToolsBridge.reservePrompt();
+      const release = dockToolsBridge.holdDelivery();
       return runtime.dispatch(request, context, result => { preflight(result); release(); }).finally(release);
     },
     control: (control) => runtime.control(control),
