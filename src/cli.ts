@@ -423,7 +423,6 @@ async function serve(socketPath: string, socketExplicit: boolean, args: string[]
     const mainDockToolsPort = options.role === "main" && durable ? new MainMachineDockToolsPort({
       local: () => registry,
       authority: () => dockToolsAuthority as MainMachineDockToolsAuthority,
-      mainHostId: async () => (await (remoteInstances as MainMachineController).machines()).find((machine) => machine.kind === "main")!.hostId,
     }) : undefined;
     registry = new DockRegistry(createManagedInstance, undefined, {
       trustPreflight,

@@ -1947,6 +1947,7 @@ export class SubHostMachineConnection {
     this.streams = streams;
     const decoder = new JsonLineDecoder(MAX_MACHINE_LINE_BYTES);
     let ready = false;
+    let admitted!: () => void;
     let processing = Promise.resolve();
     socket.once("secureConnect", async () => {
       try {
@@ -1993,6 +1994,7 @@ export class SubHostMachineConnection {
             ready = true;
             this.ready = true;
             this.lastMainRecordAt = Date.now();
+            admitted();
             this.notifyConnectionChanged(true);
             for (const wake of [...this.readyWaiters]) wake();
             if (record.joinToken) {
@@ -2027,11 +2029,12 @@ export class SubHostMachineConnection {
     });
     await new Promise<void>((resolve, reject) => {
       const timer = setTimeout(() => { cleanup(); socket.destroy(); reject(new Error("Timed out connecting to Main")); }, 5_000);
-      const cleanup = (): void => { clearTimeout(timer); socket.off("data", onData); socket.off("error", onError); socket.off("close", onClose); };
-      const onData = (): void => { if (ready) { cleanup(); resolve(); } else setImmediate(onData); };
+      const cleanup = (): void => { clearTimeout(timer); socket.off("error", onError); socket.off("close", onClose); };
       const onError = (error: Error): void => { cleanup(); reject(error); };
       const onClose = (): void => { cleanup(); reject(new Error("Main connection closed before it became ready")); };
-      socket.on("data", onData);
+      // A partial frame or a long recovery is not readiness. A closed socket will
+      // never become ready, so settle here rather than polling for another frame.
+      admitted = () => { cleanup(); resolve(); };
       socket.once("error", onError);
       socket.once("close", onClose);
     });

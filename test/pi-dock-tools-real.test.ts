@@ -12,7 +12,7 @@ import { AssistantChildrenElsewhere } from "../src/control/assistant-children-el
 import { DockClient } from "../src/control/dock-client.js";
 import { DockHost } from "../src/control/dock-host.js";
 import { DockRegistry } from "../src/control/dock-registry.js";
-import { MainMachineDockToolsAuthority } from "../src/control/main-machine-dock-tools.js";
+import { MainMachineDockToolsAuthority, MainMachineDockToolsPort } from "../src/control/main-machine-dock-tools.js";
 import { MachineSettingsState } from "../src/control/machine-settings-state.js";
 import { machineStateRoot, MainMachineState, writeMachineJoinFile } from "../src/control/machine-state.js";
 import { MainMachineController } from "../src/control/machine-transport.js";
@@ -333,13 +333,15 @@ test("real Pi Workers discover, delegate and exchange findings through SubHost a
   assert.deepEqual(live, [remote.id, remote.id]);
   assert.deepEqual(saved, live);
   followup.tools({ id: "routed-done", name: "dock_send", arguments: { message: "ROUTED_DONE", done: true } });
+  let answeredResult = false;
   await waitFor(async () => {
     while (coordinatorProvider.requests.length > next) {
       const request = coordinatorProvider.requests[next++]!;
-      request.text(JSON.stringify(request.body.messages).includes("[来自子 Work「Routed reviewer」· 已完成]\\nROUTED_DONE") ? "ROUTED_RESULT_SEEN" : "Received completion.");
+      answeredResult ||= JSON.stringify(request.body.messages).includes("[来自子 Work「Routed reviewer」· 已完成]\\nROUTED_DONE");
+      request.text(answeredResult ? "ROUTED_RESULT_SEEN" : "Received completion.");
     }
-    return (await client.status(remote.id)).execution === "idle"
-      && coordinatorProvider.requests.some((request) => JSON.stringify(request.body.messages).includes("ROUTED_DONE"));
+    // A result can open another turn while an older idle snapshot is on its way.
+    return answeredResult && (await client.status(remote.id)).execution === "idle";
   }, "Routed coordinator did not settle with its child Work's final result");
   assert.equal(reviewerProvider.requests.length, 4, "The final result ended the routed child Work's turn");
 
@@ -433,7 +435,10 @@ test("the resident assistant's child Work runs on a SubHost, reports to her thro
   const mainRegistry: DockRegistry = new DockRegistry(async (input) => {
     const session = new DelayedAgentWorkerConnection(`main-worker-${input.id}`);
     mainSessions.set(input.id, session);
-    return new ManagedInstance({ id: input.id, creationOperationId: input.creationOperationId, hostEpoch: input.hostEpoch, cwd: input.cwd, name: input.name, key: input.key, session });
+    return new ManagedInstance({
+      id: input.id, creationOperationId: input.creationOperationId, hostEpoch: input.hostEpoch, cwd: input.cwd,
+      name: input.name, key: input.key, parentId: input.child?.parentId, session,
+    });
   }, undefined, { remoteChildren: elsewhere });
   // The resident assistant's own Worker is not needed here: Main's authority knows her by this ID.
   const assistant = await mainRegistry.create({ operationId: "assistant-stand-in", cwd: workspace, name: "Alu" });
@@ -490,6 +495,21 @@ test("the resident assistant's child Work runs on a SubHost, reports to her thro
   const first = await leadProvider.request(0);
   assert.ok(first.toolNames.includes("dock_spawn"), "she does no work herself, so it may hand parts out on its Machine");
   assert.match(JSON.stringify(first.body.messages), /Remote lead: lead the remote work/u);
+
+  // A local child used to win any same-name lookup, even when its *name* was another
+  // child's full Main ID. This decides who gets a setting, a private message or a Stop.
+  const asAssistant = new MainMachineDockToolsPort({
+    local: () => mainRegistry, authority: () => dockTools,
+  });
+  const localChild = (name: string) => client.create(workspace, name, randomUUID(), undefined, undefined, undefined, { parentId: assistant.id });
+  const duplicate = await localChild("Remote lead");
+  const alias = await localChild(lead.id);
+  await assert.rejects(asAssistant.invokeDockTool(assistant.id, { type: "stop", operationId: "ambiguous", target: "Remote lead" }));
+  assert.equal((await client.status(duplicate.id)).lifecycle, "active");
+  const selected = await asAssistant.invokeDockTool(assistant.id, { type: "persistent", operationId: "exact", target: lead.id });
+  assert.ok(selected.type === "persistent" && selected.instance.id === lead.id);
+  await client.stop(duplicate.id);
+  await client.stop(alias.id);
 
   // What it tells her reaches her under the ID her dock_spawn result gave her.
   first.tools({ id: "lead-note", name: "dock_send", arguments: { message: "LEAD_NOTE", done: false } });

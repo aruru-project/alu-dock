@@ -47,7 +47,7 @@ test("a peer on another Machine can reply to its creator and recognize a child t
   };
   let main!: DockHost, sub!: DockHost, authority!: MainMachineDockToolsAuthority;
   const local: MainMachineDockToolsPort = new MainMachineDockToolsPort({
-    local: () => registry, authority: () => authority, mainHostId: async () => controller.mainHostId(),
+    local: () => registry, authority: () => authority,
   });
   const registry = new DockRegistry(factory, undefined, { dockToolsHostPort: local });
   const controller = new MainMachineController({

@@ -91,7 +91,6 @@ export function nativeTeamHost(root: string, options: NativeTeamOptions) {
       let authority!: MainMachineDockToolsAuthority, controller!: MainMachineController;
       const dockToolsHostPort = options.mainDockTools ? new MainMachineDockToolsPort({
         local: () => registry, authority: () => authority,
-        mainHostId: async () => (await controller.machines()).find((machine) => machine.kind === "main")!.hostId,
       }) : undefined;
       const client = new DockClient({ socketPath: join(root, "dock.sock") });
       const elsewhere: AssistantChildrenElsewhere | undefined = options.machines ? new AssistantChildrenElsewhere({
