@@ -6,7 +6,7 @@ import { withCurrentMachine, type DockToolsHostPort, type DockToolsMutationPort,
 import type { InstanceSnapshot } from "../core/managed-instance.js";
 import type { ObservationNotification } from "../core/instance-observation.js";
 import { DockClient } from "./dock-client.js";
-import { controlledByOwnChild, dockTargetVisible, InstanceObservationService, observationStatus, requireToolTarget, withReplyShortened } from "./instance-observation-service.js";
+import { controlTarget, InstanceObservationService, observationStatus, requireToolTarget, withReplyShortened } from "./instance-observation-service.js";
 import type { InstanceManager } from "./instance-manager.js";
 import type { MainMachineController } from "./machine-transport.js";
 import type { InstanceReadResult, MachineDto } from "./protocol.js";
@@ -139,7 +139,7 @@ export class MainMachineDockToolsAuthority {
       if (!this.options.isResidentAssistant?.(sourceMainId) || request.target === undefined) {
         throw new Error("Use persistent mode on your own Work or one of your own child Works.");
       }
-      const target = requireToolTarget(snapshots.filter(item => item.parentId === source.id), request.target);
+      const target = requireToolTarget(source.id, snapshots.filter(item => item.parentId === source.id), request.target);
       controller.requireAssistantChild(target.id, source.id);
       const current = request.enabled === undefined
         ? await this.options.localClient.status(target.id)
@@ -258,11 +258,4 @@ function resolveCreateMachine(machines: readonly MachineDto[], sourceMachineId: 
   }
   if (matches.length > 1) throw new Error(`Several Machines are named ${JSON.stringify(requestedName)}. Use a unique Machine name and try again.`);
   return matches[0] as MachineDto;
-}
-
-/** A Work the source may control, by name or ID; one under its own child Work is that child Work's (card #674). */
-function controlTarget(source: InstanceSnapshot, snapshots: readonly InstanceSnapshot[], target: string): InstanceSnapshot {
-  const owned = controlledByOwnChild(source, snapshots, target);
-  if (owned !== undefined) throw new Error(owned);
-  return requireToolTarget(snapshots.filter((item) => dockTargetVisible(source, item)), target);
 }

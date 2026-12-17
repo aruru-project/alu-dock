@@ -1,5 +1,4 @@
 import { randomUUID } from "node:crypto";
-import { resolveHumanTarget } from "../human-target.js";
 import { isDockWorkId } from "../core/dock-tools.js";
 
 import { AgentUnavailableBeforeEffectError } from "../core/agent-worker.js";
@@ -185,8 +184,7 @@ export class InstanceObservationService {
     const all = this.visibleTargets(sourceInstanceId, "read");
     const selected = includeHistory
       ? all
-      : all.filter((item) => item.lifecycle === "active" || item.lifecycle === "stopping"
-        || (item.parentId === sourceInstanceId && item.lifecycle === "host_lost" && item.reopenable));
+      : all.filter(item => currentToolTarget(sourceInstanceId, item));
     const instances = selected.slice(0, MAX_OBSERVATION_LIST_ITEMS).map(observationStatus);
     return {
       type: "list",
@@ -492,8 +490,7 @@ export class InstanceObservationService {
   resolveTarget(sourceInstanceId: string, selector: string, access: "read" | "control" = "control"): InstanceSnapshot {
     if (selector === sourceInstanceId) throw new Error("An instance cannot observe itself");
     const candidates = this.visibleTargets(sourceInstanceId, access);
-    return requireToolTarget(candidates.filter(item =>
-      item.id === selector || item.lifecycle === "active" || item.lifecycle === "stopping"), selector);
+    return requireToolTarget(sourceInstanceId, candidates, selector);
   }
 
   private visibleTargets(sourceInstanceId: string, access: "read" | "control"): InstanceSnapshot[] {
@@ -799,34 +796,56 @@ function cloneCursorState(state: ObservationCursorState): ObservationCursorState
  * Native children communicate through their parent and see only their own child Works, which only a lead
  * has (card #674); top-level peers stay unrestricted.
  */
-export function dockTargetVisible(source: InstanceSnapshot, target: InstanceSnapshot): boolean {
+function dockTargetVisible(source: InstanceSnapshot, target: InstanceSnapshot): boolean {
   if (source.id === target.id) return false;
   if (source.parentId !== undefined) return target.parentId === source.id;
   return target.parentId === undefined || target.parentId === source.id;
 }
 
-/** Inspection and actions share one address order: ID, key, unambiguous name or prefix. */
-export function requireToolTarget(candidates: readonly InstanceSnapshot[], selector: string): InstanceSnapshot {
-  const exact = candidates.find(item => item.id === selector);
-  if (exact) return exact;
-  if (!isDockWorkId(selector)) {
-    const keyed = candidates.find(item => item.key === selector);
-    if (keyed) return keyed;
-    const result = resolveHumanTarget(candidates, selector);
-    if (result.kind === "resolved") return result.instance;
-  }
+/** Only the current list supplies aliases, including an interrupted child that
+ * its parent can continue. Other history entries require their exact IDs. */
+function currentToolTarget(sourceId: string, item: InstanceSnapshot): boolean {
+  return item.lifecycle === "active" || item.lifecycle === "stopping"
+    || (item.parentId === sourceId && item.lifecycle === "host_lost" && item.reopenable);
+}
+
+/** Inspection, controls and local child messages use the same address order. */
+export function matchToolTarget(
+  sourceId: string, candidates: readonly InstanceSnapshot[], selector: string,
+  mainId?: (id: string) => string | undefined,
+): { exact: InstanceSnapshot } | { aliases: InstanceSnapshot[] } {
+  const exact = candidates.find(item => item.id === selector || mainId?.(item.id) === selector);
+  if (exact) return { exact };
+  if (isDockWorkId(selector) || !selector.trim()) return { aliases: [] };
+  const current = candidates.filter(item => currentToolTarget(sourceId, item));
+  const keyed = current.find(item => item.key === selector);
+  if (keyed) return { exact: keyed };
+  return { aliases: current.filter(item => item.name === selector || item.id.startsWith(selector) || mainId?.(item.id)?.startsWith(selector)) };
+}
+
+function requireMatch(matches: ReturnType<typeof matchToolTarget>, selector: string): InstanceSnapshot {
+  if ("exact" in matches) return matches.exact;
+  if (matches.aliases.length === 1) return matches.aliases[0]!;
   throw new Error(`No single Work matches ${JSON.stringify(selector)}. Use the full Work ID from dock_list.`);
 }
 
-/**
- * The Work `target` names when it is none the source may control, but one under the source's own child Work,
- * which alone controls it (card #674): what to tell the source instead of "not found".
- */
-export function controlledByOwnChild(source: InstanceSnapshot, snapshots: readonly InstanceSnapshot[], target: string): string | undefined {
-  if (resolveHumanTarget(snapshots.filter((item) => dockTargetVisible(source, item)), target).kind !== "not_found") return undefined;
-  const own = new Map(snapshots.filter((item) => item.parentId === source.id).map((item) => [item.id, item]));
-  const below = resolveHumanTarget(snapshots.filter((item) => item.parentId !== undefined && own.has(item.parentId)), target);
-  if (below.kind !== "resolved") return undefined;
-  const owner = JSON.stringify(own.get(below.instance.parentId!)!.displayName);
-  return `${JSON.stringify(below.instance.displayName)} is a child Work of your child Work ${owner}, and only ${owner} controls it. Stop ${owner} to stop it together with its child Works, or send ${owner} a message to change its work.`;
+export function requireToolTarget(sourceId: string, candidates: readonly InstanceSnapshot[], selector: string): InstanceSnapshot {
+  return requireMatch(matchToolTarget(sourceId, candidates, selector), selector);
+}
+
+/** Both Main and a standalone Host control only peers and direct children.
+ * A helper one level below is its parent's to control (card #674). */
+export function controlTarget(source: InstanceSnapshot, snapshots: readonly InstanceSnapshot[], target: string): InstanceSnapshot {
+  const visible = snapshots.filter(item => dockTargetVisible(source, item));
+  const matches = matchToolTarget(source.id, visible, target);
+  if ("aliases" in matches && !matches.aliases.length) {
+    const own = new Map(visible.filter(item => item.parentId === source.id).map(item => [item.id, item]));
+    const below = matchToolTarget(source.id, snapshots.filter(item => item.parentId && own.has(item.parentId)), target);
+    const helper = "exact" in below ? below.exact : below.aliases.length === 1 ? below.aliases[0] : undefined;
+    if (helper?.parentId) {
+      const owner = JSON.stringify(own.get(helper.parentId)!.displayName);
+      throw new Error(`${JSON.stringify(helper.displayName)} is a child Work of your child Work ${owner}, and only ${owner} controls it. Stop ${owner} to stop it together with its child Works, or send ${owner} a message to change its work.`);
+    }
+  }
+  return requireMatch(matches, target);
 }

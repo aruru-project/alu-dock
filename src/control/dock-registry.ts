@@ -40,7 +40,7 @@ import { helperAddress } from "./machine-route-identity.js";
 import { catalogBranches } from "./catalog-family.js";
 import { CatalogTransactionCoordinator, type CatalogFault, type CatalogHealth } from "./catalog-transactions.js";
 import type { CreateInstanceMutation } from "./instance-manager.js";
-import { controlledByOwnChild, InstanceObservationService, observationStatus, type TargetWatch } from "./instance-observation-service.js";
+import { controlTarget, InstanceObservationService, observationStatus, type TargetWatch } from "./instance-observation-service.js";
 import { boundedInstanceListPage } from "./instance-list-page.js";
 import { ProtocolValidationError, type ControlRequest } from "./protocol.js";
 import { assertChildMayRequest, childCreationOperation, createDockWork, sendDockMessage, spawnDockWorker } from "./native-collaboration.js";
@@ -1096,7 +1096,7 @@ export class DockRegistry implements LocalDockToolsHostPort {
       return { type: "persistent", instance: this.workMessages.forParent(target, updated) };
     }
     if (request.type === "speed") {
-      const target = request.target === undefined ? source : this.ownChild(source, request.target) ?? this.controlTarget(source, request.target);
+      const target = request.target === undefined ? source : this.ownChild(source, request.target) ?? controlTarget(source, this.list(), request.target);
       if (!mutations.speed) throw new Error("这个 Host 尚不支持模型速度设置，请更新 Host。");
       return { type: "speed", setting: await mutations.speed(target.id, request.operationId, request.selection) };
     }
@@ -1118,13 +1118,13 @@ export class DockRegistry implements LocalDockToolsHostPort {
     if (request.type === "interrupt" || request.type === "stop") {
       if (child) return this.takeBack(child, request, mutations);
       if (source.parentId !== undefined) throw new Error("You can interrupt or stop only your own child Works. Name one as dock_list shows it.");
-      const target = this.controlTarget(source, request.target);
+      const target = controlTarget(source, this.list(), request.target);
       return { type: request.type, instance: await mutations[request.type](target.id, request.operationId) };
     }
     if (request.type !== "send") throw new Error("Unknown Dock tool request");
     return sendDockMessage(source, request, {
       send: (input) => mutations.send(input),
-      resolveTarget: (target) => this.controlTarget(source, target),
+      resolveTarget: (target) => controlTarget(source, this.list(), target),
     });
   }
 
@@ -1196,13 +1196,6 @@ export class DockRegistry implements LocalDockToolsHostPort {
     }
   }
 
-  /** A Work the source may control, by name or ID; one under its own child Work is that child Work's (card #674). */
-  private controlTarget(source: InstanceSnapshot, target: string): InstanceSnapshot {
-    const owned = controlledByOwnChild(source, this.list(), target);
-    if (owned !== undefined) throw new Error(owned);
-    return this.observationService.resolveTarget(source.id, target);
-  }
-
   /** Reopen only for a new message, never to enumerate or stop an interrupted child. */
   private async childForMessage(child: InstanceSnapshot, operationId: string): Promise<ManagedInstance> {
     if (child.lifecycle !== "host_lost") return this.get(child.id);
@@ -1217,7 +1210,7 @@ export class DockRegistry implements LocalDockToolsHostPort {
     const child = this.workMessages.ownChild(source, target);
     if (source.parentId === undefined && child && (child === "ambiguous" || !this.workMessages.isChildId(child.id, target))) {
       const route = childAliasRoute(source.id, target, this.list());
-      if (route === "peer") return undefined;
+      if (typeof route === "object") return undefined;
       if (route === "ambiguous") throw new Error("More than one Work matches. Use the full Work ID from dock_list.");
     }
     if (child === "ambiguous") throw new Error(`More than one of your child Works matches ${target}; use its id from dock_list.`);

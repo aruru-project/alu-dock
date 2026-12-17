@@ -1897,7 +1897,7 @@ export class SubHostMachineConnection {
   machineId(): string | undefined { return this.record?.machineId; }
 
   /** Only a name or prefix matching a child needs disambiguation. Direct IDs,
-   * local-only families and offline operation do not require a round trip. */
+   * and local-only families do not require a round trip, including offline. */
   checkChildAlias(sourceNativeId: string, selector: string): Promise<ReturnType<typeof childAliasRoute>> | undefined {
     const socket = this.socket;
     if (!this.ready || !socket || socket.destroyed || !supportsMachineV2(socket)) return undefined;
@@ -2371,7 +2371,7 @@ export class SubHostDockToolsPort implements DockToolsHostPort {
     if (route === "local") return local.invokeDockTool(sourceInstanceId, request);
     if (route !== "main") {
       const check = upstream.checkChildAlias(sourceInstanceId, route.selector);
-      if (!check) return local.invokeDockTool(sourceInstanceId, request);
+      if (!check) throw new Error("Main cannot check whether another Work matches that name. Use the full child Work ID to act locally.");
       const choice = await check;
       if (choice === "ambiguous") throw new Error("No single Work matches. Use the full Work ID from dock_list.");
       if (choice === "local") {
@@ -2382,6 +2382,8 @@ export class SubHostDockToolsPort implements DockToolsHostPort {
         }
         return local.invokeDockTool(sourceInstanceId, request);
       }
+      // A key can change hands before the action arrives. Pin the peer selected above.
+      if ("target" in request) request = { ...request, target: choice.peer };
     }
     const result = await upstream.invokeDockTool(sourceInstanceId, request);
     // A task normally installs the IDs before delivery; creation alone still leaves a child to reach.
@@ -2470,9 +2472,11 @@ function parseMachineRecord(line: string): MachineWireRecord {
   }
   if (kind === "machine_child_alias_result") {
     wireExact(value, ["kind", "requestId", "route"]);
-    const route = value.route;
-    if (route !== "local" && route !== "peer" && route !== "ambiguous") throw new Error("Invalid child alias route");
-    return { kind, requestId: wireText(value.requestId, "alias request ID", 128), route };
+    const requestId = wireText(value.requestId, "alias request ID", 128);
+    if (value.route === "local" || value.route === "ambiguous") return { kind, requestId, route: value.route };
+    const match = wireObject(value.route, "peer address");
+    wireExact(match, ["peer"]);
+    return { kind, requestId, route: { peer: wireText(match.peer, "peer ID", 128) } };
   }
   if (kind === "machine_tool_request") {
     wireExact(value, ["kind", "requestId", "sourceNativeId", "request"]);

@@ -103,8 +103,25 @@ test("a child with a peer's name cannot steal a message or an ambiguous Stop", {
   assert.equal(same.lifecycle, "active");
   await upstream.stop();
   await assert.rejects(send(peer.id, "private again"), /offline/u);
+  await assert.rejects(away.invokeDockTool(source.id, { type: "stop", target: "Editor", operationId: "disconnected" }), /full child Work ID/u);
+  assert.equal(same.lifecycle, "active");
   const detached = await send(alias.instance.id, "continue offline");
   assert.ok(detached.type === "work_message" && detached.to === "child" && detached.target.id === alias.instance.id);
+});
+
+test("Stop acts on the same live Work as inspect when an offline peer has a matching key", { timeout: 15_000 }, async context => {
+  const { root, client, local, upstream } = await machinePair(context);
+  const source = await client.create(root, "Author", "author");
+  const hostId = (await client.machines()).machines.find(item => item.kind === "subhost")!.hostId;
+  const peer = (await client.ensure("review", root, "Editor", "ensure", undefined, hostId)).instance;
+  const helper = await local.invokeDockTool(source.id, { type: "spawn", operationId: "check", name: "review", task: "Check" });
+  assert.ok(helper.type === "spawn");
+  await upstream.stop();
+  await waitFor(async () => (await client.list()).find(item => item.id === peer.id)?.lifecycle === "host_lost", "Peer not offline");
+  const inspected = await local.invokeDockTool(source.id, { type: "inspect", target: "review" });
+  assert.ok(inspected.type === "inspect" && inspected.result.status.id === helper.instance.id);
+  const stopped = await local.invokeDockTool(source.id, { type: "stop", target: "review", operationId: "take-back" });
+  assert.ok(stopped.type === "stop" && stopped.instance.id === helper.instance.id);
 });
 
 // Main used to answer "idle" from its previous inventory, even while the recipient was preparing the next turn.
