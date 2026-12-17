@@ -4,7 +4,7 @@ import { join, resolve } from "node:path";
 import type { AgentMessage, AgentTool } from "@earendil-works/pi-agent-core";
 import { clampThinkingLevel, getSupportedThinkingLevels, type Api, type ImageContent, type Model, type TextContent } from "@earendil-works/pi-ai";
 import {
-  AssistantSession, HandoffError, SessionManager, SettingsManager,
+  ASSISTANT_STATUS_NOTE, AssistantSession, HandoffError, SessionManager, SettingsManager,
   type AssistantSessionEvent, type ModelRuntime, type SessionEntry,
 } from "@earendil-works/pi-coding-agent";
 
@@ -94,7 +94,7 @@ const REMIND_SCHEMA = {
   additionalProperties: false,
 };
 
-/** One message the owner (or another Work, through her input) sent while she was replying. */
+/** A draft the owner sent while she was replying. */
 interface QueuedInput {
   operationId: string;
   delivery: "steer" | "followUp";
@@ -385,8 +385,9 @@ class AssistantAgent implements WorkerAgent {
     await this.recorder.sync();
     await this.engine.reload();
     await this.models.refresh({ allowNetwork: false });
-    if (this.model) this.model = this.models.getModel(this.model.provider, this.model.id) ?? this.model;
-    this.engine.persistent.modelChanged();
+    const previous = this.model;
+    if (previous) this.model = this.models.getModel(previous.provider, previous.id) ?? previous;
+    await this.engine.modelSelected(previous);
     await this.loadExtensions("reload");
     this.refreshSkills();
     const sessionFile = this.session.getSessionFile();
@@ -800,7 +801,7 @@ class AssistantAgent implements WorkerAgent {
       this.session.appendModelChange(this.model.provider, this.model.id);
       this.session.appendThinkingLevelChange(this.thinkingLevel);
     }
-    this.engine.persistent.modelChanged();
+    await this.engine.modelSelected();
     if (fresh) setPersistent(this.engine.persistent, persistent);
   }
 
@@ -815,9 +816,8 @@ class AssistantAgent implements WorkerAgent {
       this.model = choice.model;
       this.thinkingLevel = clampThinkingLevel(this.model, this.thinkingLevel);
       this.session.appendModelChange(this.model.provider, this.model.id);
-      this.engine.persistent.modelChanged();
+      await this.engine.modelSelected(previous);
       void this.engine.handoff.refresh();
-      await this.engine.extensions.modelSelected(this.model, previous);
     } else {
       this.thinkingLevel = this.model === undefined ? choice.level : clampThinkingLevel(this.model, choice.level);
       this.session.appendThinkingLevelChange(this.thinkingLevel);
@@ -880,7 +880,11 @@ class RecentConversation implements PiConversationSource {
   getLeafId(): string | null { return this.session.getLeafId(); }
   getLeafEntry(): SessionEntry | undefined { return this.session.getLeafEntry(); }
   getBranch(): SessionEntry[] {
-    const branch = this.session.getBranch();
+    // Private snapshots repeat the first line of a report, even after it is forgotten.
+    // They are neither conversation records nor sources of text for conversation.content.
+    const branch = this.session.getBranch().filter(entry =>
+      !(entry.type === "custom" && entry.customType === WORKS_STATE_TYPE)
+      && !(entry.type === "custom_message" && entry.customType === ASSISTANT_STATUS_NOTE));
     let records = 0;
     for (let index = branch.length - 1; index >= 0; index -= 1) {
       if (branch[index]!.type === "compaction" && ++records === 2) return branch.slice(index);

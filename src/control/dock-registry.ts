@@ -378,6 +378,9 @@ export class DockRegistry implements LocalDockToolsHostPort {
     if (this.catalog.current().instances.some((record) => record.creationOperationId === input.operationId)) {
       throw new CatalogOperationRecordedError(input.operationId);
     }
+    if (input.child?.sessionFile && this.sessionFileReferences(resolve(input.child.sessionFile)).some(record => record.assistant)) {
+      throw new Error("The assistant's private conversation cannot be copied to a child Work. Put what it needs into its task.");
+    }
     // Main names a parent this Host does not run only for its resident assistant (card #676).
     if (input.child !== undefined && this.mainParent !== undefined
       && !this.catalog.current().instances.some((record) => record.id === input.child!.parentId)) return this.startForMainParent(input, key);

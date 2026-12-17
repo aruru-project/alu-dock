@@ -1,9 +1,38 @@
 import assert from "node:assert/strict";
-import { readFile } from "node:fs/promises";
+import { copyFile, readFile } from "node:fs/promises";
+import { join } from "node:path";
 import test from "node:test";
 
 import { startNativeTeam, trustOnce } from "./support/native-team.js";
 import { waitFor } from "./support/plan-goal-provider.js";
+
+test("neither the assistant nor a coding Work can hand her private conversation to a child by filename", { timeout: 60_000 }, async context => {
+  const team = await startNativeTeam(context, ["chat", "reviewer"], { prefix: "alu-private-copy-", mainDockTools: true, assistant: true });
+  const client = await team.startHost();
+  const assistant = await team.assistantWork();
+  const { chat, reviewer } = team.providers;
+  await client.prompt(assistant.id, "Keep PRIVATE_CONVERSATION in this conversation.");
+  (await chat.request(0)).text("Understood.");
+  await waitFor(async () => (await client.status(assistant.id)).execution === "idle", "Assistant did not settle");
+  const original = (await client.status(assistant.id)).executor.sessionFile!;
+  const archived = join(team.sessionDir, "archived.jsonl");
+  await copyFile(original, archived);
+  const owner = await trustOnce(trust => client.create(team.cwd, "Planner", "owner", trust));
+  const attempted: string[] = [];
+  for (const [source, sessionFile] of [[assistant, original], [owner, archived]] as const) {
+    const n = chat.requests.length;
+    await client.prompt(source.id, "Delegate the review.");
+    (await chat.request(n)).tools({ id: "delegate", name: "dock_spawn", arguments: {
+      task: "Review.", name: "Reviewer", sessionFile, model: { provider: "reviewer", id: "fixture" }, allowedTools: [],
+    } });
+    const reply = await chat.request(n + 1);
+    attempted.push(JSON.stringify(reply.body.messages?.at(-1)?.content));
+    reply.text("Done.");
+  }
+  assert.equal(reviewer.requests.length, 0, "A child saw the assistant's private session");
+  assert.equal((await client.list()).some(work => work.parentId), false);
+  for (const result of attempted) assert.match(result, /assistant.*conversation|助手.*对话/i);
+});
 
 // #681: a saved conversation supplies the starting history, not a child to adopt or a grant of tools.
 // Each provider below is a separate loopback server; we check the first model request the child actually sends.

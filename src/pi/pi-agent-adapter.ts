@@ -1,5 +1,6 @@
 import { resolvePiBaseSystem } from "./system-template-provider.js";
 import { persistentCommand, setPersistent } from "./persistent.js";
+import { checkDelegatedConversation } from "./pi-session-target.js";
 import { resolvePiStartingModel } from "./pi-starting-model.js";
 import { workerToolSelection } from "./worker-tool-policy.js";
 import { ModelSpeedRuntime } from "../worker/model-speed-runtime.js";
@@ -556,7 +557,9 @@ export class PiAgentAdapter {
     const forkPoint = childForkPoint(manager.getBranch());
     if (forkPoint === undefined) throw new Error("This Work has no conversation to give a child Work yet.");
     const sessionDir = this.options.sessionDir ?? SessionManager.create(cwd).getSessionDir();
-    const sessionFile = SessionManager.open(file, sessionDir, cwd).createBranchedSession(forkPoint);
+    const source = SessionManager.open(file, sessionDir, cwd);
+    checkDelegatedConversation(source.getBranch(forkPoint));
+    const sessionFile = source.createBranchedSession(forkPoint);
     if (!sessionFile || !existsSync(sessionFile)) throw new Error("The copy of this conversation for the child Work was not saved.");
     return { sessionFile };
   }

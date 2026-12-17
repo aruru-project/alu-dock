@@ -7,7 +7,7 @@ import type { DockEvent } from "../src/core/instance-dto.js";
 import { startNativeTeam, trustOnce } from "./support/native-team.js";
 import { waitFor } from "./support/plan-goal-provider.js";
 
-// The supported model points to loopback too. None of these changes requires sending it a prompt.
+// Only "ordinary" receives prompts, on loopback. The direct route below has no usable credential.
 test("persistent mode follows an empty Work and the assistant across restart, not a new conversation or another model", { timeout: 60_000 }, async context => {
   const model = { provider: "openai-codex", id: "gpt-6.3-astra" };
   const team = await startNativeTeam(context, ["ordinary"], {
@@ -17,7 +17,7 @@ test("persistent mode follows an empty Work and the assistant across restart, no
   const path = join(team.agentDir, "models.json");
   const config = JSON.parse(await readFile(path, "utf8"));
   config.providers[model.provider] = {
-    baseUrl: config.providers.ordinary.baseUrl, api: "openai-codex-responses", apiKey: "local-fixture",
+    baseUrl: "https://chatgpt.com/backend-api", api: "openai-codex-responses", apiKey: "local-fixture",
     models: [{ id: model.id, name: "Long task", reasoning: true, input: ["text"], contextWindow: 128_000, maxTokens: 8_000 }],
   };
   // Same model ID, different provider and transport. Clients need the engine's actual capability.
