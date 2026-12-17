@@ -39,7 +39,7 @@ import { InstanceBusyError, InstanceNotActiveError, type InstanceLifecycle, type
 import { catalogBranches } from "./catalog-family.js";
 import { CatalogTransactionCoordinator, type CatalogFault, type CatalogHealth } from "./catalog-transactions.js";
 import type { CreateInstanceMutation } from "./instance-manager.js";
-import { controlledByOwnChild, InstanceObservationService, observationStatus } from "./instance-observation-service.js";
+import { controlledByOwnChild, InstanceObservationService, observationStatus, type TargetWatch } from "./instance-observation-service.js";
 import { boundedInstanceListPage } from "./instance-list-page.js";
 import { ProtocolValidationError, type ControlRequest } from "./protocol.js";
 import { assertChildMayRequest, childCreationOperation, createDockWork, sendDockMessage, spawnDockWorker } from "./native-collaboration.js";
@@ -825,6 +825,15 @@ export class DockRegistry implements LocalDockToolsHostPort {
       const corrected = await this.catalog.reopen(candidate.catalogRecord(), operationId, receipts ?? []);
       for (const [id, progress] of corrected) this.workMessages.childStarted(id, progress);
       if (own && (received !== undefined || checked !== undefined)) this.workMessages.restoreInbox(record.id, own);
+      // The Worker restored its waits before it opened. A client could have retired a
+      // child meanwhile. Correct only those receipts, ahead of any new input, without
+      // delivering a stop message that would wake the still-opening parent.
+      if (children.length > 0) {
+        const remaining = new Set(this.catalog.current().instances.filter(item => item.parentId === record.id).map(item => item.mainIdentity?.child ?? item.id));
+        for (const { id } of children) if (!remaining.has(id)) {
+          void candidate.childReceiptsChecked(id, "retired").catch(() => { /* A lost Worker will read the current catalog on reopen. */ });
+        }
+      }
       candidate.markCatalogCommitted();
       this.instances.set(record.id, candidate);
     };
@@ -1164,6 +1173,12 @@ export class DockRegistry implements LocalDockToolsHostPort {
     return child;
   }
 
+  /** Main has already resolved the permitted target to this machine's own ID. */
+  watchTarget(instanceId: string, finished: (snapshot: InstanceSnapshot) => void): TargetWatch | undefined {
+    const record = this.catalog.current().instances.find(item => item.id === instanceId);
+    return record && this.observationService.watchTarget(this.safeSnapshot(record), finished);
+  }
+
   localWorkerBusy(instanceId: string): boolean {
     return this.instances.get(instanceId)?.workerBusy() === true;
   }
@@ -1282,13 +1297,21 @@ export class DockRegistry implements LocalDockToolsHostPort {
     instance.updatedAt = new Date().toISOString();
     delete instance.interruption;
     delete instance.lastError;
-    // There is no Worker lifecycle event for an interrupted child. Settle its live parent's
-    // wait after the removal commits, before cleanup forgets the receipts and Main's IDs.
-    if (!record.childGrant?.mainParent) this.workMessages.interruptedChildStopped(instance);
-    const ids = removed.map((item) => item.id);
+    const ids = this.settleRetiredFamily(removed);
     this.notifyCatalogRemoval(ids);
     await this.cleanupObservationForForgottenTargets(ids);
     return { instance, receipt: { instanceId, operationId, alreadyStopped: false, stopped: true } };
+  }
+
+  /** Stop and Forget both leave an interrupted child without a Worker lifecycle event.
+   * Settle its live parent's wait before cleanup forgets the receipts and Main's IDs. */
+  private settleRetiredFamily(removed: readonly CatalogInstanceRecord[]): string[] {
+    return removed.map(record => {
+      if (record.parentId !== undefined && !record.childGrant?.mainParent && record.lifecycle === "host_lost") {
+        this.workMessages.interruptedChildStopped(catalogSnapshotFromRecord(record, this.hostEpoch));
+      }
+      return record.id;
+    });
   }
 
   /** Never rejects: a child whose cleanup fails stays listed, and Stop can be retried on it. */
@@ -1417,7 +1440,7 @@ export class DockRegistry implements LocalDockToolsHostPort {
         this.departed.add(instance!);
         void retiring.then(() => { if (this.instances.get(instanceId) === instance) this.instances.delete(instanceId); });
       }
-      const ids = family.map((item) => item.id);
+      const ids = this.settleRetiredFamily(family);
       await this.cleanupObservationForForgottenTargets(ids);
       this.notifyCatalogRemoval(ids);
       return { forgottenId: removed.id, previousLifecycle: removed.lifecycle as "stopped" | "host_lost" | "runtime_error" };

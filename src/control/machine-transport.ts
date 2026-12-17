@@ -18,6 +18,7 @@ import { MAX_DOCK_TOOL_NAME_CHARS, type DockToolsHostPort, type DockToolsRequest
 import { parseDockToolsRequest, parseDockToolsResult, parseWorkDelivery, parseWorkMessage } from "../core/dock-tools-codec.js";
 import { UnconfirmedParentDelivery, type MainIdentity, type WorkParent } from "./work-messages.js";
 import { OperationLedger } from "./operation-ledger.js";
+import type { TargetWatch, WatchOnOwner } from "./instance-observation-service.js";
 import { MODEL_SPEED_TIERS, type ModelSpeedTier } from "../core/model-speed.js";
 import type { ObservationDeliverySink, ObservationNotification } from "../core/instance-observation.js";
 import { MACHINE_PLATFORMS, MAX_CONTROL_CWD_CHARS, MAX_CONTROL_LINE_BYTES, MAX_INSTANCE_LIST_RESULT_BYTES, type ControlError, type ControlRequest, type EnsureResult, type MachineDto, type MachinePlatform, ProtocolValidationError } from "./protocol.js";
@@ -84,6 +85,10 @@ type MachineWireRecord =
   | { kind: "machine_tool_response"; requestId: string; ok: true; result: DockToolsResult }
   | { kind: "machine_tool_response"; requestId: string; ok: false; error: string }
   | { kind: "machine_tool_notification"; sourceNativeId: string; notification: ObservationNotification }
+  /* A Work's owner knows when the Worker starts preparing a reply, before the inventory changes. */
+  | { kind: "machine_watch"; watchId: string; nativeId: string }
+  | { kind: "machine_watch_state"; watchId: string; snapshot?: InstanceSnapshot; watching?: true }
+  | { kind: "machine_watch_cancel"; watchId: string }
   | { kind: "machine_tool_source_off"; requestId: string; sourceNativeId: string }
   | { kind: "machine_tool_source_off_ack"; requestId: string }
   /* A SubHost's Works ask Main for model configuration and credentials (card #303). */
@@ -259,6 +264,8 @@ interface MainConnection {
    * which refuses rather than waits, so several at once would fail on a slow connection.
    */
   modelAnswers: Promise<void>;
+  /** A first state, then at most one terminal state. Disconnect ends both phases. */
+  watches: Map<string, (state?: Extract<MachineWireRecord, { kind: "machine_watch_state" }>) => void>;
   /** Work messages and child controls awaiting the recipient Machine's answer. */
   workActions: Map<string, { resolve: (result: DockToolsResult) => void; reject: (error: Error) => void }>;
 }
@@ -475,6 +482,44 @@ export class MainMachineController implements RemoteInstanceDirectory {
     return () => { listeners.delete(listener); if (listeners.size === 0) this.snapshotListeners.delete(instanceId); };
   }
   onInstancesDisconnected(listener: (instanceIds: readonly string[]) => void): () => void { this.disconnectListeners.add(listener); return () => this.disconnectListeners.delete(listener); }
+
+  readonly watchOnOwner: WatchOnOwner = (id, watchId, finished) => {
+    const binding = this.instanceBindings.get(id);
+    if (!binding) return undefined;
+    const { machineId, route } = binding;
+    const connection = this.liveConnection(machineId);
+    const offline = () => offlineSnapshot(route.snapshot, new Date().toISOString());
+    if (!connection) return Promise.resolve({ snapshot: offline() });
+    // Older Machines only advertise inventory changes. Never send them an unknown record.
+    if (!supportsMachineV2(connection.socket)) return undefined;
+    const unsubscribe = () => {
+      if (!connection.watches.delete(watchId)) return;
+      void writeMachine(connection.socket, { kind: "machine_watch_cancel", watchId }).catch(() => {});
+    };
+    return new Promise<TargetWatch | undefined>((resolve, reject) => {
+      let registered = false;
+      connection.watches.set(watchId, state => {
+        if (state?.snapshot && state.snapshot.id !== route.nativeInstanceId) {
+          unsubscribe();
+          if (registered) finished(offline());
+          else reject(new Error("The Machine reported another Work. Check dock_list before watching again."));
+          return;
+        }
+        const snapshot = !state ? offline() : state.snapshot && snapshotForMain(
+          state.snapshot, machineId, id, this.options.mainHostEpoch, route.snapshot.key, this.parentIdsForMachine(machineId),
+        );
+        if (!state?.watching) connection.watches.delete(watchId);
+        if (!registered) {
+          registered = true;
+          resolve(snapshot && { snapshot, ...(state?.watching ? { unsubscribe } : {}) });
+        } else if (snapshot && !state?.watching) finished(snapshot);
+      });
+      void writeMachine(connection.socket, { kind: "machine_watch", watchId, nativeId: route.nativeInstanceId }).catch(error => {
+        connection.watches.delete(watchId);
+        reject(error);
+      });
+    });
+  };
 
   async deliverDockToolNotification(sourceMachineId: string, sourceMainId: string, notification: ObservationNotification): Promise<void> {
     const machine = await this.options.state.get(sourceMachineId);
@@ -1067,6 +1112,8 @@ export class MainMachineController implements RemoteInstanceDirectory {
     // A lost answer cannot tell us whether the Machine took the message or acted on the child.
     for (const action of connection.workActions.values()) action.reject(new Error("The Machine went offline before it answered. Check the Work with dock_inspect once the Machine reconnects before trying again."));
     connection.workActions.clear();
+    for (const finish of connection.watches.values()) finish();
+    connection.watches.clear();
     if (markRoutesOffline) void this.markOfflineUnlessConnected(connection.machine.id);
   }
 
@@ -1159,7 +1206,7 @@ export class MainMachineController implements RemoteInstanceDirectory {
       this.nextCandidateOrdinal += 1;
       return { machine, candidateOrdinal: this.nextCandidateOrdinal };
     });
-    return { machine: admitted.machine, socket, hostEpoch: hello.hostEpoch, streams: new Map(), lastSeenAt: Date.now(), candidateOrdinal: admitted.candidateOrdinal, closed: false, modelQuestions: new Map(), modelAnswers: Promise.resolve(), workActions: new Map() };
+    return { machine: admitted.machine, socket, hostEpoch: hello.hostEpoch, streams: new Map(), lastSeenAt: Date.now(), candidateOrdinal: admitted.candidateOrdinal, closed: false, modelQuestions: new Map(), modelAnswers: Promise.resolve(), watches: new Map(), workActions: new Map() };
   }
 
   private async consumeMainRecord(connection: MainConnection, record: MachineWireRecord): Promise<void> {
@@ -1199,6 +1246,10 @@ export class MainMachineController implements RemoteInstanceDirectory {
         () => writeMachine(connection.socket, { kind: "machine_parent_message_ack", requestId: record.requestId }),
         (error: unknown) => writeMachine(connection.socket, { kind: "machine_parent_message_ack", requestId: record.requestId, error: machineError(error) }),
       ).catch(() => { /* The SubHost is gone; its child Work hears that from its own connection. */ });
+      return;
+    }
+    if (record.kind === "machine_watch_state") {
+      connection.watches.get(record.watchId)?.(record);
       return;
     }
     if (record.kind === "machine_child_action_result") {
@@ -1738,6 +1789,7 @@ export class SubHostMachineConnection {
   private readonly modelQuestions = new Map<string, { chunks: Buffer[]; bytes: number; count?: number; resolve: (result: unknown) => void; reject: (error: Error) => void }>();
   private readonly readyWaiters = new Set<() => void>();
   private readonly observationSinks = new Map<string, ObservationDeliverySink>();
+  private readonly targetWatches = new Map<string, () => void>();
   private record: SubHostUpstreamRecord | undefined;
   private lastInventory = "";
   private mainHostEpoch: string | undefined;
@@ -1755,6 +1807,7 @@ export class SubHostMachineConnection {
     acceptProtocolSocket: (socket: Socket) => void;
     onConnectionChanged?: (connected: boolean) => void | Promise<void>;
     onMainRestarted?: () => Promise<void>;
+    watchTarget?: (instanceId: string, finished: (snapshot: InstanceSnapshot) => void) => TargetWatch | undefined;
     /** Main has identified the sender; this Host owns the recipient and the delivery receipt. */
     workDelivery?: (input: WorkDelivery, mainIdentity?: MainIdentity) => Promise<WorkDeliveryReceipt>;
     /** What the resident assistant on Main asks of her own child Works here (card #676). */
@@ -1802,6 +1855,8 @@ export class SubHostMachineConnection {
 
   /** Whatever waits on the connection to Main fails when it goes away, so nothing waits forever. */
   private failOutstanding(): void {
+    for (const unsubscribe of this.targetWatches.values()) unsubscribe();
+    this.targetWatches.clear();
     for (const pending of this.toolRequests.values()) pending.reject(new Error("Main went offline before the Dock tool completed"));
     this.toolRequests.clear();
     for (const pending of this.sourceOffRequests.values()) pending.reject(new Error("Main went offline before Dock tools were disabled"));
@@ -2091,6 +2146,24 @@ export class SubHostMachineConnection {
       pending.reject(new MainModelAnswerError(record.error));
       return;
     }
+    if (record.kind === "machine_watch_cancel" || record.kind === "machine_watch") {
+      if (socket !== this.socket || !supportsMachineV2(socket)) return;
+      const { watchId } = record;
+      this.targetWatches.get(watchId)?.();
+      this.targetWatches.delete(watchId);
+      if (record.kind === "machine_watch_cancel") return;
+      const watch = this.options.watchTarget?.(record.nativeId, snapshot => {
+        const unsubscribe = this.targetWatches.get(watchId);
+        if (!unsubscribe) return;
+        this.targetWatches.delete(watchId);
+        unsubscribe();
+        void writeMachine(socket, { kind: "machine_watch_state", watchId, snapshot }).catch(() => {});
+      });
+      if (watch?.unsubscribe) this.targetWatches.set(watchId, watch.unsubscribe);
+      await writeMachine(socket, { kind: "machine_watch_state", watchId, snapshot: watch?.snapshot,
+        ...(watch?.unsubscribe ? { watching: true } : {}) });
+      return;
+    }
     if (record.kind === "machine_tool_notification") {
       const sink = this.observationSinks.get(record.sourceNativeId);
       if (sink) void sink(record.notification).catch(() => {});
@@ -2346,6 +2419,19 @@ function parseMachineRecord(line: string): MachineWireRecord {
     if (value.ok === true) { if (value.error !== undefined) throw new Error("Successful tool response carries an error"); parseDockToolsResult(value.result); return { kind, requestId, ok: true, result: structuredClone(value.result) as DockToolsResult }; }
     if (value.ok === false) { if (value.result !== undefined) throw new Error("Failed tool response carries a result"); return { kind, requestId, ok: false, error: wireText(value.error, "tool error", 2_048) }; }
     throw new Error("Tool response outcome is invalid");
+  }
+  if (kind === "machine_watch" || kind === "machine_watch_cancel") {
+    const watchId = wireText(value.watchId, "Watch ID", 128);
+    if (kind === "machine_watch_cancel") { wireExact(value, ["kind", "watchId"]); return { kind, watchId }; }
+    wireExact(value, ["kind", "watchId", "nativeId"]);
+    return { kind, watchId, nativeId: wireText(value.nativeId, "Watch target", 128) };
+  }
+  if (kind === "machine_watch_state") {
+    wireExact(value, ["kind", "watchId", "snapshot", "watching"]);
+    if (value.watching !== undefined && (value.watching !== true || value.snapshot === undefined)) throw new Error("Invalid watch state");
+    return { kind, watchId: wireText(value.watchId, "Watch ID", 128),
+      ...(value.snapshot === undefined ? {} : { snapshot: parseInstanceSnapshot(value.snapshot, "Watch target") }),
+      ...(value.watching ? { watching: true } : {}) };
   }
   if (kind === "machine_tool_notification") {
     wireExact(value, ["kind", "sourceNativeId", "notification"]);

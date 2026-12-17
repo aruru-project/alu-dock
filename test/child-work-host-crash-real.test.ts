@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
-import { writeFile } from "node:fs/promises";
+import { existsSync } from "node:fs";
+import { mkdir, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import test from "node:test";
 import { isDeepStrictEqual } from "node:util";
@@ -85,8 +86,9 @@ test("after a Host is killed the reopened parent finds its interrupted child and
   }
 });
 
-// After a Host crash a Stop from a different client used to remove the child but leave its parent waiting.
-test("stopping an interrupted child from another client ends the reopened parent's dock_wait", { timeout: 60_000 }, async (context) => {
+// A different client can retire an interrupted child while the parent waits or is still reopening.
+for (const action of ["stop", "forget", "stop during reopen"] as const)
+test(`another client's ${action} clears an interrupted child from its parent's dock_wait`, { timeout: 60_000 }, async (context) => {
   const team = await startNativeTeam(context, ["coordinator", "reviewer"], { prefix: "alu-wait-stop-" });
   const { coordinator, reviewer } = team.providers;
   let host = launchHost(team, context.signal);
@@ -107,14 +109,45 @@ test("stopping an interrupted child from another client ends the reopened parent
 
     host = launchHost(team, context.signal);
     await host.ready;
+    const other = new DockClient({ socketPath: join(team.root, "dock.sock") });
+    context.after(() => other.closeActiveConnections());
+    if (action === "stop during reopen") {
+      // The Worker already received its children but has not yet returned to the Host.
+      const entered = join(team.root, "opening"), release = join(team.root, "release");
+      const extensions = join(team.agentDir, "extensions");
+      await mkdir(extensions, { recursive: true });
+      await writeFile(join(extensions, "hold-reopen.ts"), `
+import { writeFileSync, existsSync } from "node:fs";
+export default function(pi) {
+  pi.on("session_start", async () => {
+    writeFileSync(${JSON.stringify(entered)}, "");
+    while (!existsSync(${JSON.stringify(release)})) await new Promise(resolve => setTimeout(resolve, 10));
+  });
+}`);
+      const opening = host.client.reopen(parent.id, "reopen");
+      try {
+        await waitFor(() => existsSync(entered), "Parent did not reach startup");
+        await other.stop(child.id, "during-open");
+      } finally { await writeFile(release, ""); }
+      await opening;
+      assert.equal((await host.client.status(parent.id)).execution, "idle");
+      assert.equal(coordinator.requests.length, 2, "Retiring a child during reopen must not prompt the model");
+      await host.client.prompt(parent.id, "Check your assignments.");
+      const check = await coordinator.request(2);
+      assert.ok(JSON.stringify(check.body.messages?.at(-1)).includes("Check your assignments."));
+      check.tools({ id: "after-reopen", name: "dock_wait", arguments: { timeoutSeconds: 1 } });
+      const cleared = await coordinator.request(3);
+      assert.match(String(cleared.body.messages?.at(-1)?.content), /No child Work owes/u);
+      cleared.text("Review stopped.");
+      return;
+    }
     await host.client.reopen(parent.id, "reopen");
     assert.equal((await host.client.status(child.id)).lifecycle, "host_lost");
     await host.client.prompt(parent.id, "Wait for the review.");
     (await coordinator.request(2)).tools({ id: "waiting", name: "dock_wait", arguments: { target: child.id, timeoutSeconds: 2 } });
     await waitFor(async () => (await host.client.read(parent.id)).page.events.some(event =>
       event.type === "tool.started" && event.data.toolCallId === "waiting"), "The parent did not start waiting");
-    const other = new DockClient({ socketPath: join(team.root, "dock.sock") });
-    try { await other.stop(child.id, "stop-reviewer"); } finally { other.closeActiveConnections(); }
+    await other[action](child.id, "retire-reviewer");
     const woke = await coordinator.request(3);
     const result = woke.body.messages?.at(-1);
     assert.equal(result?.role, "tool");

@@ -1,4 +1,5 @@
 import type { WorkDelivery, WorkDeliveryReceipt } from "../core/dock-tools.js";
+import type { WatchOnOwner } from "./instance-observation-service.js";
 import type { AttachmentService } from "./attachment-service.js";
 import type { ImagePathDto } from "../core/instance-dto.js";
 import type { InstanceSnapshot } from "../core/managed-instance.js";
@@ -34,6 +35,7 @@ export interface RemoteProtocolEndpoint {
 export interface RemoteInstanceDirectory {
   resolveInstance(instanceId: string): Promise<RemoteProtocolEndpoint | undefined>;
   deliverWork(input: WorkDelivery): Promise<WorkDeliveryReceipt>;
+  watchOnOwner?: WatchOnOwner;
   resolveHost(hostId: string): Promise<RemoteProtocolEndpoint | undefined>;
   currentSnapshot(instanceId: string): InstanceSnapshot | undefined;
   currentSnapshots(): InstanceSnapshot[];
@@ -91,6 +93,8 @@ export class InstanceManager {
 
   /** Only the owning Host can see a Worker preparing a reply ahead of its published state. */
   localWorkerBusy(instanceId: string): boolean { return this.registry.localWorkerBusy(instanceId); }
+
+  readonly watchOnOwner: WatchOnOwner = (id, watchId, finished) => this.remote?.watchOnOwner?.(id, watchId, finished);
 
   subscribeSnapshot(instanceId: string, listener: (snapshot: InstanceSnapshot) => void): (() => void) | undefined {
     const remoteSubscription = this.remote?.subscribeSnapshot(instanceId, listener);

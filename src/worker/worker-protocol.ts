@@ -737,8 +737,11 @@ function parseAgentWorkerControl(raw: unknown): AgentWorkerControl {
   if (type === "observation_delivery") { exactKeys(value, ["type", "notification"], "Worker Agent control"); return { type, notification: parseObservationNotification(value.notification) }; }
   if (type === "work_message") { exactKeys(value, ["type", "message"], "Worker Agent control"); return { type, message: parseWorkMessage(value.message) }; }
   if (type === "child_receipts_checked") {
-    exactKeys(value, ["type", "id", "handed"], "Checked child receipts");
-    return { type, id: boundedString(value.id, 128, "Child ID"), handed: optionalNonNegativeInteger(value.handed, "Received number") };
+    exactKeys(value, ["type", "id", "handed", "retired"], "Checked child receipts");
+    const id = boundedString(value.id, 128, "Child ID");
+    if (value.retired === true && value.handed === undefined) return { type, id, retired: true };
+    if (value.retired !== undefined) throw new Error("Invalid child retirement receipt");
+    return { type, id, handed: optionalNonNegativeInteger(value.handed, "Received number") };
   }
   if (type === "branch_for_child") { exactKeys(value, ["type", "cwd"], "Worker Agent control"); return { type, cwd: privateSourcePath(value.cwd) }; }
   exactKeys(value, ["type"], "Worker Agent control"); return { type };

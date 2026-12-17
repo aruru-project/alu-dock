@@ -1,21 +1,24 @@
 import assert from "node:assert/strict";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import test from "node:test";
+import test, { type TestContext } from "node:test";
 
 import { DockClient } from "../src/control/dock-client.js";
 import { DockHost } from "../src/control/dock-host.js";
-import { DockRegistry, type InstanceFactoryInput } from "../src/control/dock-registry.js";
+import { DockRegistry, type InstanceFactory, type InstanceFactoryInput } from "../src/control/dock-registry.js";
 import { MainMachineState, SubHostMachineState } from "../src/control/machine-state.js";
 import { MachineSettingsState } from "../src/control/machine-settings-state.js";
 import { MainMachineController, SubHostDockToolsPort, SubHostMachineConnection } from "../src/control/machine-transport.js";
 import { MainMachineDockToolsAuthority, MainMachineDockToolsPort } from "../src/control/main-machine-dock-tools.js";
 import { ManagedInstance } from "../src/core/managed-instance.js";
+import { createPiInstance } from "../src/pi/create-pi-instance.js";
+import { startNativeTeam } from "./support/native-team.js";
+import { waitFor } from "./support/plan-goal-provider.js";
 import { DelayedAgentWorkerConnection } from "./support/delayed-agent-worker.js";
 
-test("a peer on another Machine can reply to its creator and recognize a child that answers before spawn returns", { timeout: 15_000 }, async (context) => {
+async function machinePair(context: TestContext, remoteFactory?: InstanceFactory) {
   const root = await mkdtemp(join(tmpdir(), "dock-mail-"));
   const state = new MainMachineState(join(root, "main"), "Main");
   await state.initialize();
@@ -57,15 +60,16 @@ test("a peer on another Machine can reply to its creator and recognize a child t
   main = new DockHost({ socketPath: join(root, "main.sock"), registry, remoteInstances: controller });
   const client = new DockClient({ socketPath: main.socketPath });
   authority = new MainMachineDockToolsAuthority({
-    controller: () => controller, instances: () => main.instanceDirectory(), localClient: client, deliverLocalNotification: async () => {},
+    controller: () => controller, instances: () => main.instanceDirectory(), localClient: client, deliverLocalNotification: (id, notice) => registry.get(id).deliverObservation(notice),
   });
   const upstream: SubHostMachineConnection = new SubHostMachineConnection({
     state: subState, address: "127.0.0.1", port: address.port, hostEpoch: "other",
     snapshots: () => remote.list(), acceptProtocolSocket: (socket) => sub.acceptProtocolSocket(socket),
+    watchTarget: (id, finished) => remote.watchTarget(id, finished),
     workDelivery: (input, identity) => remote.deliverWork(input, identity),
   });
   const away: SubHostDockToolsPort = new SubHostDockToolsPort({ upstream, local: () => remote });
-  const remote = new DockRegistry(factory, undefined, { hostEpoch: "other", dockToolsHostPort: away });
+  const remote = new DockRegistry(remoteFactory ?? factory, undefined, { hostEpoch: "other", dockToolsHostPort: away });
   sub = new DockHost({ socketPath: join(root, "other.sock"), registry: remote, listen: false });
   context.after(async () => {
     await upstream.stop(); await sub.stop(); await main.stop(); await rm(root, { recursive: true, force: true });
@@ -73,6 +77,52 @@ test("a peer on another Machine can reply to its creator and recognize a child t
   await main.start(); await sub.start(); await upstream.start();
   for (let attempt = 0; attempt < 200 && !upstream.connected(); attempt++) await new Promise(resolve => setTimeout(resolve, 10));
   assert.ok(upstream.connected());
+  return { root, client, local, remote, away, workers };
+}
+
+// Main used to answer "idle" from its previous inventory, even while the recipient was preparing the next turn.
+test("a cross-machine watch follows a private assignment and later messages through preparation to the actual reply", { timeout: 45_000 }, async context => {
+  const team = await startNativeTeam(context, ["reviewer"], { prefix: "watch-away-" });
+  const extensions = join(team.agentDir, "extensions");
+  await mkdir(extensions, { recursive: true });
+  await writeFile(join(extensions, "hold.ts"), `
+export default function(pi) {
+  pi.on("before_agent_start", async (event, ctx) => {
+    if (event.messageType === "custom") await ctx.ui.confirm("Ready?", "Start the review.");
+  });
+}
+`);
+  const { client, root, local, workers } = await machinePair(context, input => createPiInstance({
+    ...input, agentDir: team.agentDir, sessionDir: team.sessionDir, workerEnvironment: team.environment,
+  }));
+  const source = await client.create(root, "Author", "author");
+  const notices = workers.get("Author")!.observationNotifications;
+  const created = await local.invokeDockTool(source.id, {
+    type: "create", operationId: "review", machine: "Other", cwd: team.cwd, name: "Reviewer", task: "Review now.",
+  });
+  assert.ok(created.type === "create" && created.taskStatus === "accepted");
+  const target = created.instance.id;
+  const watch = () => local.invokeDockTool(source.id, { type: "watch", target });
+  for (const i of [0, 1]) {
+    if (i) await local.invokeDockTool(source.id, { type: "send", operationId: "more", target, message: "Check again." });
+    const first = await watch();
+    await waitFor(async () => (await client.status(target)).activeInteraction?.method === "confirm", "Reviewer did not prepare");
+    const confirmation = (await client.status(target)).activeInteraction!;
+    assert.ok(first.type === "watch" && first.status === "watching", JSON.stringify(first));
+    await local.invokeDockTool(source.id, { type: "cancel", watchId: first.receipt.watchId });
+    const second = await watch();
+    assert.ok(second.type === "watch" && second.status === "watching");
+    await client.respondInteraction(target, undefined, confirmation.id, { method: "confirm", confirmed: true });
+    (await team.providers.reviewer.request(i)).text("ANSWER_" + i);
+    await waitFor(() => notices.length > i, "Watch did not report the actual finish");
+    assert.equal(notices[i]!.watchId, second.receipt.watchId);
+    assert.equal(notices[i]!.target.id, target);
+    assert.equal(notices[i]!.target.reply, "ANSWER_" + i);
+  }
+});
+
+test("a peer on another Machine can reply to its creator and recognize a child that answers before spawn returns", { timeout: 15_000 }, async (context) => {
+  const { root, client, local, remote, away, workers } = await machinePair(context);
   const source = await client.create(root, "Author", "author");
   const create = { type: "create", operationId: "review", machine: "Other", cwd: root, name: "Reviewer", task: "/review" } as const;
   const result = await local.invokeDockTool(source.id, create);

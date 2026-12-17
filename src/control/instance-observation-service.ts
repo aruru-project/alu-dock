@@ -37,7 +37,18 @@ interface ObservationLiveConversation {
   liveEvents: DockEvent[];
 }
 
+/** The owner's current state, and a live subscription only if it is not yet terminal. */
+export interface TargetWatch {
+  snapshot: InstanceSnapshot;
+  unsubscribe?: () => void;
+}
+
+export type WatchOnOwner = (
+  instanceId: string, watchId: string, finished: (snapshot: InstanceSnapshot) => void,
+) => Promise<TargetWatch | undefined> | undefined;
+
 interface InstanceObservationQueryPort {
+  watchOnOwner?: WatchOnOwner;
   listSnapshots(): InstanceSnapshot[];
   getSnapshot(instanceId: string): InstanceSnapshot;
   localWorkerBusy(instanceId: string): boolean;
@@ -163,7 +174,7 @@ export class InstanceObservationService {
         runStartedAt: undefined,
       };
       completions.push(this.withSource(watch.sourceInstanceId, async () => {
-        await this.completeWatchLocked(watchId, "execution_unavailable", target, true, false);
+        await this.completeWatchLocked(watchId, "execution_unavailable", target, false);
       }));
     }
     await Promise.all(completions);
@@ -346,48 +357,52 @@ export class InstanceObservationService {
       throw new Error(`Dock observation is limited to ${MAX_OBSERVATION_ACTIVE_WATCHES_PER_SOURCE} active watches per source instance`);
     }
     const watchId = this.createId();
-    const receipt: ObservationWatchReceipt = {
-      watchId,
-      target: observationStatus(target),
-      registeredAt: this.now(),
-    };
-    const immediateReason = observationTerminalReason(target, this.port);
-    if (immediateReason) return { type: "watch", status: "completed", completion: await this.completion(receipt, immediateReason, receipt.target, finishedWithReply(target, immediateReason)) };
-    const unsubscribe = this.port.subscribe(target.id, (snapshot) => {
-      const reason = observationTerminalReason(snapshot, this.port);
+    const finished = (snapshot: InstanceSnapshot) => {
+      const reason = observationTerminalReason(snapshot);
       if (!reason) return;
       const captured = observationStatus(snapshot);
       const withReply = finishedWithReply(snapshot, reason);
-      void this.withSource(sourceInstanceId, async () => {
-        await this.completeWatchLocked(watchId, reason, captured, true, withReply);
-      });
-    });
-    if (!unsubscribe) {
-      return { type: "watch", status: "completed", completion: notification(receipt, "execution_unavailable", unavailableStatus(receipt.target, this.now()), this.now()) };
+      void this.withSource(sourceInstanceId, () => this.completeWatchLocked(watchId, reason, captured, withReply));
+    };
+    // Only the owner sees a reply preparing before run.started. Older Machines still
+    // expose their inventory subscription, the same path as a local committed snapshot.
+    const remote = this.port.watchOnOwner?.(target.id, watchId, finished);
+    const watch = remote ? await remote : this.watchTarget(target, finished);
+    const receipt = { watchId, target: observationStatus(watch?.snapshot ?? target), registeredAt: this.now() };
+    if (watch?.unsubscribe) {
+      this.watches.set(watchId, { receipt, sourceInstanceId, targetInstanceId: target.id, unsubscribe: watch.unsubscribe });
+      return { type: "watch", status: "watching", receipt };
     }
-    this.watches.set(watchId, { receipt, sourceInstanceId, targetInstanceId: target.id, unsubscribe });
-    const afterSubscribe = this.port.getSnapshot(target.id);
-    const racedReason = observationTerminalReason(afterSubscribe, this.port);
-    if (!racedReason) return { type: "watch", status: "watching", receipt };
-    const withReply = finishedWithReply(afterSubscribe, racedReason);
-    const completion = await this.completeWatchLocked(watchId, racedReason, observationStatus(afterSubscribe), false, withReply);
-    return { type: "watch", status: "completed", completion: completion ?? await this.completion(receipt, racedReason, observationStatus(afterSubscribe), withReply) };
+    const reason = watch && observationTerminalReason(watch.snapshot);
+    if (!reason) return { type: "watch", status: "completed", completion: notification(receipt, "execution_unavailable", unavailableStatus(receipt.target, this.now()), this.now()) };
+    return { type: "watch", status: "completed", completion: await this.completion(receipt, reason, receipt.target, finishedWithReply(watch.snapshot, reason)) };
+  }
+
+  /** The target half only. Source permission, uniqueness, reply selection and cancellation stay at the caller. */
+  watchTarget(target: InstanceSnapshot, finished: (snapshot: InstanceSnapshot) => void): TargetWatch | undefined {
+    if (observationTerminalReason(target, this.port)) return { snapshot: target };
+    const unsubscribe = this.port.subscribe(target.id, snapshot => {
+      if (observationTerminalReason(snapshot, this.port)) finished(snapshot);
+    });
+    if (!unsubscribe) return undefined;
+    const snapshot = this.port.getSnapshot(target.id);
+    if (!observationTerminalReason(snapshot, this.port)) return { snapshot, unsubscribe };
+    unsubscribe();
+    return { snapshot };
   }
 
   private async completeWatchLocked(
     watchId: string,
     reason: ObservationTerminalReason,
     target: ObservedInstanceStatus,
-    deliver: boolean,
     withReply: boolean,
-  ): Promise<ObservationNotification | undefined> {
+  ): Promise<void> {
     const watch = this.watches.get(watchId);
-    if (!watch) return undefined;
+    if (!watch) return;
     this.watches.delete(watchId);
     watch.unsubscribe();
     const completion = await this.completion(watch.receipt, reason, target, withReply);
-    if (deliver) await this.deliverLocked(watch.sourceInstanceId, completion);
-    return completion;
+    await this.deliverLocked(watch.sourceInstanceId, completion);
   }
 
   /** A Work that finished its turn hands its final reply along, so the watcher need not read it back. */
@@ -561,14 +576,14 @@ function unavailableStatus(status: ObservedInstanceStatus, timestamp: string): O
   return { ...status, lifecycle: "stopped", execution: "unavailable", compacting: false, executionChangedAt: timestamp, runStartedAt: undefined };
 }
 
-function observationTerminalReason(snapshot: InstanceSnapshot, port: InstanceObservationQueryPort): ObservationTerminalReason | undefined {
+function observationTerminalReason(snapshot: InstanceSnapshot, owner?: InstanceObservationQueryPort): ObservationTerminalReason | undefined {
   if (snapshot.lifecycle === "stopped") return "stopped";
   if (snapshot.lifecycle === "host_lost") return "host_lost";
   if (snapshot.lifecycle === "runtime_error") return "runtime_error";
   if (snapshot.execution === "unavailable") return "execution_unavailable";
   // Private mail does not enter the user Queue. A Worker can already be preparing a
   // reply while its last committed execution is still idle (or a previous failure).
-  if (snapshot.execution === "running" || (snapshot.lifecycle === "active" && port.localWorkerBusy(snapshot.id))) return undefined;
+  if (snapshot.execution === "running" || (snapshot.lifecycle === "active" && owner?.localWorkerBusy(snapshot.id))) return undefined;
   if (snapshot.execution === "failed") return "execution_failed";
   // Queued input starts another run, so the Work is not done while any is waiting.
   if (snapshot.execution === "idle" && !snapshot.compacting && snapshot.pending.total === 0) return "idle";

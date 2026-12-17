@@ -577,7 +577,7 @@ export class PiAgentAdapter {
         const bridge = this.options.dockToolsBridge;
         if (!bridge) throw new Error("This Work is not connected to Dock tools.");
         if (request.type === "observation_delivery") bridge.deliver(request.notification);
-        else if (request.type === "child_receipts_checked") bridge.children.checked(request.id, request.handed);
+        else if (request.type === "child_receipts_checked") bridge.children.checked(request.id, request.handed, request.retired);
         else {
           // Switching files would acknowledge in one conversation and wake another.
           // Reload and tree navigation keep the file, so their inbox stays open.

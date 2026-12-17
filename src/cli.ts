@@ -374,6 +374,7 @@ async function serve(socketPath: string, socketExplicit: boolean, args: string[]
         if (connected) registry.mainReconnected();
         return statusReporter.update(connected);
       },
+      watchTarget: (id, finished) => registry.watchTarget(id, finished),
       workDelivery: (input, identity) => registry.deliverWork(input, identity),
       childActions: (parent, childNativeId, request) => registry.actForMainParent(parent, childNativeId, request),
       parentSpeed: (parentId, tier) => registry.followMainParentSpeed(parentId, tier),

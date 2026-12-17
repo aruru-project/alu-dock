@@ -59,11 +59,13 @@ export class ChildMessages {
       settled: Math.max(child.answered, child.closed), unconfirmed: unconfirmedDelivery(child) })));
   }
 
-  checked(id: string, handed = -1): void {
+  checked(id: string, handed = -1, retired = false): void {
     const child = this.ledgers.get(id);
     if (!child) return;
     delete child.unconfirmed;
-    child.handed = Math.max(child.handed, handed);
+    // Settle only the wait imported for this child, without touching saved messages.
+    if (retired) child.settled = Math.max(child.settled, child.handed);
+    else child.handed = Math.max(child.handed, handed);
     this.forgetSettled();
   }
 

@@ -60,8 +60,8 @@ export class WorkDesk {
     return corrections;
   }
 
-  childReceiptsChecked(id: string, handed?: number): void {
-    this.children.checked(id, handed);
+  childReceiptsChecked(id: string, handed?: number, retired?: true): void {
+    this.children.checked(id, handed, retired);
     this.updateOwed();
   }
 

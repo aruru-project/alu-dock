@@ -47,6 +47,7 @@ export class MainMachineDockToolsAuthority {
       listSnapshots: snapshots,
       getSnapshot: get,
       localWorkerBusy: (id) => options.instances().localWorkerBusy(id),
+      watchOnOwner: (id, watchId, finished) => options.instances().watchOnOwner(id, watchId, finished),
       readLiveConversation: async (instanceId) => {
         const read = await this.read(instanceId, "conversation_bootstrap") as InstanceReadResult;
         return { instance: read.instance, liveEvents: read.page.events };

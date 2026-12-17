@@ -709,8 +709,8 @@ export class ManagedInstance {
     return this.session.control({ type: "observation_delivery", notification }).then(() => undefined);
   }
 
-  async childReceiptsChecked(id: string, handed: number): Promise<void> {
-    await this.session.control({ type: "child_receipts_checked", id, ...(handed < 0 ? {} : { handed }) });
+  async childReceiptsChecked(id: string, handed: number | "retired"): Promise<void> {
+    await this.session.control({ type: "child_receipts_checked", id, ...(handed === "retired" ? { retired: true } : handed < 0 ? {} : { handed }) });
   }
 
   /** A first delivery can create the file before there is a reply, or any model at all.
