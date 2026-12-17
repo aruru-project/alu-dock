@@ -5,7 +5,7 @@ import { MISSING_WORKING_DIRECTORY } from "../core/local-path.js";
 import { systemToolOperation } from "./system-tools.js";
 
 /** What a lead child Work asks about its own child Works (card #674), besides messaging its parent. */
-const LEAD_REQUESTS: ReadonlySet<DockToolsRequest["type"]> = new Set(["spawn", "models", "interrupt", "stop", "list", "inspect"]);
+const LEAD_REQUESTS: ReadonlySet<DockToolsRequest["type"]> = new Set(["spawn", "models", "persistent", "interrupt", "stop", "list", "inspect"]);
 
 /**
  * A child Work talks only to its parent: it may message it, and its Worker reports a turn that ended without
@@ -106,6 +106,7 @@ export async function spawnDockWorker(
       ...(request.createDirectory ? { createDirectory: true } : {}),
       model: request.model ?? (residentAssistant || request.sessionFile ? undefined : source.executor.model),
       ...(thinkingLevel === undefined ? {} : { thinkingLevel }),
+      ...(request.persistent ? { persistent: true } : {}),
       child: {
         parentId: source.id,
         ...(request.allowedTools === undefined ? {} : { allowedTools: request.allowedTools }),

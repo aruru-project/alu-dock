@@ -115,7 +115,7 @@ test("the assistant's child Work hands parts of its task to child Works of its o
   assert.equal(lead.cwd, await realpath(newDirectory));
   // It may start and manage child Works of its own, and reaches no other Work.
   const workTools = (names: string[]) => names.filter((name) => name.startsWith("dock_") && !name.startsWith("dock_attachment_")).sort();
-  assert.deepEqual(workTools(leadStarted.toolNames), ["dock_inspect", "dock_interrupt", "dock_list", "dock_models", "dock_send", "dock_spawn", "dock_stop", "dock_wait"]);
+  assert.deepEqual(workTools(leadStarted.toolNames), ["dock_inspect", "dock_interrupt", "dock_list", "dock_models", "dock_persistent", "dock_send", "dock_spawn", "dock_stop", "dock_wait"]);
 
   leadStarted.tools({ id: "spawn-reviewer", name: "dock_spawn", arguments: { name: "审查", task: "独立审查 sum.js。", model: { provider: "reviewer", id: "fixture" } } });
   const reviewStarted = await reviewer.request(0);

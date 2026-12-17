@@ -523,6 +523,7 @@ export class ManagedInstance {
       version: truncate(options.executor?.version, 128),
       model: options.executor?.model ? { provider: truncate(options.executor.model.provider, 256) ?? "unknown", id: truncate(options.executor.model.id, 512) ?? "unknown", name: truncate(options.executor.model.name, 256) } : undefined,
       thinkingLevel: options.executor?.thinkingLevel,
+      persistent: options.executor?.persistent,
       piSessionId: truncate(this.agentState().sessionId, 128) ?? "unknown",
       sessionFile: truncate(this.agentState().sessionFile, 16_384),
     };
@@ -556,7 +557,7 @@ export class ManagedInstance {
         cwd: this.cwd,
         name: this.name,
         displayName: this.projectedDisplayName(),
-        executor: this.executorIdentity,
+        executor: cloneJson(this.executorIdentity),
       });
     }
     this.extensionUi.bind({
@@ -1370,6 +1371,21 @@ export class ManagedInstance {
       throw error;
     } finally {
       this.finishModelConfiguration(configuration);
+    }
+  }
+
+  async setPersistent(enabled: boolean, operationId = this.createCommandId()): Promise<void> {
+    const configuration = await this.beginConfiguration("changing persistent mode", { kind: "model-settings" });
+    try {
+      await this.invokeAgent("persistent.set", { operationId, enabled });
+      // The Worker response also carries the current model state. Its observation
+      // precedes the response; return the same snapshot a live subscriber sees.
+      await this.transitionTail;
+    } catch (error) {
+      if (error instanceof AgentMutationEffectUnknownError) throw new RuntimeEffectUnknownError(operationId, error);
+      throw error;
+    } finally {
+      this.endConfiguration(configuration);
     }
   }
 
@@ -3029,11 +3045,29 @@ export class ManagedInstance {
     const changed = this.executorIdentity.model?.provider !== state.model?.provider || this.executorIdentity.model?.id !== state.model?.id;
     this.executorIdentity.model = state.model ? { provider: truncate(state.model.provider, 256) ?? "unknown", id: truncate(state.model.id, 512) ?? "unknown" } : undefined;
     this.executorIdentity.thinkingLevel = state.thinkingLevel;
-    return changed;
+    const persistentChanged = this.persistentChanged(state.persistent);
+    this.executorIdentity.persistent = state.persistent;
+    return changed || persistentChanged;
+  }
+
+  private persistentChanged(persistent: AgentModelState["persistent"]): boolean {
+    const previous = this.executorIdentity.persistent;
+    return previous?.enabled !== persistent?.enabled || previous?.overridesThinking !== persistent?.overridesThinking
+      || previous?.deadline !== persistent?.deadline || previous?.waitingUntil !== persistent?.waitingUntil;
+  }
+
+  /** These timers belong to the live session, not to the Host's catalog. */
+  private updatePersistent(persistent: AgentModelState["persistent"]): void {
+    this.executorIdentity.persistent = persistent;
+    if (this.committedSnapshotValue) {
+      const snapshot = this.committedSnapshotValue;
+      this.committedSnapshotValue = { ...snapshot, executor: { ...snapshot.executor, persistent } };
+    }
   }
 
   private appendModelChanged(state: AgentModelState): void {
     this.appendEvent("model.changed", {
+      persistent: state.persistent,
       provider: state.model?.provider ?? "unknown",
       id: state.model?.id ?? "unknown",
       thinkingLevel: state.thinkingLevel,
@@ -3328,7 +3362,15 @@ export class ManagedInstance {
         if (observation.runtimeGeneration !== this.runtimeGenerationValue || this.state.lifecycle !== "active") return;
         if (this.executorIdentity.model?.provider === model.model?.provider
           && this.executorIdentity.model?.id === model.model?.id
-          && this.executorIdentity.thinkingLevel === model.thinkingLevel) return;
+          && this.executorIdentity.thinkingLevel === model.thinkingLevel) {
+          if (!this.persistentChanged(model.persistent)) return;
+          return {
+            kind: "persistent.observed",
+            durable: false,
+            mutate: () => this.updatePersistent(model.persistent),
+            publish: () => this.appendEvent("persistent.changed", { persistent: model.persistent }),
+          };
+        }
         return {
           kind: "model.observed",
           durable: true,
@@ -3348,7 +3390,8 @@ export class ManagedInstance {
           ? "clone"
           : event.reason === "resume" || event.reason === "reload" || event.reason === "fork" ? event.reason : "new";
         const previousDurableSessionFile = this.replacementIntent?.previousSessionFile ?? previousSessionFile;
-        const modelState = event.modelState as AgentModelState | undefined;
+        const modelState = (event.modelState as AgentModelState | undefined) ?? this.agentState().modelState;
+        const persistentChanged = this.persistentChanged(modelState.persistent);
         const operationId = this.resolveAgentEventOperationId(event);
         const requestedTrust = this.replacementIntent?.operationId === operationId
           ? this.replacementIntent?.requestedProjectTrust : undefined;
@@ -3397,12 +3440,13 @@ export class ManagedInstance {
             this.executorIdentity.sessionFile = truncate(this.agentState().sessionFile, 16_384);
             this.durableSessionFileValue = this.runtimeDurableSessionFile();
             this.recoverySessionFile = this.durableSessionFileValue === undefined ? previousDurableSessionFile : undefined;
-            this.applyModelState(modelState ?? this.agentState().modelState);
+            this.applyModelState(modelState);
             this.touch();
           },
           publish: () => {
             this.journal.resetGeneration(this.runtimeGenerationValue);
             this.appendEvent("session.replaced", { reason, previousSessionFile, sessionFile, runtimeGeneration: this.runtimeGenerationValue, cwd: this.cwdValue, piSessionId: this.executorIdentity.piSessionId, name: this.nameValue, displayName: this.projectedDisplayName(), gitBranch: this.gitBranchValue });
+            if (persistentChanged) this.appendEvent("persistent.changed", { persistent: modelState.persistent });
             if (replacedQueue.total > 0) this.appendEvent("queue.cleared", { ...replacedQueue, reason: "replacement" });
           },
           settle: () => void this.extensionUi.completeGenerationChange(),

@@ -108,6 +108,7 @@ export async function createPiInstance(options: CreatePiInstanceOptions): Promis
         ...projectWorkExecutor(assistant),
         model: modelState.model,
         thinkingLevel: modelState.thinkingLevel,
+        persistent: modelState.persistent,
       },
       initialRuntimeGeneration: options.initialRuntimeGeneration,
       createdAt: options.createdAt,

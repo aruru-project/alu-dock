@@ -3,7 +3,7 @@ import type { DiagnosticDto, ResourceDto, SettingValueMap } from "./config-proje
 import type { JsonObject, JsonValue } from "./json-value.js";
 import type { AttachmentDto } from "./instance-attachments.js";
 export type { AttachmentDto } from "./instance-attachments.js";
-import type { AgentSessionMetrics, ThinkingLevel } from "./agent-worker.js";
+import type { AgentSessionMetrics, PersistentStatus, ThinkingLevel } from "./agent-worker.js";
 import type { BuiltInToolPresentation } from "./tool-result-presentation.js";
 import type { NestedToolCallsDto } from "./nested-tool-calls.js";
 import type { PublishedFileDto } from "./published-file.js";
@@ -20,7 +20,9 @@ export interface ExecutorIdentity {
   piSessionId: string;
   sessionFile?: string;
   model?: { provider: string; id: string; name?: string };
+  /** Ordinary preference, even while persistent mode takes precedence. */
   thinkingLevel?: ThinkingLevel;
+  persistent?: PersistentStatus;
 }
 
 export interface ImagePathDto { path: string; mimeType: string }
@@ -316,7 +318,8 @@ export interface EventDataMap {
   "session.info_changed": { name?: string; displayName: string };
   "session.metrics_changed": { metrics: SessionMetricsDto };
   "git.branch_changed": { branch?: string };
-  "model.changed": { provider: string; id: string; thinkingLevel: ThinkingLevel; availableThinkingLevels: ThinkingLevel[] };
+  "model.changed": { provider: string; id: string; thinkingLevel: ThinkingLevel; availableThinkingLevels: ThinkingLevel[]; persistent?: PersistentStatus };
+  "persistent.changed": { persistent?: PersistentStatus };
   "thinking.changed": { requested: ThinkingLevel; thinkingLevel: ThinkingLevel; availableThinkingLevels: ThinkingLevel[] };
   "resources.reloaded": { resources: ResourceDto[]; diagnostics: DiagnosticDto[] };
   "settings.changed": SettingsChangedData;

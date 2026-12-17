@@ -6,6 +6,7 @@ import {
   AgentInvalidSettingValueError,
   AgentInvalidTreeTargetError,
   AgentModelNotFoundError,
+  AgentPersistentUnsupportedError,
   AgentQueueEffectUnknownError,
   AgentQueueRejectedBeforeEffectError,
   AgentSettingsWriteError,
@@ -36,6 +37,7 @@ import {
   parseCompactionPromptTemplatesResult,
   parseConversationFrame,
   parseModelListBody,
+  parsePersistentStatus,
   parseResourcesResult,
   parseSessionsResult,
   parseSettingDto,
@@ -104,7 +106,7 @@ export interface WorkerFrame {
 export interface WorkerErrorDto {
   code:
     | "compaction_known_failure" | "queue_rejected" | "queue_effect_unknown"
-    | "unknown_tool" | "model_not_found" | "invalid_setting" | "settings_write"
+    | "unknown_tool" | "model_not_found" | "persistent_unsupported" | "invalid_setting" | "settings_write"
     | "conversation_cursor" | "file_unavailable" | "resource_unavailable" | "invalid_tree_target" | "invalid_delivery" | "runtime_error";
   name: string;
   message: string;
@@ -365,7 +367,7 @@ function validateWorkerAgentEvent(event: Record<string, unknown>): void {
     "session_info_changed", "thinking_level_changed", "auto_retry_start", "auto_retry_end",
     "summarization_retry_scheduled", "summarization_retry_attempt_start", "summarization_retry_finished",
     "dock_session_replaced", "dock_runtime_error", "dock_runtime_lost",
-    "dock_extension_error", "dock_git_branch_changed", "dock_conversation_frame", "dock_queue_consumed", "settings.changed",
+    "dock_model_state_changed", "dock_extension_error", "dock_git_branch_changed", "dock_conversation_frame", "dock_queue_consumed", "settings.changed",
   ] as const, "Worker runtime event type");
   switch (type) {
     case "settings.changed": {
@@ -377,7 +379,7 @@ function validateWorkerAgentEvent(event: Record<string, unknown>): void {
     }
     case "agent_start":
       exactKeys(event, ["type", "operationId"], "Worker agent-start event"); optionalString(event.operationId, 128); return;
-    case "turn_start": case "summarization_retry_finished":
+    case "dock_model_state_changed": case "turn_start": case "summarization_retry_finished":
       exactKeys(event, ["type"], `Worker ${type} event`); return;
     case "agent_settled":
       exactKeys(event, ["type", "stopReason", "error", "operationId"], "Worker agent-settled event");
@@ -603,6 +605,7 @@ export function encodeWorkerError(error: unknown): WorkerErrorDto {
   if (error instanceof AgentQueueRejectedBeforeEffectError) return { ...base, code: "queue_rejected" };
   if (error instanceof AgentQueueEffectUnknownError) return { ...base, code: "queue_effect_unknown" };
   if (error instanceof AgentUnknownToolError) return { ...base, code: "unknown_tool", details: { toolName: error.toolName } };
+  if (error instanceof AgentPersistentUnsupportedError) return { ...base, code: "persistent_unsupported" };
   if (error instanceof AgentModelNotFoundError) return { ...base, code: "model_not_found", details: { provider: error.provider, modelId: error.modelId } };
   if (error instanceof AgentInvalidSettingValueError) return { ...base, code: "invalid_setting", details: { setting: error.setting } };
   if (error instanceof AgentSettingsWriteError) return { ...base, code: "settings_write", details: { setting: error.setting, phase: error.phase, mutationApplied: error.mutationApplied, errors: error.errors } };
@@ -623,6 +626,7 @@ export function decodeWorkerError(error: WorkerErrorDto): Error {
     case "queue_rejected": return new AgentQueueRejectedBeforeEffectError(new Error(error.message));
     case "queue_effect_unknown": return new AgentQueueEffectUnknownError(new Error(error.message));
     case "unknown_tool": return new AgentUnknownToolError(typeof error.details?.toolName === "string" ? error.details.toolName : "unknown");
+    case "persistent_unsupported": return new AgentPersistentUnsupportedError();
     case "model_not_found": return new AgentModelNotFoundError(
       typeof error.details?.provider === "string" ? error.details.provider : "unknown",
       typeof error.details?.modelId === "string" ? error.details.modelId : "unknown",
@@ -641,14 +645,14 @@ export function decodeWorkerError(error: WorkerErrorDto): Error {
 function parseWorkerError(raw: unknown): WorkerErrorDto {
   const value = record(raw, "Worker error");
   exactKeys(value, ["code", "name", "message", "details"], "Worker error");
-  const code = oneOf(value.code, ["compaction_known_failure", "queue_rejected", "queue_effect_unknown", "unknown_tool", "model_not_found", "invalid_setting", "settings_write", "conversation_cursor", "file_unavailable", "resource_unavailable", "invalid_tree_target", "invalid_delivery", "runtime_error"] as const, "Worker error code");
+  const code = oneOf(value.code, ["compaction_known_failure", "queue_rejected", "queue_effect_unknown", "unknown_tool", "model_not_found", "persistent_unsupported", "invalid_setting", "settings_write", "conversation_cursor", "file_unavailable", "resource_unavailable", "invalid_tree_target", "invalid_delivery", "runtime_error"] as const, "Worker error code");
   const details = value.details === undefined ? undefined : record(value.details, "Worker error details");
   validateWorkerErrorDetails(code, details);
   return { code, name: boundedString(value.name, 128, "Worker error name"), message: boundedString(value.message, 2_048, "Worker error message", true), ...(details === undefined ? {} : { details }) };
 }
 
 function validateWorkerErrorDetails(code: WorkerErrorDto["code"], details: Record<string, unknown> | undefined): void {
-  if (code === "runtime_error" || code === "conversation_cursor" || code === "file_unavailable" || code === "resource_unavailable" || code === "invalid_tree_target" || code === "queue_rejected" || code === "queue_effect_unknown") {
+  if (code === "runtime_error" || code === "persistent_unsupported" || code === "conversation_cursor" || code === "file_unavailable" || code === "resource_unavailable" || code === "invalid_tree_target" || code === "queue_rejected" || code === "queue_effect_unknown") {
     if (details !== undefined && Object.keys(details).length > 0) throw new Error(`${code} details are invalid`);
     return;
   }
@@ -683,6 +687,8 @@ function parseAgentWorkerState(raw: unknown): AgentWorkerState {
   if (typeof value.isStreaming !== "boolean" || typeof value.isCompacting !== "boolean" || (value.isPreparing !== undefined && typeof value.isPreparing !== "boolean")) throw new Error("Worker Agent lifecycle state is invalid");
   if (!Array.isArray(value.extensionCommands)) throw new Error("Worker Agent projection state is invalid");
   validateJsonValue(value.modelState); validateJsonValue(value.metrics);
+  const model = record(value.modelState, "Worker model state");
+  if (model.persistent !== undefined) model.persistent = parsePersistentStatus(model.persistent);
   stringArray(value.extensionCommands, 2_000, 256, "Worker extension commands");
   return value as unknown as AgentWorkerState;
 }

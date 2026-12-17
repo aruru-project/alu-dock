@@ -1,3 +1,6 @@
+import { getSupportedThinkingLevels, type Model, type Api } from "@earendil-works/pi-ai";
+import { getPersistentCapability } from "@earendil-works/pi-coding-agent";
+import type { DescribedModel } from "../worker/dock-tools-client.js";
 import type { AgentModelInfo } from "../core/agent-worker.js";
 import type { ModelSpeedTier } from "../core/model-speed.js";
 import {
@@ -14,16 +17,19 @@ export interface PiModelListBody {
   truncated: boolean;
 }
 
-interface PiModelLike {
-  provider: string;
-  id: string;
-  name: string;
-  reasoning: boolean;
-  api?: string;
+/** dock_models describes the same model capabilities as the Work and machine pickers. */
+export function describePiModel(model: Model<Api>): DescribedModel {
+  return {
+    provider: model.provider, id: model.id,
+    thinkingLevels: getSupportedThinkingLevels(model),
+    persistent: getPersistentCapability(model),
+    ...(model.contextWindow > 0 ? { contextWindow: model.contextWindow } : {}),
+    images: model.input.includes("image"),
+  };
 }
 
 /** Pi's selectable models in picker order (provider, then display name), within the protocol's model-list bounds. */
-export function projectPiModelList(available: readonly PiModelLike[], speeds?: (model: PiModelLike) => ModelSpeedTier[]): PiModelListBody {
+export function projectPiModelList(available: readonly Model<Api>[], speeds?: (model: Model<Api>) => ModelSpeedTier[]): PiModelListBody {
   const models = available
     .filter((model) => validReference(model.provider, MAX_MODEL_PROVIDER_CHARS) && validReference(model.id, MAX_MODEL_ID_CHARS))
     .map((model) => ({
@@ -31,6 +37,7 @@ export function projectPiModelList(available: readonly PiModelLike[], speeds?: (
       id: model.id,
       name: displayName(model.name, model.id),
       reasoning: model.reasoning === true,
+      persistent: getPersistentCapability(model),
       ...(speeds === undefined ? {} : { speedTiers: speeds(model) }),
     }))
     .sort((left, right) => left.provider.localeCompare(right.provider) || left.name.localeCompare(right.name) || left.id.localeCompare(right.id));

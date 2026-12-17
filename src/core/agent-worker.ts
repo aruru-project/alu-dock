@@ -37,7 +37,18 @@ export type AgentInputKind = "extension_command" | "prompt";
 export const THINKING_LEVELS = ["off", "minimal", "low", "medium", "high", "xhigh", "max"] as const;
 export type ThinkingLevel = typeof THINKING_LEVELS[number];
 
+export interface PersistentCapability {
+  overridesThinking: boolean;
+}
+
+export interface PersistentStatus extends PersistentCapability {
+  enabled: boolean;
+  deadline?: string;
+  waitingUntil?: string;
+}
+
 export interface AgentModelInfo {
+  persistent?: PersistentCapability;
   speedTiers?: import("./model-speed.js").ModelSpeedTier[];
   provider: string;
   id: string;
@@ -46,6 +57,7 @@ export interface AgentModelInfo {
 }
 
 export interface AgentModelState {
+  persistent?: PersistentStatus;
   model: { provider: string; id: string } | undefined;
   thinkingLevel: ThinkingLevel;
   availableThinkingLevels: ThinkingLevel[];
@@ -224,6 +236,13 @@ export class AgentUnknownToolError extends Error {
   }
 }
 
+export class AgentPersistentUnsupportedError extends Error {
+  constructor() {
+    super("当前模型不支持持续模式。请改选支持的模型，或关闭持续模式再试。");
+    this.name = "AgentPersistentUnsupportedError";
+  }
+}
+
 export class AgentModelNotFoundError extends Error {
   constructor(readonly provider: string, readonly modelId: string) {
     super(`Pi model not found or unavailable: ${provider}/${modelId}`);
@@ -287,7 +306,7 @@ export type AgentResourceProjectionBody = ResourcesResult;
 
 export const AGENT_REQUEST_TYPES = [
   "command.submit", "command.abort", "queue.dequeue", "command.abort_restore_queue", "bash.run", "bash.abort",
-  "model.list", "model.set", "thinking.set",
+  "model.list", "model.set", "thinking.set", "persistent.set",
   "tool.list", "tool.set_active", "settings.get", "settings.update",
   "resource.get", "command.catalog", "command.content", "command.complete", "session.history",
   "conversation.history", "conversation.content", "conversation.image", "session.list",

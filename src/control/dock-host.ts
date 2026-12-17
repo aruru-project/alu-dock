@@ -56,7 +56,7 @@ import {
 } from "../core/managed-instance.js";
 import { InvalidHistoryCursorError } from "../core/instance-event-journal.js";
 import type { JsonObject } from "../core/json-value.js";
-import { AgentCompactionKnownFailureError, AgentConversationCursorError, AgentInvalidSettingValueError, AgentInvalidTreeTargetError, AgentModelNotFoundError, AgentQueryTimeoutError, AgentSettingsWriteError, AgentUnavailableBeforeEffectError, AgentUnknownToolError } from "../core/agent-worker.js";
+import { AgentCompactionKnownFailureError, AgentConversationCursorError, AgentInvalidSettingValueError, AgentInvalidTreeTargetError, AgentModelNotFoundError, AgentPersistentUnsupportedError, AgentQueryTimeoutError, AgentSettingsWriteError, AgentUnavailableBeforeEffectError, AgentUnknownToolError } from "../core/agent-worker.js";
 import { PublishedFileUnavailableError } from "../core/published-file.js";
 import { ResourceContentError } from "../core/resource-content.js";
 import { DeliverableUnavailableError } from "../core/instance-deliverables.js";
@@ -240,6 +240,7 @@ export class DockHost {
     };
     this.registry.bindDockToolsMutationPort({
       childModels: async () => this.childModels ? await this.childModels.read() : { models: [] },
+      setPersistent: async (instanceId, enabled, operationId) => observationStatus((await this.setPersistent({ instanceId, enabled, operationId })).instance),
       speed: async (instanceId, operationId, selection) => {
         if (selection !== undefined) return this.operationLedger.run(operationId, "settings.update", { instanceId, update: { key: "modelSpeed", value: selection } }, () => this.registry.updateSetting(instanceId, { key: "modelSpeed", value: selection }, operationId));
         const setting = (await this.registry.get(instanceId).getSettings()).find(item => item.key === "modelSpeed");
@@ -330,6 +331,14 @@ export class DockHost {
       return task;
     })).then(() => {});
     return this.startupRecovery;
+  }
+
+  private setPersistent(params: Extract<ControlRequest, { type: "persistent.set" }>["params"]) {
+    return this.operationLedger.run(params.operationId, "persistent.set", params, async () => {
+      const instance = this.registry.get(params.instanceId);
+      await instance.setPersistent(params.enabled, params.operationId);
+      return { instance: instance.snapshot() };
+    });
   }
 
   private async reopenInstance(params: Extract<ControlRequest, { type: "instance.reopen" }>["params"]): Promise<ReopenResult> {
@@ -1054,6 +1063,10 @@ export class DockHost {
       case "model.set": {
         const result=await this.operationLedger.run(request.params.operationId,request.type,request.params,async()=>{const instance=this.registry.get(request.params.instanceId);await instance.selectModel(request.params.provider,request.params.modelId,request.params.operationId);return {instance:instance.snapshot(),settingsWrite:{persisted:true as const}};});
         this.sendSuccessAndEnd(socket,request.requestId,result); return;
+      }
+      case "persistent.set": {
+        this.sendSuccessAndEnd(socket, request.requestId, await this.setPersistent(request.params));
+        return;
       }
       case "thinking.set": {
         const result=await this.operationLedger.run(request.params.operationId,request.type,request.params,async()=>{const instance=this.registry.get(request.params.instanceId);const state=await instance.setThinkingLevel(request.params.level,request.params.operationId);return {actualLevel:state.thinkingLevel,availableThinkingLevels:state.availableThinkingLevels,instance:instance.snapshot(),settingsWrite:{persisted:true as const}};});
@@ -1845,6 +1858,7 @@ function mapControlError(error: unknown): { code: string; message: string; retry
   if (error instanceof QueueCapacityError) return { code: "queue_capacity", message: error.message };
   if (error instanceof InstanceAdmissionPendingError) return { code: "admission_pending", message: error.message };
   if (error instanceof InstanceBusyError) return { code: "instance_busy", message: error.message };
+  if (error instanceof AgentPersistentUnsupportedError) return { code: "persistent_unsupported", message: error.message };
   if (error instanceof AgentModelNotFoundError) return { code: "model_not_found", message: error.message };
   if (error instanceof AgentUnknownToolError) return { code: "unknown_tool", message: error.message };
   if (error instanceof AgentInvalidSettingValueError) return { code: "settings_invalid", message: error.message };

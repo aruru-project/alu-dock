@@ -64,7 +64,7 @@ export class MainMachineDockToolsAuthority {
     const snapshots = this.options.instances().snapshots();
     const source = snapshots.find((item) => item.id === sourceMainId);
     if (!source) throw new Error("This work has ended, so Dock tools cannot continue here. Open active work to use them.");
-    if ((["create", "send", "spawn", "interrupt", "stop"].includes(request.type)) && source.lifecycle !== "active") throw new Error("This work is no longer active, so it cannot act on other work. Open active work and try again.");
+    if ((["create", "send", "spawn", "interrupt", "stop", "persistent"].includes(request.type)) && source.lifecycle !== "active") throw new Error("This work is no longer active, so it cannot act on other work. Open active work and try again.");
     // A child Work's own Host answers everything it asks; Main hears only from a machine with an older
     // Alu Dock, whose child Works are all helpers.
     assertChildMayRequest(source, request, false);
@@ -111,6 +111,17 @@ export class MainMachineDockToolsAuthority {
       if (target.parentId === source.id && controller.currentSnapshot(target.id) !== undefined) {
         return controller.actOnRemoteChild({ id: source.id, name: source.displayName }, target.id, request);
       }
+    }
+    if (request.type === "persistent") {
+      // Local actions stay at their source. Only the resident can have a child on another machine.
+      if (!this.options.isResidentAssistant?.(sourceMainId) || request.target === undefined) {
+        throw new Error("Use persistent mode on your own Work or one of your own child Works.");
+      }
+      const target = requireHumanTarget(snapshots.filter(item => item.parentId === source.id), request.target);
+      const current = request.enabled === undefined
+        ? await this.options.localClient.status(target.id)
+        : (await this.options.localClient.setPersistent(target.id, request.enabled, request.operationId)).instance;
+      return { type: "persistent", instance: observationStatus(current) };
     }
     if (request.type === "speed") {
       const target = request.target === undefined ? source : controlTarget(source, snapshots, request.target);

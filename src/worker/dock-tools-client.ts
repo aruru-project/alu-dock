@@ -88,6 +88,7 @@ export interface DescribedModel {
   provider: string;
   id: string;
   thinkingLevels: readonly string[];
+  persistent?: import("../core/agent-worker.js").PersistentCapability;
   contextWindow?: number;
   images: boolean;
 }
@@ -108,6 +109,11 @@ export interface RenderContext {
 /** Agent-facing client projection. Structured Host DTOs stay in tool details, never in model-visible text. */
 export function renderDockToolsResult(result: DockToolsResult, context: RenderContext = {}): string {
   if (result.type === "models") return renderChildModels(result, context.facts ?? { describe: () => undefined }, context.assistantDelegation === true);
+  if (result.type === "persistent") {
+    const status = result.instance;
+    if (status.lifecycle !== "active") return `${identity(status)} is not active. Resume it to check persistent mode.`;
+    return `${identity(status)}${modelSettings(status)}${status.persistent ? "" : " · persistent mode unavailable for this model or Host"}`;
+  }
   if (result.type === "speed") {
     const value = result.setting.value as import("../core/model-speed.js").ModelSpeedSelection | null;
     return `Selected speed: ${value === null ? "follow parent (standard for an independent Work)" : `${value.tier}; scope: ${value.scope}`}. Supported by the current model's configured list: ${(result.setting.allowedValues ?? []).join(", ")}. Changes apply to subsequent requests, not requests already sent.`;
@@ -115,7 +121,7 @@ export function renderDockToolsResult(result: DockToolsResult, context: RenderCo
   if (result.type === "spawn") {
     const used = result.instance.thinkingLevel;
     const nearest = context.thinkingAsked === undefined || used === undefined || used === context.thinkingAsked
-      ? "" : ` Its model has no thinking level ${context.thinkingAsked}, so it runs at ${used}, the nearest it has.`;
+      ? "" : ` Its model has no thinking level ${context.thinkingAsked}, so its ordinary thinking preference is ${used}, the nearest it has.`;
     return `Created child Work ${statusLine(result.instance, new Date().toISOString())}.${nearest} ${result.error ?? "It is working on the task. Its final result reaches you as a message from it, at your next step if you are still working."}`;
   }
   if (result.type === "interrupt" || result.type === "stop") return `${result.type === "interrupt" ? "Interrupted current turn of" : "Stopped"} ${identity(result.instance)}.`;
@@ -156,7 +162,7 @@ export function renderDockToolsResult(result: DockToolsResult, context: RenderCo
   }
   if (result.type === "create") {
     const task = result.taskStatus === "accepted" ? " Initial assignment received." : result.error ? ` ${result.error}` : "";
-    return `${result.defaultSaved ? "Directory default saved. " : ""}Created ${identity(result.instance)} in ${inline(result.instance.cwd, 180)}.${task} Collaboration tools are available in the new work.`;
+    return `${result.defaultSaved ? "Directory default saved. " : ""}Created ${identity(result.instance)} in ${inline(result.instance.cwd, 180)}${result.instance.persistent ? modelSettings(result.instance) : ""}.${task} Collaboration tools are available in the new work.`;
   }
   if (result.type === "work_message") {
     if (result.to === "peer") return `Sent a Dock message to ${identity(result.target)}. It was received as a message from your Work.`;
@@ -249,7 +255,8 @@ function renderChildModels(list: ChildModelList, facts: ModelFacts, assistantDel
 function describeModel(model: DescribedModel): string {
   const thinking = model.thinkingLevels.length === 1 && model.thinkingLevels[0] === "off" ? "no thinking levels" : `thinking ${model.thinkingLevels.join(", ")}`;
   const context = model.contextWindow === undefined ? "" : ` · context ${tokenCount(model.contextWindow)}`;
-  return `${model.provider}/${model.id} · ${thinking}${context} · ${model.images ? "reads images" : "text only"}`;
+  const persistent = model.persistent ? `persistent mode supported${model.persistent.overridesThinking ? " (overrides thinking)" : ""}` : "no persistent mode";
+  return `${model.provider}/${model.id} · ${thinking}${context} · ${model.images ? "reads images" : "text only"} · ${persistent}`;
 }
 
 function tokenCount(tokens: number): string {
@@ -282,6 +289,16 @@ function renderMessage(message: ObservationMessage): string {
   return `${heading}\n${quoted}`;
 }
 
+function modelSettings({ persistent, thinkingLevel }: ObservedInstanceStatus): string {
+  const override = persistent?.enabled && persistent.overridesThinking;
+  const thinking = thinkingLevel === undefined ? "" : override ? ` · ordinary preference=${thinkingLevel}` : ` · thinking=${thinkingLevel}`;
+  if (!persistent) return thinking;
+  const mode = override ? "persistent mode takes precedence" : `persistent mode ${persistent.enabled ? "on" : "off"}`;
+  const budget = persistent.deadline ? ` · current budget until ${persistent.deadline}` : "";
+  const waiting = persistent.waitingUntil ? ` · waiting until ${persistent.waitingUntil} or a new message` : "";
+  return ` · ${mode}${thinking}${budget}${waiting}`;
+}
+
 function statusLine(status: ObservedInstanceStatus, observedAt: string, underParent = false): string {
   const state = status.compacting ? "compacting" : status.execution;
   const duration = status.runStartedAt === undefined ? "" : ` · running ${elapsed(status.runStartedAt, observedAt)}`;
@@ -289,7 +306,7 @@ function statusLine(status: ObservedInstanceStatus, observedAt: string, underPar
   // The whole model name: the provider says whose account pays, and family members differ only at the end.
   const label = inline(modelLabel(status.model), MAX_MODEL_PROVIDER_CHARS + 1 + MAX_MODEL_ID_CHARS);
   const model = status.model === undefined ? ` · ${label}` : ` · model=${label}`;
-  const thinking = status.thinkingLevel === undefined ? "" : ` · thinking=${status.thinkingLevel}`;
+  const thinking = modelSettings(status);
   const lifecycle = status.lifecycle === "host_lost" && status.reopenable ? "interrupted · can continue" : `${status.lifecycle}/${state}`;
   const session = status.sessionFile === undefined ? "" : ` · session=${JSON.stringify(status.sessionFile)}`;
   return `${identity(status)}${status.parentId && !underParent ? ` · parent=${inline(status.parentId)}` : ""} · ${lifecycle}${duration}${model}${thinking} · cwd=${inline(status.cwd, 180)}${session}${error}`;

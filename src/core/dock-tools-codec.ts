@@ -1,4 +1,4 @@
-import { MAX_MODEL_ID_CHARS, MAX_MODEL_PROVIDER_CHARS, parseControlRequest, parseModelRef, parseResourceContentResult, parseSystemCatalogResult, parseSettingDto } from "../control/protocol.js";
+import { MAX_MODEL_ID_CHARS, MAX_MODEL_PROVIDER_CHARS, parseControlRequest, parseModelRef, parsePersistentStatus, parseResourceContentResult, parseSystemCatalogResult, parseSettingDto } from "../control/protocol.js";
 import { workMessageSender } from "./work-message.js";
 import { parseModelSpeedSelection } from "./model-speed.js";
 import {
@@ -36,6 +36,16 @@ export function parseDockToolsRequest(raw: unknown): DockToolsRequest {
   const value = record(raw, "Dock tools request");
   if (["list", "inspect", "watch", "cancel"].includes(String(value.type))) return parseObservationRequest(value);
   if (value.type === "models") { exactKeys(value, ["type"], "Model catalog request"); return { type: "models" }; }
+  if (value.type === "persistent") {
+    exactKeys(value, ["type", "operationId", "target", "enabled"], "Persistent mode request");
+    if (value.enabled !== undefined && typeof value.enabled !== "boolean") throw new Error("enabled must be boolean");
+    return { type: "persistent", operationId: boundedString(value.operationId, 128, "Operation ID"),
+      ...(value.target === undefined ? {} : { target: boundedString(value.target, MAX_DOCK_TOOL_TARGET_CHARS, "Target") }),
+      ...(value.enabled === undefined ? {} : { enabled: value.enabled }) };
+  }
+  if ((value.type === "create" || value.type === "spawn") && value.persistent !== undefined && typeof value.persistent !== "boolean") {
+    throw new Error("persistent must be boolean");
+  }
   if (value.type === "speed") {
     exactKeys(value, ["type", "operationId", "target", "selection"], "Model speed request");
     return { type: "speed", operationId: boundedString(value.operationId, 128, "Operation ID"),
@@ -47,7 +57,7 @@ export function parseDockToolsRequest(raw: unknown): DockToolsRequest {
     return { type: value.type, operationId: boundedString(value.operationId, 128, "Operation ID"), target: boundedString(value.target, MAX_DOCK_TOOL_TARGET_CHARS, "Target") };
   }
   if (value.type === "spawn") {
-    exactKeys(value, ["type", "operationId", "task", "name", "cwd", "createDirectory", "machine", "model", "thinkingLevel", "allowedTools", "withContext", "sessionFile"], "Spawn request");
+    exactKeys(value, ["type", "operationId", "task", "name", "cwd", "createDirectory", "machine", "model", "persistent", "thinkingLevel", "allowedTools", "withContext", "sessionFile"], "Spawn request");
     if (value.withContext !== undefined && typeof value.withContext !== "boolean") throw new Error("withContext must be true or false");
     if (value.createDirectory !== undefined && typeof value.createDirectory !== "boolean") throw new Error("createDirectory must be boolean");
     const cwd = value.cwd === undefined ? undefined : boundedString(value.cwd, MAX_DOCK_TOOL_CWD_CHARS, "Working directory");
@@ -63,6 +73,7 @@ export function parseDockToolsRequest(raw: unknown): DockToolsRequest {
       ...(value.createDirectory === true ? { createDirectory: true } : {}),
       ...(machine === undefined ? {} : { machine }),
       ...(value.model === undefined ? {} : { model: parseModelRef(value.model, "Worker model", "invalid_request") }),
+      ...(value.persistent === true ? { persistent: true } : {}),
       ...(value.thinkingLevel === undefined ? {} : { thinkingLevel: oneOf(value.thinkingLevel, THINKING_LEVELS, "Thinking level") }),
       ...(value.allowedTools === undefined ? {} : { allowedTools: parseAllowedTools(value.allowedTools) }),
       ...(value.withContext === true ? { withContext: true } : {}),
@@ -91,7 +102,7 @@ export function parseDockToolsRequest(raw: unknown): DockToolsRequest {
     return { type: "system", ...input, ...(machine === undefined ? {} : { machine }) };
   }
   if (value.type === "create") {
-    exactKeys(value, ["type", "operationId", "cwd", "name", "machine", "systemId", "saveDefault", "model", "assistant", "createDirectory", "task"], "Dock create request");
+    exactKeys(value, ["type", "operationId", "cwd", "name", "machine", "systemId", "saveDefault", "model", "persistent", "assistant", "createDirectory", "task"], "Dock create request");
     if (value.createDirectory !== undefined && typeof value.createDirectory !== "boolean") throw new Error("createDirectory must be boolean");
     if (value.assistant !== undefined && typeof value.assistant !== "boolean") throw new Error("assistant must be boolean");
     const cwd = boundedString(value.cwd, MAX_DOCK_TOOL_CWD_CHARS, "Dock create cwd");
@@ -109,6 +120,7 @@ export function parseDockToolsRequest(raw: unknown): DockToolsRequest {
       ...(systemId === undefined ? {} : { systemId }),
       ...(value.saveDefault === undefined ? {} : { saveDefault: value.saveDefault }),
       ...(model === undefined ? {} : { model }),
+      ...(value.persistent === true ? { persistent: true } : {}),
       ...(value.assistant === true ? { assistant: true } : {}),
       operationId: boundedString(value.operationId, 128, "Dock create operation ID"),
       cwd,
@@ -224,6 +236,11 @@ export function parseDockToolsResult(raw: unknown): void {
   const value = record(raw, "Dock tools result");
   if (["list", "inspect", "watch", "cancel"].includes(String(value.type))) {
     parseObservationResult(value);
+    return;
+  }
+  if (value.type === "persistent") {
+    exactKeys(value, ["type", "instance"], "Persistent mode result");
+    validateObservedStatus(value.instance);
     return;
   }
   if (value.type === "speed") { exactKeys(value, ["type", "setting"], "Model speed result"); parseSettingDto(value.setting, "Model speed setting"); return; }
@@ -368,6 +385,7 @@ function validateObservedStatus(raw: unknown): void {
     const model = record(value.model, "Observed model");
     boundedString(model.provider, MAX_MODEL_PROVIDER_CHARS, "Observed model provider"); boundedString(model.id, MAX_MODEL_ID_CHARS, "Observed model ID");
   }
+  if (value.persistent !== undefined) parsePersistentStatus(value.persistent);
   if (value.thinkingLevel !== undefined) oneOf(value.thinkingLevel, THINKING_LEVELS, "Observed thinking level");
   optionalString(value.sessionFile, MAX_DOCK_TOOL_CWD_CHARS);
   if (value.reopenable !== undefined && typeof value.reopenable !== "boolean") throw new Error("Observed recovery status is invalid");

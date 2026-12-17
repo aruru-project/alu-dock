@@ -28,7 +28,6 @@ import type { DeliveryMode, DockEvent, EventCursor, ImagePathDto, InstanceSnapsh
 import { MAX_ATTACHMENT_BYTES, MAX_ATTACHMENT_CHUNK_BYTES, type AttachmentUploadResult } from "../core/instance-attachments.js";
 import type { ThinkingLevel } from "../core/agent-worker.js";
 import type { CommandReferenceDto, SettingUpdate } from "../core/config-projection.js";
-import type { JsonObject } from "../core/json-value.js";
 import type { DockChildSelection } from "../core/dock-tools.js";
 import type { ProjectTrustChoice } from "./project-trust.js";
 import { DOCK_VERSION } from "../version.js";
@@ -46,6 +45,7 @@ import {
   TOOLS_EXPANDED_CAPABILITY,
   EXTENSION_WIDGET_CAPABILITY,
   PERSISTENT_INTERACTIONS_CAPABILITY,
+  PERSISTENT_CAPABILITY,
   SHARED_INTERACTIONS_CAPABILITY,
   INSTANCE_READ_CAPABILITY,
   EVENTS_FOLLOW_CAPABILITY,
@@ -396,7 +396,11 @@ export class DockClient {
     });
   }
 
-  async create(cwd:string,name?:string,operationId=this.createRequestId(),trust?:{challengeId:string;decision:ProjectTrustChoice},hostId?:string,workerConfig?:JsonObject,child?:DockChildSelection,assistant?:boolean,createDirectory?:boolean):Promise<InstanceSnapshot>{
+  async create(cwd:string,name?:string,operationId=this.createRequestId(),trust?:{challengeId:string;decision:ProjectTrustChoice},hostId?:string,workerConfig?:Params<"instance.create">["workerConfig"],child?:DockChildSelection,assistant?:boolean,createDirectory?:boolean):Promise<InstanceSnapshot>{
+    if (workerConfig?.persistent === false) {
+      const { persistent: _, ...rest } = workerConfig;
+      workerConfig = Object.keys(rest).length ? rest : undefined;
+    }
     const params = {operationId,cwd,name,hostId,trustChallengeId:trust?.challengeId,projectTrustDecision:trust?.decision,workerConfig,child,assistant,...(createDirectory ? {createDirectory} : {})};
     const capabilities = createOptionCapabilities(params);
     if (workerConfig !== undefined) capabilities.push(WORKER_CONFIG_CAPABILITY);
@@ -455,6 +459,9 @@ export class DockClient {
   abortBash(instanceId:string,operationId=this.createRequestId()):Promise<BashAbortResult>{return this.request("bash.abort",{operationId,instanceId},BASH_CAPABILITY,parseBashAbortResult);}
   models(instanceId:string):Promise<ModelsResult>{return this.request("model.list",{instanceId},["models.v1","projection.completeness.v1"],parseModelsResult);}
   setModel(instanceId:string,provider:string,modelId:string,operationId=this.createRequestId()):Promise<ModelConfigurationResult>{return this.request("model.set",{operationId,instanceId,provider,modelId},"models.v1",parseModelConfigurationResult);}
+  setPersistent(instanceId: string, enabled: boolean, operationId = this.createRequestId()): Promise<{ instance: InstanceSnapshot }> {
+    return this.request("persistent.set", { operationId, instanceId, enabled }, PERSISTENT_CAPABILITY, parseStatusResult);
+  }
   setThinking(instanceId:string,level:ThinkingLevel,operationId=this.createRequestId()):Promise<ThinkingConfigurationResult>{return this.request("thinking.set",{operationId,instanceId,level},"models.v1",parseThinkingConfigurationResult);}
   tools(instanceId:string):Promise<ToolsResult>{return this.request("tool.list",{instanceId},["tools.v1","projection.completeness.v1"],parseToolsResult);}
   setActiveTools(instanceId:string,names:string[],operationId=this.createRequestId()):Promise<ToolsResult>{return this.request("tool.set_active",{operationId,instanceId,names},["tools.v1","projection.completeness.v1"],parseToolsResult);}

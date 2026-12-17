@@ -191,7 +191,7 @@ import {
   compareResourceDtos,
   compareToolDtos,
 } from "../core/config-projection.js";
-import { THINKING_LEVELS, type AgentModelInfo, type ThinkingLevel } from "../core/agent-worker.js";
+import { THINKING_LEVELS, type AgentModelInfo, type PersistentStatus, type ThinkingLevel } from "../core/agent-worker.js";
 import type { ProjectTrustChoice } from "./project-trust.js";
 import { CATALOG_SCHEMA_VERSION, DOCK_VERSION, PI_SDK_VERSION } from "../version.js";
 
@@ -264,6 +264,7 @@ export const MACHINES_CAPABILITY = "machines.v1" as const;
 export const COLLABORATION_CAPABILITY = "instance.collaboration.v1" as const;
 export const CREATE_DIRECTORY_CAPABILITY = "instance.create.directory.v1" as const;
 export const WORKER_CONFIG_CAPABILITY = "instance.worker-config.v1" as const;
+export const PERSISTENT_CAPABILITY = "persistent.v1" as const;
 /** `session.inventory` accepts the `nextCursor` of an earlier page to continue the same listing. */
 export const SESSION_INVENTORY_PAGES_CAPABILITY = "session.inventory.pages.v1" as const;
 export const MAX_SESSION_INVENTORY_CURSOR_CHARS = 256;
@@ -331,6 +332,7 @@ export const IMPLEMENTED_CAPABILITIES = [
   INSTANCE_KEYS_CAPABILITY,
   INSTANCE_DISPLAY_NAME_CAPABILITY,
   "models.v1",
+  PERSISTENT_CAPABILITY,
   "projection.completeness.v1",
   "queue.control.v1",
   "resources.v1",
@@ -402,7 +404,7 @@ export type ControlRequest =
   | Request<"machine.list", Record<string, never>>
   | Request<"machine.remove", { operationId: string; hostId: string }>
   | Request<"attachment.upload", { operationId: string; instanceId?: string; name: string; sizeBytes: number; mediaType?: string; sha256: string }>
-  | Request<"instance.create", { operationId: string; cwd: string; createDirectory?: boolean; name?: string; hostId?: string; trustChallengeId?: string; projectTrustDecision?: ProjectTrustChoice; workerConfig?: JsonObject; child?: DockChildSelection; assistant?: boolean }>
+  | Request<"instance.create", { operationId: string; cwd: string; createDirectory?: boolean; name?: string; hostId?: string; trustChallengeId?: string; projectTrustDecision?: ProjectTrustChoice; workerConfig?: JsonObject & { persistent?: boolean }; child?: DockChildSelection; assistant?: boolean }>
   | Request<"instance.ensure", { operationId: string; key: string; cwd: string; name?: string; hostId?: string; trustChallengeId?: string; projectTrustDecision?: ProjectTrustChoice }>
   | Request<"instance.adopt", { operationId: string; sessionFile: string; name?: string; hostId?: string; trustChallengeId?: string; projectTrustDecision?: ProjectTrustChoice }>
   | Request<"instance.list", { selector: "actionable" | "all"; cursor?: InstanceListCursor; limit: number }>
@@ -431,6 +433,7 @@ export type ControlRequest =
   | Request<"bash.abort", { operationId: string; instanceId: string }>
   | Request<"model.list", { instanceId: string }>
   | Request<"model.set", { operationId: string; instanceId: string; provider: string; modelId: string }>
+  | Request<"persistent.set", { operationId: string; instanceId: string; enabled: boolean }>
   | Request<"thinking.set", { operationId: string; instanceId: string; level: ThinkingLevel }>
   | Request<"model.visibility.get", { hostId?: string }>
   | Request<"model.visibility.set", { operationId: string; hostId?: string; hidden: ModelRef[] }>
@@ -536,6 +539,7 @@ const CONTROL_REQUEST_DESCRIPTORS = {
   "bash.abort": { target: "instance", effect: "command", transport: "unary" },
   "model.list": { target: "instance", effect: "query", transport: "unary" },
   "model.set": { target: "instance", effect: "command", transport: "unary" },
+  "persistent.set": { target: "instance", effect: "command", transport: "unary" },
   "thinking.set": { target: "instance", effect: "command", transport: "unary" },
   "model.visibility.get": { target: "directory", effect: "query", transport: "unary" },
   "model.visibility.set": { target: "directory", effect: "command", transport: "unary" },
@@ -965,6 +969,7 @@ export function requestOptionCapabilities(request: ControlRequest): string[] {
 export function createOptionCapabilities(params: Extract<ControlRequest, { type: "instance.create" }>["params"]): Capability[] {
   return [
     ...(params.createDirectory === true ? [CREATE_DIRECTORY_CAPABILITY] : []),
+    ...(params.workerConfig?.persistent === true ? [PERSISTENT_CAPABILITY] : []),
     ...(params.child === undefined ? [] : [COLLABORATION_CAPABILITY]),
     // `false` is already what a Host without the assistant does.
     ...(params.assistant === true ? [INSTANCE_ASSISTANT_CAPABILITY] : []),
@@ -1016,6 +1021,7 @@ export function capabilityForRequest(type: ControlRequest["type"]): Capability {
   if (type === "resource.get" || type === "command.catalog") return "resources.v1";
   if (type === "model.visibility.get" || type === "model.visibility.set") return MODEL_VISIBILITY_CAPABILITY;
   if (type === "model.children.get" || type === "model.children.set") return CHILD_MODELS_CAPABILITY;
+  if (type === "persistent.set") return PERSISTENT_CAPABILITY;
   if (type.startsWith("assistant.")) return ASSISTANT_CAPABILITY;
   return "models.v1";
 }
@@ -1051,6 +1057,7 @@ function capabilityProjectsInstanceSnapshot(capability: Capability): boolean {
     || capability === CREATE_DIRECTORY_CAPABILITY
     || capability === "instance.catalog"
     || capability === "models.v1"
+    || capability === PERSISTENT_CAPABILITY
     || capability === "queue.control.v1"
     || capability === "run.abort.v1"
     || capability === ABORT_RESTORE_QUEUE_CAPABILITY
@@ -1208,6 +1215,7 @@ export function parseControlRequest(input: unknown): ControlRequest {
       if (params.workerConfig !== undefined) {
         try { workerConfig = cloneWorkerConfig(params.workerConfig, "params.workerConfig"); }
         catch (error) { throw validation("invalid_request", error instanceof Error ? error.message : "params.workerConfig is invalid"); }
+        optionalBoolean(workerConfig.persistent, "params.workerConfig.persistent", "invalid_request");
       }
       const createDirectory = params.createDirectory !== undefined && boolean(params.createDirectory, "params.createDirectory", "invalid_request");
       const child = params.child === undefined ? undefined : parseChildSelection(params.child);
@@ -1354,6 +1362,7 @@ export function parseControlRequest(input: unknown): ControlRequest {
     case "bash.abort": exact(params, ["operationId", "instanceId"], "invalid_request"); return { ...base, type, params: { operationId: operationId(), instanceId: instanceId() } };
     case "model.list": exact(params, ["instanceId"], "invalid_request"); return { ...base, type, params: { instanceId: instanceId() } };
     case "model.set": exact(params, ["operationId", "instanceId", "provider", "modelId"], "invalid_request"); return { ...base, type, params: { operationId: operationId(), instanceId: instanceId(), provider: string(params.provider, "params.provider", MAX_MODEL_PROVIDER_CHARS, "invalid_request"), modelId: string(params.modelId, "params.modelId", MAX_MODEL_ID_CHARS, "invalid_request") } };
+    case "persistent.set": exact(params, ["operationId", "instanceId", "enabled"], "invalid_request"); return { ...base, type, params: { operationId: operationId(), instanceId: instanceId(), enabled: boolean(params.enabled, "params.enabled", "invalid_request") } };
     case "thinking.set": exact(params, ["operationId", "instanceId", "level"], "invalid_request"); return { ...base, type, params: { operationId: operationId(), instanceId: instanceId(), level: enumeration(params.level, "params.level", THINKING_LEVELS, "invalid_request") } };
     case "model.visibility.get": exact(params, ["hostId"], "invalid_request"); return { ...base, type, params: { hostId: hostId() } };
     case "model.children.get": exact(params, [], "invalid_request"); return { ...base, type, params: {} };
@@ -2129,11 +2138,22 @@ export function parsePruneResult(input: unknown): PruneResult {
     piSessionFilesDeleted: 0,
   } };
 }
+export function parsePersistentStatus(input: unknown): PersistentStatus {
+  const status = object(input, "persistent");
+  return {
+    enabled: boolean(status.enabled, "persistent.enabled"),
+    overridesThinking: boolean(status.overridesThinking, "persistent.overridesThinking"),
+    ...(status.deadline === undefined ? {} : { deadline: timestamp(status.deadline, "persistent.deadline") }),
+    ...(status.waitingUntil === undefined ? {} : { waitingUntil: timestamp(status.waitingUntil, "persistent.waitingUntil") }),
+  };
+}
+
 function modelInfoList(value: Record<string, unknown>): Pick<ModelsResult, "models" | "total" | "truncated"> {
   const models = array(value.models, "models", MAX_MODEL_LIST_ITEMS).map((item, index) => {
     const model = object(item, `models[${index}]`);
-    exact(model, ["provider", "id", "name", "reasoning", "contextWindow", "speedTiers"]);
+    exact(model, ["provider", "id", "name", "reasoning", "contextWindow", "speedTiers", "persistent"]);
     return { provider: string(model.provider, "provider", MAX_MODEL_PROVIDER_CHARS), id: string(model.id, "id", MAX_MODEL_ID_CHARS), name: string(model.name, "name", MAX_MODEL_NAME_CHARS), reasoning: boolean(model.reasoning, "reasoning"), contextWindow: model.contextWindow === undefined ? undefined : positive(model.contextWindow, "contextWindow"),
+      ...(model.persistent === undefined ? {} : { persistent: { overridesThinking: boolean(object(model.persistent, "persistent").overridesThinking, "persistent.overridesThinking") } }),
       ...(model.speedTiers === undefined ? {} : { speedTiers: array(model.speedTiers, "model speed tiers", MODEL_SPEED_TIERS.length).map(tier => enumeration(tier, "model speed tier", MODEL_SPEED_TIERS)) }) };
   });
   return { models, ...parseCollectionCompleteness(value, models.length) };
@@ -2798,10 +2818,10 @@ function parseWorkspaceListCursor(input: unknown, field: string, code = "invalid
   };
 }
 function parseExecutor(input: unknown, field: string): ExecutorIdentity {
-  const executor = object(input, field); exact(executor, ["kind", "version", "piSessionId", "sessionFile", "model", "thinkingLevel"]);
+  const executor = object(input, field); exact(executor, ["kind", "version", "piSessionId", "sessionFile", "model", "thinkingLevel", "persistent"]);
   let model: ExecutorIdentity["model"];
   if (executor.model !== undefined) { const value = object(executor.model, `${field}.model`); exact(value, ["provider", "id", "name"]); const name=optionalString(value.name, `${field}.model.name`, 256); model = { provider: string(value.provider, `${field}.model.provider`, MAX_MODEL_PROVIDER_CHARS), id: string(value.id, `${field}.model.id`, MAX_MODEL_ID_CHARS), ...(name === undefined ? {} : { name }) }; }
-  return { kind: string(executor.kind, `${field}.kind`, 128), version: optionalString(executor.version, `${field}.version`, 128), piSessionId: id(executor.piSessionId, `${field}.piSessionId`), sessionFile: optionalString(executor.sessionFile, `${field}.sessionFile`, MAX_CONTROL_CWD_CHARS), model, thinkingLevel: executor.thinkingLevel === undefined ? undefined : enumeration(executor.thinkingLevel, `${field}.thinkingLevel`, THINKING_LEVELS) };
+  return { kind: string(executor.kind, `${field}.kind`, 128), version: optionalString(executor.version, `${field}.version`, 128), piSessionId: id(executor.piSessionId, `${field}.piSessionId`), sessionFile: optionalString(executor.sessionFile, `${field}.sessionFile`, MAX_CONTROL_CWD_CHARS), model, ...(executor.persistent === undefined ? {} : { persistent: parsePersistentStatus(executor.persistent) }), thinkingLevel: executor.thinkingLevel === undefined ? undefined : enumeration(executor.thinkingLevel, `${field}.thinkingLevel`, THINKING_LEVELS) };
 }
 function imageMimeType(input: unknown, field: string, code = "invalid_response"): string {
   const mimeType = string(input, field, MAX_IMAGE_MIME_TYPE_CHARS, code);
@@ -2994,7 +3014,8 @@ function parseEventData(type: keyof EventDataMap, input: unknown, field: string)
     case "session.info_changed": exact(data, ["name", "displayName"]); return { name: optionalText("name", MAX_INSTANCE_NAME_CHARS), displayName: instanceDisplayName(data.displayName, `${field}.displayName`) };
     case "session.metrics_changed": exact(data, ["metrics"]); return { metrics: parseMetrics(data.metrics, `${field}.metrics`) };
     case "git.branch_changed": exact(data, ["branch"]); return data.branch === undefined ? {} : { branch: gitBranch(data.branch, `${field}.branch`) };
-    case "model.changed": exact(data, ["provider", "id", "thinkingLevel", "availableThinkingLevels"]); return { provider: text("provider", MAX_MODEL_PROVIDER_CHARS), id: text("id", MAX_MODEL_ID_CHARS), thinkingLevel: enumeration(data.thinkingLevel, "thinkingLevel", THINKING_LEVELS), availableThinkingLevels: levels("availableThinkingLevels") };
+    case "model.changed": exact(data, ["provider", "id", "thinkingLevel", "availableThinkingLevels", "persistent"]); return { ...(data.persistent === undefined ? {} : { persistent: parsePersistentStatus(data.persistent) }), provider: text("provider", MAX_MODEL_PROVIDER_CHARS), id: text("id", MAX_MODEL_ID_CHARS), thinkingLevel: enumeration(data.thinkingLevel, "thinkingLevel", THINKING_LEVELS), availableThinkingLevels: levels("availableThinkingLevels") };
+    case "persistent.changed": return data.persistent === undefined ? {} : { persistent: parsePersistentStatus(data.persistent) };
     case "thinking.changed": exact(data, ["requested", "thinkingLevel", "availableThinkingLevels"]); return { requested: enumeration(data.requested, "requested", THINKING_LEVELS), thinkingLevel: enumeration(data.thinkingLevel, "thinkingLevel", THINKING_LEVELS), availableThinkingLevels: levels("availableThinkingLevels") };
     case "resources.reloaded": exact(data, ["resources", "diagnostics"]); return { resources: array(data.resources, "resources", MAX_COLLECTION).map((item, index) => parseResource(item, `resources[${index}]`)), diagnostics: array(data.diagnostics, "diagnostics", MAX_COLLECTION).map((item, index) => parseDiagnostic(item, `diagnostics[${index}]`)) };
     case "settings.changed": return parseSettingsChangedData(data);

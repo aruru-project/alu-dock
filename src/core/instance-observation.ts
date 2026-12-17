@@ -1,5 +1,5 @@
 import type { ModelRef } from "../control/protocol.js";
-import type { ThinkingLevel } from "./agent-worker.js";
+import type { PersistentStatus, ThinkingLevel } from "./agent-worker.js";
 import type { InstanceExecution, InstanceLifecycle } from "./instance-dto.js";
 
 export const CROSS_INSTANCE_TRUST = "untrusted_cross_instance" as const;
@@ -34,6 +34,7 @@ export interface ObservedInstanceStatus {
   /** The model the Work is using now; for stopped work, the one it last used. */
   model?: ModelRef;
   thinkingLevel?: ThinkingLevel;
+  persistent?: PersistentStatus;
   /**
    * Watch completions only: the Work's final reply when it became idle. It rides in the
    * status because an older SubHost ignores unknown status fields but rejects unknown

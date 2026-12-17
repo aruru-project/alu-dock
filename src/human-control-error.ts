@@ -40,6 +40,8 @@ export function humanControlErrorText(error: ControlClientError): string {
       return "The result of that earlier command is no longer available. Check the conversation before trying again.";
     case "runtime_unavailable":
       return "The agent is unavailable. Wait a moment; if it does not recover, leave Work and run `aludock` to resume it.";
+    case "persistent_unsupported":
+      return "This model does not support persistent mode. Choose another model or turn persistent mode off.";
     case "model_not_found":
       return "That model is not available. Run /model and choose one from the list.";
     case "unknown_tool":

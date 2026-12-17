@@ -53,13 +53,15 @@ import {
   resolveAttachmentImages,
 } from "../pi/pi-conversation.js";
 import { dispatchPiModel, projectPiModelState, type PiModelChoice } from "../pi/pi-model-commands.js";
+import { describePiModel } from "../pi/pi-model-list.js";
+import { PERSISTENT_COMMAND, runPersistentCommand, setPersistent } from "../pi/persistent.js";
 import { resolvePiStartingModel } from "../pi/pi-starting-model.js";
 import { TransientFileRegistry } from "../pi/transient-file-registry.js";
 import { dockAttachmentTools } from "../worker/dock-attachment-tools.js";
 import type { DockToolRuntime } from "../worker/dock-tool-definitions.js";
 import { WorkMessageReceipts } from "../pi/work-message-receipts.js";
 import type { WorkRecovery } from "../core/work-progress.js";
-import { DOCK_TOOLS_COMMAND, DOCK_TOOLS_STATUS_KEY, isDockToolsAction, watchNoticeEntry, workMessageEntry, type DescribedModel } from "../worker/dock-tools-client.js";
+import { DOCK_TOOLS_COMMAND, DOCK_TOOLS_STATUS_KEY, isDockToolsAction, watchNoticeEntry, workMessageEntry } from "../worker/dock-tools-client.js";
 import type { WorkerAgent, WorkerHost } from "../worker/worker-shell.js";
 import { herDockTools } from "./dock-tool-text.js";
 import { memoryTools } from "./memory-tools.js";
@@ -104,6 +106,8 @@ const BUILTIN_COMMANDS: readonly CommandDto[] = [{
   name: DOCK_TOOLS_COMMAND, source: { kind: "built-in" }, description: "开启、关闭或查看助手的 Dock tools（派 Work、联系别的 Work）",
   argumentHint: "on|off|status", argumentCompletions: false,
 }, {
+  ...PERSISTENT_COMMAND, source: { kind: "built-in" }, argumentCompletions: false,
+}, {
   name: "retry-handoff", source: { kind: "built-in" }, description: "立即重试滚动整理（对话整理失败后用）", argumentCompletions: false,
 }];
 function fitDiagnostic(item: DiagnosticDto): DiagnosticDto {
@@ -133,7 +137,7 @@ export async function createAssistantAgent(
   if (init.initialName !== undefined && session.getSessionName() !== init.initialName) session.appendSessionInfo(init.initialName);
   const attachmentContextKey = await loadAttachmentContextKey(agentDir);
   const her = new AssistantAgent(cwd, host, { call: assistant }, models, settings, session, attachmentContextKey, builtins, modelSpeed, init.workRecovery);
-  await her.chooseStartingModel(init.workerConfig?.model, init.sessionFile === undefined);
+  await her.chooseStartingModel(init.workerConfig?.model, init.sessionFile === undefined, init.workerConfig?.persistent === true);
   await her.loadExtensions("startup");
   her.refreshSkills();
   return her;
@@ -241,6 +245,7 @@ class AssistantAgent implements WorkerAgent {
       },
       onEvent: event => this.observe(event),
     });
+    this.engine.persistent.onChange = () => this.publish({ type: "dock_model_state_changed" });
   }
 
   get persistedName(): string | undefined { return this.session.getSessionName(); }
@@ -306,6 +311,7 @@ class AssistantAgent implements WorkerAgent {
       case "command.abort": await this.abort(); return null;
       case "command.abort_restore_queue": { const cleared = this.clearQueue(); await this.abort(); return cleared; }
       case "queue.dequeue": return this.clearQueue();
+      case "persistent.set": setPersistent(this.engine.persistent, request.params.enabled); return null;
       case "model.list": case "model.set": case "thinking.set": {
         // Models and sign-ins changed on Main since the last look count from this one.
         if (request.type === "model.list") await this.models.refresh({ allowNetwork: false }).catch(() => {});
@@ -379,6 +385,8 @@ class AssistantAgent implements WorkerAgent {
     await this.recorder.sync();
     await this.engine.reload();
     await this.models.refresh({ allowNetwork: false });
+    if (this.model) this.model = this.models.getModel(this.model.provider, this.model.id) ?? this.model;
+    this.engine.persistent.modelChanged();
     await this.loadExtensions("reload");
     this.refreshSkills();
     const sessionFile = this.session.getSessionFile();
@@ -486,7 +494,9 @@ class AssistantAgent implements WorkerAgent {
       }
       preflight({ success: true, inputKind: "extension_command", delivery: "prompt", custody: "runtime" });
       if (builtin?.name === DOCK_TOOLS_COMMAND) await this.switchDockTools(input![2]?.trim() || "status", operationId);
-      else if (builtin?.name === "retry-handoff") this.tell(await this.engine.retryHandoff(), "info", operationId);
+      else if (builtin?.name === PERSISTENT_COMMAND.name) {
+        runPersistentCommand(this.engine.persistent, this.thinkingLevel, input![2] ?? "", (text, level) => this.tell(text, level, operationId));
+      } else if (builtin?.name === "retry-handoff") this.tell(await this.engine.retryHandoff(), "info", operationId);
       else await this.extensions.executeCommand(command!.name, command!.args, operationId);
       return null;
     }
@@ -610,18 +620,12 @@ class AssistantAgent implements WorkerAgent {
 
   /** The Dock tools of a top-level Work, asked through her desk so her status knows what she handed out. */
   private dockTools(): AgentTool[] {
-    const describe = (model: Model<Api>): DescribedModel => ({
-      provider: model.provider, id: model.id,
-      thinkingLevels: getSupportedThinkingLevels(model),
-      ...(model.contextWindow > 0 ? { contextWindow: model.contextWindow } : {}),
-      images: model.input.includes("image"),
-    });
     const runtime: DockToolRuntime = {
       invoke: (request) => this.desk.invoke(request),
       thinkingLevel: () => this.thinkingLevel,
       modelFacts: () => ({
-        ...(this.model === undefined ? {} : { current: describe(this.model) }),
-        describe: (ref) => { const model = this.models.getModel(ref.provider, ref.id); return model ? describe(model) : undefined; },
+        ...(this.model === undefined ? {} : { current: describePiModel(this.model) }),
+        describe: (ref) => { const model = this.models.getModel(ref.provider, ref.id); return model ? describePiModel(model) : undefined; },
       }),
     };
     return herDockTools()
@@ -777,7 +781,7 @@ class AssistantAgent implements WorkerAgent {
   // ---- Model ----------------------------------------------------------------------------------
 
   /** The model a conversation already chose, else the one chosen when the Work was created, else Pi's default. */
-  async chooseStartingModel(chosen: unknown, fresh: boolean): Promise<void> {
+  async chooseStartingModel(chosen: unknown, fresh: boolean, persistent: boolean): Promise<void> {
     const recorded = this.session.buildSessionContext();
     const starting = await resolvePiStartingModel(chosen, this.models, this.session);
     // An old request can finish after model.set. Its provider is history, not a newer choice.
@@ -796,10 +800,12 @@ class AssistantAgent implements WorkerAgent {
       this.session.appendModelChange(this.model.provider, this.model.id);
       this.session.appendThinkingLevelChange(this.thinkingLevel);
     }
+    this.engine.persistent.modelChanged();
+    if (fresh) setPersistent(this.engine.persistent, persistent);
   }
 
   private modelState(): AgentModelState {
-    return projectPiModelState(this.model, this.thinkingLevel, this.model === undefined ? ["off"] : getSupportedThinkingLevels(this.model));
+    return projectPiModelState(this.model, this.thinkingLevel, this.model === undefined ? ["off"] : getSupportedThinkingLevels(this.model), this.engine.persistent.status);
   }
 
   /** Record her choice for the next request, without changing the request in flight or Pi's defaults. */
@@ -809,6 +815,7 @@ class AssistantAgent implements WorkerAgent {
       this.model = choice.model;
       this.thinkingLevel = clampThinkingLevel(this.model, this.thinkingLevel);
       this.session.appendModelChange(this.model.provider, this.model.id);
+      this.engine.persistent.modelChanged();
       void this.engine.handoff.refresh();
       await this.engine.extensions.modelSelected(this.model, previous);
     } else {

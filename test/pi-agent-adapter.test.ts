@@ -206,7 +206,7 @@ test("Pi live events become canonical conversation frames before crossing the Wo
 async function reader(manager: SessionManager, registry = new TransientFileRegistry()) {
   const adapter = await PiAgentAdapter.create({
     runtime: {
-      session: { sessionManager: manager, subscribe: () => () => {}, bindExtensions: async () => {} },
+      session: { sessionManager: manager, persistent: {}, subscribe: () => () => {}, bindExtensions: async () => {} },
       services: { cwd: process.cwd() },
       setBeforeSessionInvalidate() {}, setRebindSession() {}, dispose: async () => {},
     } as unknown as PiAgentAdapterOptions["runtime"],

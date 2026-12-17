@@ -2,7 +2,8 @@ import type { WorkRecovery, WorkProgress } from "../core/work-progress.js";
 import type { WorkMessageReceipts } from "./work-message-receipts.js";
 import { randomUUID } from "node:crypto";
 import type { AgentSession, BoundaryResult, ExtensionAPI, ExtensionContext, ExtensionFactory, ToolExecutionEndEvent } from "@earendil-works/pi-coding-agent";
-import { getSupportedThinkingLevels } from "@earendil-works/pi-ai";
+import type { Api, Model } from "@earendil-works/pi-ai";
+import { describePiModel } from "./pi-model-list.js";
 import { AgentInvalidDeliveryModeError } from "../core/agent-worker.js";
 
 import {
@@ -22,7 +23,6 @@ import {
   watchNoticeEntry,
   workMessageEntry,
   WORK_WAKE_TYPE,
-  type DescribedModel,
   type ModelFacts,
 } from "../worker/dock-tools-client.js";
 import { ChildMessages } from "../worker/child-messages.js";
@@ -35,7 +35,7 @@ export const DOCK_TOOL_NAMES: readonly string[] = TOP_LEVEL_DOCK_TOOLS.map((tool
 export const CHILD_DOCK_TOOL_NAMES: readonly string[] = [DOCK_REPORT_TOOL];
 /** What a lead child Work uses on its own child Works besides its dock_send (card #674); it reaches no other Work. */
 const LEAD_DOCK_TOOLS: readonly DockToolDefinition[] = TOP_LEVEL_DOCK_TOOLS.filter((tool) =>
-  [DOCK_SPAWN_TOOL, "dock_wait", "dock_models", "dock_interrupt", "dock_stop", "dock_list", "dock_inspect"].includes(tool.name));
+  [DOCK_SPAWN_TOOL, "dock_wait", "dock_models", "dock_persistent", "dock_interrupt", "dock_stop", "dock_list", "dock_inspect"].includes(tool.name));
 /** A lead child Work's Dock tools: reporting to its parent, and starting and managing child Works of its own. */
 export const LEAD_DOCK_TOOL_NAMES: readonly string[] = [DOCK_REPORT_TOOL, ...LEAD_DOCK_TOOLS.map((tool) => tool.name)];
 const DOCK_TOOLS_EXTENSION_PATH = "<inline:alu-dock-tools>";
@@ -638,20 +638,14 @@ interface PiModelContext {
   model: PiModel | undefined;
   modelRegistry: { getAvailable(): PiModel[] };
 }
-type PiModel = Parameters<typeof getSupportedThinkingLevels>[0];
+type PiModel = Model<Api>;
 
 /** Facts come from this Worker's Pi, the same configuration a child Work on this machine starts with. */
 function modelFacts(ctx: PiModelContext): ModelFacts {
-  const describe = (model: PiModel): DescribedModel => ({
-    provider: model.provider, id: model.id,
-    thinkingLevels: getSupportedThinkingLevels(model),
-    ...(typeof model.contextWindow === "number" && model.contextWindow > 0 ? { contextWindow: model.contextWindow } : {}),
-    images: model.input.includes("image"),
-  });
   const available = new Map(ctx.modelRegistry.getAvailable().map((model) => [`${model.provider}/${model.id}`, model]));
   return {
-    ...(ctx.model ? { current: describe(ctx.model) } : {}),
-    describe: (ref) => { const model = available.get(`${ref.provider}/${ref.id}`); return model ? describe(model) : undefined; },
+    ...(ctx.model ? { current: describePiModel(ctx.model) } : {}),
+    describe: (ref) => { const model = available.get(`${ref.provider}/${ref.id}`); return model ? describePiModel(model) : undefined; },
   };
 }
 

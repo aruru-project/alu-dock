@@ -973,6 +973,9 @@ export class DockRegistry implements LocalDockToolsHostPort {
     let source: InstanceSnapshot;
     try { source = this.getSnapshot(sourceInstanceId); } catch { return false; }
     if (source.parentId !== undefined) return this.instances.has(sourceInstanceId);
+    // Only the resident assistant can have a child on a different machine.
+    if (request.type === "persistent") return request.target === undefined || !this.isResidentAssistant(source.id)
+      || this.workMessages.ownChild(source, request.target) !== undefined;
     if (request.type === "speed" && request.target === undefined) return true;
     if (request.type !== "send" && request.type !== "interrupt" && request.type !== "stop" && request.type !== "speed") return false;
     return request.target !== undefined && this.workMessages.ownChild(source, request.target) !== undefined;
@@ -1024,6 +1027,14 @@ export class DockRegistry implements LocalDockToolsHostPort {
     }
     const mutations = this.dockToolsMutationPort;
     if (!mutations) throw new Error("Dock tools are not connected to the Host mutation service");
+    if (request.type === "persistent") {
+      const target = request.target === undefined ? source : this.ownChild(source, request.target);
+      if (!target) throw new Error("Omit target for yourself, or name one of your own child Works from dock_list.");
+      const instance = request.enabled === undefined
+        ? observationStatus(target)
+        : await mutations.setPersistent(target.id, request.enabled, request.operationId);
+      return { type: "persistent", instance };
+    }
     if (request.type === "speed") {
       const target = request.target === undefined ? source : this.ownChild(source, request.target) ?? this.controlTarget(source, request.target);
       if (!mutations.speed) throw new Error("这个 Host 尚不支持模型速度设置，请更新 Host。");

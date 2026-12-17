@@ -85,14 +85,15 @@ export type DockToolsRequest =
   | ObservationRequest
   | { type: "machines" }
   | { type: "models" }
+  | { type: "persistent"; operationId: string; target?: string; enabled?: boolean }
   | { type: "speed"; operationId: string; target?: string; selection?: ModelSpeedSelection | null }
   /** `machine` is the resident assistant's alone: only her child Works may run on another Machine than their parent. */
-  | { type: "spawn"; operationId: string; task: string; name: string; cwd?: string; createDirectory?: boolean; machine?: string; model?: ModelRef; thinkingLevel?: ThinkingLevel; allowedTools?: string[]; withContext?: boolean; sessionFile?: string }
+  | { type: "spawn"; operationId: string; task: string; name: string; cwd?: string; createDirectory?: boolean; machine?: string; model?: ModelRef; persistent?: boolean; thinkingLevel?: ThinkingLevel; allowedTools?: string[]; withContext?: boolean; sessionFile?: string }
   | { type: "interrupt" | "stop"; operationId: string; target: string }
   | { type: "deliver"; path: string }
   | { type: "system"; cwd: string; machine?: string; id?: string; cursor?: SystemCatalogCursor; offset?: number; revision?: string }
   /** `assistant` is only accepted from older callers so they receive a clear refusal: Main already keeps one assistant. */
-  | { type: "create"; operationId: string; cwd: string; task?: string; createDirectory?: boolean; name?: string; machine?: string; systemId?: string; saveDefault?: boolean; model?: ModelRef; assistant?: true }
+  | { type: "create"; operationId: string; cwd: string; task?: string; createDirectory?: boolean; name?: string; machine?: string; systemId?: string; saveDefault?: boolean; model?: ModelRef; persistent?: boolean; assistant?: true }
   /**
    * A child Work omits target to message its parent, and `done` says whether this is its final result;
    * `readThrough` is the number of the parent's last message it had read, so a newer one is still owed.
@@ -146,6 +147,7 @@ export type DockToolsResult =
   | ObservationResult
   | ({ type: "models" } & ChildModelList)
   | { type: "speed"; setting: SettingDto }
+  | { type: "persistent"; instance: ObservedInstanceStatus }
   | { type: "spawn"; instance: ObservedInstanceStatus; taskStatus: "accepted" | "failed"; error?: string }
   /**
    * On a parent's own child Work, `settlesThrough` is the number of the parent's messages it took back by this
@@ -196,6 +198,7 @@ export type WorkDeliveryReceipt = Extract<DockToolsResult, { to: "peer" | "child
 export interface DockToolsMutationPort {
   /** This machine's list of models for child Works. */
   childModels(): Promise<ChildModelList>;
+  setPersistent(instanceId: string, enabled: boolean, operationId: string): Promise<ObservedInstanceStatus>;
   speed?(instanceId: string, operationId: string, selection?: ModelSpeedSelection | null): Promise<SettingDto>;
   interrupt(instanceId: string, operationId: string): Promise<ObservedInstanceStatus>;
   stop(instanceId: string, operationId: string): Promise<ObservedInstanceStatus>;

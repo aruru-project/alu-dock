@@ -1,4 +1,5 @@
 import { resolvePiBaseSystem } from "./system-template-provider.js";
+import { persistentCommand, setPersistent } from "./persistent.js";
 import { resolvePiStartingModel } from "./pi-starting-model.js";
 import { workerToolSelection } from "./worker-tool-policy.js";
 import { ModelSpeedRuntime } from "../worker/model-speed-runtime.js";
@@ -506,6 +507,7 @@ export class PiAgentAdapter {
       case "bash.run": return this.runBash(request.params.operationId, request.params.command, request.params.excludeFromContext);
       case "bash.abort": this.requireActive().session.abortBash(); return null;
       case "queue.dequeue": return this.clearQueue();
+      case "persistent.set": setPersistent(this.requireActive().session.persistent, request.params.enabled); return null;
       case "model.list": case "model.set": case "thinking.set": {
         if (request.type === "model.list") this.modelSpeed.refresh();
         const binding = this.requireActive();
@@ -881,7 +883,7 @@ export class PiAgentAdapter {
 
   getModelState(): AgentModelState {
     const session = this.requireActive().session;
-    return projectPiModelState(session.model, session.thinkingLevel, session.getAvailableThinkingLevels());
+    return projectPiModelState(session.model, session.thinkingLevel, session.getAvailableThinkingLevels(), session.persistent.status);
   }
 
   getMetrics(): AgentSessionMetrics {
@@ -1308,6 +1310,9 @@ export class PiAgentAdapter {
       runningBash: new Map(),
       bashTasks: new Set(),
       deferredBash: new Set(),
+    };
+    session.persistent.onChange = () => {
+      if (token.active) this.publishFromBinding(binding, { type: "dock_model_state_changed" });
     };
     binding.unsubscribe = session.subscribe((event: AgentSessionEvent) => {
       if (!token.active) return;
@@ -1993,7 +1998,10 @@ async function refreshSessionModels(session: AgentSession, services: AgentSessio
   const current = session.model;
   if (current) {
     const refreshed = services.modelRuntime.getModel(current.provider, current.id);
-    if (refreshed) session.agent.state.model = refreshed;
+    if (refreshed) {
+      session.agent.state.model = refreshed;
+      session.persistent.modelChanged();
+    }
   }
   if (session.scopedModels.length > 0) {
     session.setScopedModels(session.scopedModels.map((scoped) => ({
@@ -2044,6 +2052,7 @@ export async function createPiAgentAdapter(options: CreatePiAgentAdapterOptions)
         extensionFactories: [
           { name: "alu-dock-tool-result-normalizer", factory: piToolResultNormalizerExtension },
           { name: "alu-dock-retry", factory: retryExtension },
+          { name: "alu-dock-persistent", factory: persistentCommand(() => result.session) },
           { name: "alu-dock-plan-goal", factory: planGoalExtension(planGoalPort) },
           { name: "alu-dock-show-image", factory: showImageExtension(publishedFiles) },
           ...(options.dockToolsBridge === undefined ? [] : [{ name: "alu-dock-tools", factory: dockToolsExtension(options.dockToolsBridge) }]),
@@ -2068,7 +2077,8 @@ export async function createPiAgentAdapter(options: CreatePiAgentAdapterOptions)
       },
     });
     // `model` is a Dock `{provider, id}` reference, not Pi's Model object; resolve it here.
-    const { model, thinkingLevel, ...piCreateOptions } = (currentWorkerConfig ?? {}) as unknown as Partial<Parameters<typeof createAgentSessionFromServices>[0]>;
+    const { persistent, ...config } = currentWorkerConfig ?? {};
+    const { model, thinkingLevel, ...piCreateOptions } = config as unknown as Partial<Parameters<typeof createAgentSessionFromServices>[0]>;
     const startingCopy = !sessionStartEvent && options.newConversationCopy;
     const startingNew = startingCopy || (sessionStartEvent ? sessionStartEvent.reason === "new" : !options.sessionManager);
     // Ordinary Works use Pi's own resume path, including opening its model picker when a provider is gone.
@@ -2092,6 +2102,9 @@ export async function createPiAgentAdapter(options: CreatePiAgentAdapterOptions)
     // Pi already recorded settings for an empty session. On a copy, persist only this spawn's overrides.
     if (startingCopy && model !== undefined && result.session.model) sessionManager.appendModelChange(result.session.model.provider, result.session.model.id);
     if (startingCopy && thinkingLevel !== undefined) sessionManager.appendThinkingLevelChange(result.session.thinkingLevel);
+    // Creation is a one-time choice, including a copy from a parent or a saved file.
+    // Reload, reopen and resume use only the engine's own session state.
+    if (!sessionStartEvent && startingNew) setPersistent(result.session.persistent, persistent === true);
     return { ...result, services, diagnostics: services.diagnostics };
   };
   const sessionManager = options.sessionManager
