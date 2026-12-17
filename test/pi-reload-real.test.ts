@@ -38,6 +38,7 @@ async function reloadWithMail(context: test.TestContext, hold: "completion" | "r
         return [{ value: "target", label: "target" }];
       }});
       pi.on("resources_discover", async event => { if (mode !== "completion" && event.reason === "reload") await pause(); });
+      pi.on("session_start", async event => { if (mode === "sync" && event.reason === "new") await pause(); });
     }`);
   const client = await team.startHost();
   const receiver = await trustOnce(trust => client.create(team.cwd, "Receiver", "receiver", trust));
@@ -45,6 +46,7 @@ async function reloadWithMail(context: test.TestContext, hold: "completion" | "r
   const target = team.registry!.get(receiver.id);
   return {
     client, target, peer, model: team.providers.receiver,
+    watchPeer: () => team.registry!.invokeDockTool(receiver.id, { type: "watch", target: peer.id }),
     paused: () => waitFor(() => existsSync(ready), "The extension did not start"),
     release: () => writeFile(release, "go"),
     send: (message: string) => team.registry!.invokeDockTool(peer.id, { type: "send", target: receiver.id, message, operationId: message }),
@@ -118,6 +120,41 @@ test("a sender whose message was in transit when Reload finished gets its receip
   assert.deepEqual(JSON.stringify(answering.body.messages).match(/IN_TRANSIT/gu), ["IN_TRANSIT"]);
   answering.text("Received.");
 });
+
+// An in-flight notice used to disable later watches on both paths. On New
+// it could also turn up in the next conversation's first request.
+for (const action of ["Reload", "New"] as const) {
+  test(`a watcher keeps the in-flight reply only on Reload and can watch again after ${action}`, { timeout: 25_000 }, async context => {
+    const { client, target, peer, model, paused, release, watchPeer } = await reloadWithMail(context, "sync");
+    const send = target.deliverObservation.bind(target);
+    let inTransit = false;
+    target.deliverObservation = notice => {
+      const sent = send(notice);
+      inTransit = true;
+      return sent;
+    };
+    let next = 0;
+    for (const index of [0, 1]) {
+      await client.prompt(peer.id, "Check " + index);
+      const answering = await model.request(next++);
+      const watch = await watchPeer();
+      assert.ok(watch.type === "watch" && watch.status === "watching");
+      if (index === 0) {
+        const replacing = action === "Reload" ? client.reloadSession(target.id) : client.newSession(target.id);
+        await paused();
+        answering.text("WATCHED_0");
+        await waitFor(() => inTransit, "Watch notification was not sent");
+        await release();
+        await replacing;
+        if (action === "New") continue;
+      } else answering.text("WATCHED_1");
+      const notice = await model.request(next++);
+      assert.ok(JSON.stringify(notice.body.messages?.at(-1)).includes("WATCHED_" + index));
+      if (action === "New") assert.doesNotMatch(JSON.stringify(notice.body.messages), /WATCHED_0/u);
+      notice.text("Received " + index);
+    }
+  });
+}
 
 // Review: after the old extensions were torn down, an invalid package list left a dead Work
 // listed as active. Marking it unavailable alone still leaked the Worker on Host shutdown.

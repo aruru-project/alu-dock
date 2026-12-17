@@ -512,7 +512,7 @@ export class DockToolsBridge {
     if (index >= 0) this.inbox.splice(index, 1);
   }
 
-  private withdrawWatchNotices(): void {
+  withdrawWatchNotices(): void {
     for (const item of [...this.inbox]) if (item.kind === "watch") this.withdrawWatchNotice(item.notification.watchId);
   }
 

@@ -1284,6 +1284,8 @@ export class PiAgentAdapter {
     this.rebindEntered = false;
     this.replacementInvalidated = false;
     this.replacementRunning = true;
+    const bridge = this.options.dockToolsBridge;
+    const release = bridge?.holdDelivery();
     try {
       if (constructionCwd !== undefined) {
         this.options.setProcessCwd?.(constructionCwd);
@@ -1299,6 +1301,9 @@ export class PiAgentAdapter {
       }
       if (!this.rebindEntered || !this.staged) throw new Error("Runtime replacement completed without exactly one rebind");
       await this.options.commitReplacement?.({ operationId, kind, previousSessionFile, sessionFile: this.staged.session.sessionFile });
+      // An already-fired notice belongs to the old inbox. A cancelled switch
+      // keeps it; registrations that have not fired still belong to the Work.
+      bridge?.withdrawWatchNotices();
       await this.promoteStaged(operationId, kind, previousSessionFile);
       return result;
     } catch (error) {
@@ -1315,6 +1320,7 @@ export class PiAgentAdapter {
       throw error;
     } finally {
       this.replacementRunning = false;
+      release?.();
     }
   }
 

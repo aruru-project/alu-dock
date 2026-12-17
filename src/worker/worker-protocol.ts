@@ -133,12 +133,17 @@ export type WorkerEnvelope =
   | ({ kind: "preflight"; callId: string } & AgentCommandPreflightResult)
   | { kind: "fatal"; error: WorkerErrorDto };
 
-/** The Host and Worker can see a session replacement at different times. These
- * calls belong to the Work itself; neither carries input into the new conversation. */
-export function isWorkScopedCall(envelope: WorkerEnvelope): boolean {
-  if (envelope.kind === "agent_request") return survivesSessionReplacement(envelope.request);
-  return envelope.kind === "agent_control" && (envelope.control.type === "child_address_changed"
-    || (envelope.control.type === "child_receipts_checked" && envelope.control.retired === true));
+/** Both ends use the same boundary even if only one has seen the replacement.
+ * Mail and completed watches can follow a Reload, never a change of conversation.
+ * Only Work-wide commands and child bookkeeping can cross that second boundary. */
+export function workerCallScope(envelope: WorkerEnvelope): "work" | "conversation" | "generation" {
+  if (envelope.kind === "agent_request" && survivesSessionReplacement(envelope.request)) return "work";
+  if (envelope.kind === "agent_control") {
+    const { control } = envelope;
+    if (control.type === "work_message" || control.type === "observation_delivery") return "conversation";
+    if (control.type === "child_address_changed" || (control.type === "child_receipts_checked" && control.retired === true)) return "work";
+  }
+  return "generation";
 }
 
 export type IpcSend = (message: WorkerFrame, callback: (error: Error | null) => void) => boolean;

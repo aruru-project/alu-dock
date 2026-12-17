@@ -13,7 +13,7 @@ import { piWorkerLaunch, type PiWorkerInitOptions } from "../pi/pi-worker-launch
 import { WorkerProcess, type WorkerProcessTimeouts } from "./worker-process.js";
 import { captureWorkspaceShellEnvironment } from "../platform/workspace-shell-environment.js";
 import {
-  ORDINARY_REVERSE_WORKER_CAPABILITIES, OrderedWorkerSender, WorkerFrameReceiver, decodeWorkerError, encodeWorkerError, isSameSessionReload, isWorkScopedCall, validateAgentWorkerResult,
+  ORDINARY_REVERSE_WORKER_CAPABILITIES, OrderedWorkerSender, WorkerFrameReceiver, decodeWorkerError, encodeWorkerError, isSameSessionReload, workerCallScope, validateAgentWorkerResult,
   type DockCapability, type ReverseWorkerCapability, type UiCapability, type WorkerEnvelope, type WorkerIdentity,
 } from "./worker-protocol.js";
 
@@ -27,7 +27,7 @@ interface PendingCall {
   preflight?: (result: AgentCommandPreflightResult) => void;
   accepted: boolean;
   generation: number;
-  survivesSessionReplacement: boolean;
+  scope: ReturnType<typeof workerCallScope>;
 }
 
 export interface CreateAgentWorkerConnectionOptions {
@@ -204,7 +204,7 @@ export class AgentWorkerConnection implements AgentWorkerConnectionPort {
         }
       }, timeoutMs);
       this.pending.set(callId, { label, resolve, reject, timer, preflight, accepted: false, generation: this.expectedGeneration,
-        survivesSessionReplacement: isWorkScopedCall(envelope) });
+        scope: workerCallScope(envelope) });
       void this.sender.sendEnvelope({ ...envelope, callId } as WorkerEnvelope).catch((error) => {
         // A genuine send failure is still a transport failure, even if this query already timed out.
         if (query || this.pending.has(callId)) this.failTransport(error);
@@ -434,14 +434,20 @@ export class AgentWorkerConnection implements AgentWorkerConnectionPort {
   }
   private cancelGenerationCalls(generation: number, reload: boolean): void {
     for (const [callId, pending] of this.pending) {
-      if (pending.generation !== generation || pending.survivesSessionReplacement || isReplacementRequest(pending.label)) continue;
+      if (pending.generation !== generation || pending.scope === "work" || isReplacementRequest(pending.label)) continue;
       // The original delivery can still be on the wire. Keep its one acknowledgement,
       // but a subsequent switch to a different conversation must still retire it.
-      if (reload && pending.label === "agent.work_message") {
+      if (reload && pending.scope === "conversation") {
         pending.generation = this.expectedGeneration;
         continue;
       }
       this.pending.delete(callId); if (pending.timer) clearTimeout(pending.timer);
+      // A one-way notice for the old inbox is now withdrawn, not a broken
+      // connection. Do not queue it for a later conversation or detach the sink.
+      if (pending.label === "agent.observation_delivery") {
+        pending.resolve(null);
+        continue;
+      }
       pending.reject(pending.accepted
         ? new AgentMutationEffectUnknownError(`Runtime generation changed after accepting ${pending.label}`)
         : new AgentUnavailableBeforeEffectError("Runtime generation was replaced"));
