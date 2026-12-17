@@ -282,7 +282,10 @@ const thinkingPanel = ref<HTMLElement | null>(null)
 watch([filteredModels, filteredTools, filteredSettings], () => { optionCursor.value = 0 })
 watch(optionCursor, async () => {
   await nextTick()
-  document.getElementById(`cc-opt-${optionCursor.value}`)?.scrollIntoView({ block: 'nearest' })
+  const option = document.getElementById(`cc-opt-${optionCursor.value}`)
+  // Thinking has no search input. Keep the focused button and the arrow selection together.
+  if (thinkingPanel.value?.contains(document.activeElement)) option?.focus({ preventScroll: true })
+  option?.scrollIntoView({ block: 'nearest' })
 })
 
 const systemFromStatus = ref(false)
@@ -811,7 +814,7 @@ function isCurrentModel(model: ModelInfo) {
       <p v-if="thinkingOverridden" class="alu-dialog-status">主对话使用持续模式。{{ residentAssistant ? '关闭后使用以下思考档位。' : '以下档位用于内置压缩，关闭持续模式后也用于普通对话。' }}</p>
       <p v-if="work.compacting" class="alu-dialog-status">上下文正在压缩。更改 Model 或 Thinking 仅用于后续调用，不会取消或重跑本次压缩。</p>
       <p v-if="loading.has(section)" class="alu-dialog-pending" role="status">正在读取思考档位…</p>
-      <button v-for="(level, index) in models?.availableThinkingLevels ?? []" :key="level" :id="`cc-opt-${index}`" class="ui-dialog-option" :class="{ 'is-current': work.executor.thinkingLevel === level, 'is-cursor': optionCursor === index }" :disabled="!!pending" @click="chooseThinking(level)">
+      <button v-for="(level, index) in models?.availableThinkingLevels ?? []" :key="level" :id="`cc-opt-${index}`" class="ui-dialog-option" :class="{ 'is-current': work.executor.thinkingLevel === level, 'is-cursor': optionCursor === index }" :disabled="!!pending" @focus="optionCursor = index" @keydown.enter.stop @click="chooseThinking(level)">
         <span class="ui-dialog-option-marker">{{ work.executor.thinkingLevel === level ? '●' : '•' }}</span>
         <span class="ui-dialog-option-content"><span class="ui-dialog-option-top">
           <span class="ui-dialog-option-label">{{ level }}</span>
