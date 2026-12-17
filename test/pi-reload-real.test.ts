@@ -173,6 +173,9 @@ test("an extension can retry Reload after a busy reply; a missing system then re
   await writeFile(system, "Answer directly.");
   await client.reopen(work.id, "reopen");
   assert.match(JSON.stringify((await client.history(work.id)).entries), /BEFORE_EXTENSION_RELOAD/u);
+  const reported = receiver.eventsSince().events.filter(event =>
+    (event.type === "instance.runtime_error" || event.type === "instance.error") && event.data.operationId === "broken");
+  assert.deepEqual(reported.map(event => event.type), ["instance.runtime_error"]);
 });
 
 test("package-managed Pi extensions remain loaded across new and reload", { timeout: 15_000 }, async (context) => {

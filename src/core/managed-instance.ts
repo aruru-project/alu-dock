@@ -1850,6 +1850,9 @@ export class ManagedInstance {
       }
       await this.enqueueTransition(async () => {
         this.discardAcceptedPrompt(commandId);
+        // The terminal event already explains how to restore the conversation. A
+        // late command response from that failed Worker cannot improve that advice.
+        if (this.state.lifecycle === "runtime_error") return;
         this.appendEvent("instance.error", { operationId: commandId, source: "command_background", error: messageText });
       });
       // Pi emits agent_settled from _runAgentPrompt.finally before the
