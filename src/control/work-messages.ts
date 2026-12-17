@@ -97,18 +97,17 @@ export class WorkMessages {
   }
 
   isChildId(id: string, selector: string): boolean {
-    return id === selector || this.mainIdentities.get(id)?.child === selector;
+    return id === selector || this.mainId(id) === selector;
   }
 
   /** The source's own child Work that `target` names, by ID, Main's ID, key, name or ID prefix. */
   ownChild(source: InstanceSnapshot, target: string): InstanceSnapshot | "ambiguous" | undefined {
     const children = this.port.children(source.id);
-    const mainId = (child: InstanceSnapshot) => this.mainIdentities.get(child.id)?.child;
     const exact = children.find((child) => this.isChildId(child.id, target));
     if (exact || isDockWorkId(target)) return exact;
     const keyed = children.find((child) => child.key === target);
     if (keyed) return keyed;
-    const matches = children.filter((child) => child.name === target || child.id.startsWith(target) || mainId(child)?.startsWith(target) === true);
+    const matches = children.filter((child) => child.name === target || child.id.startsWith(target) || this.mainId(child.id)?.startsWith(target) === true);
     return matches.length > 1 ? "ambiguous" : matches[0];
   }
 
@@ -260,9 +259,15 @@ export class WorkMessages {
     this.mainIdentities.set(childId, identity); // forgotten with the catalog record, never while still reachable
   }
 
+  mainId(id: string): string | undefined { return this.mainIdentities.get(id)?.child; }
+
   /** A child Work's status as its parent knows it, under the IDs Main gave them. */
   forParent(child: InstanceSnapshot, status = observationStatus(child)): ObservedInstanceStatus {
-    const main = this.mainIdentities.get(child.id);
+    return this.addressedToParent(child.id, status);
+  }
+
+  addressedToParent(id: string, status: ObservedInstanceStatus): ObservedInstanceStatus {
+    const main = this.mainIdentities.get(id);
     return main === undefined ? status : { ...status, id: main.child, ...(main.parent === undefined ? {} : { parentId: main.parent }) };
   }
 
@@ -284,7 +289,7 @@ export class WorkMessages {
   }
 
   private childSender(child: InstanceSnapshot): WorkMessageSender {
-    return { relation: "child", id: this.mainIdentities.get(child.id)?.child ?? child.id, name: child.displayName };
+    return { relation: "child", id: this.mainId(child.id) ?? child.id, name: child.displayName };
   }
 
   /**

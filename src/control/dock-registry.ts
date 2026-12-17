@@ -36,6 +36,7 @@ import { isNativeAbsoluteLocalPath, isPortableAbsoluteLocalPath, MISSING_WORKING
 import type { JsonObject } from "../core/json-value.js";
 import { cloneWorkerConfig } from "../core/worker-config.js";
 import { InstanceBusyError, InstanceNotActiveError, type InstanceLifecycle, type ManagedInstance, type InstanceSnapshot, type StopReceipt } from "../core/managed-instance.js";
+import { helperAddress } from "./machine-route-identity.js";
 import { catalogBranches } from "./catalog-family.js";
 import { CatalogTransactionCoordinator, type CatalogFault, type CatalogHealth } from "./catalog-transactions.js";
 import type { CreateInstanceMutation } from "./instance-manager.js";
@@ -319,7 +320,11 @@ export class DockRegistry implements LocalDockToolsHostPort {
     if (!port || !instance || !this.mainParented.has(instance)) return undefined;
     // Main tells the child Work if she is gone or her Machine is offline.
     const parentId = child.parentId;
-    return { id: parentId, deliverWorkMessage: (message) => port.deliver(parentId, message) };
+    // The private upstream envelope identifies this Work by its local ID.
+    // Main checks the original grant before applying the public sender address.
+    return { id: parentId, deliverWorkMessage: (message) => port.deliver(parentId, {
+      ...message, from: { ...message.from, id: child.id },
+    }) };
   }
 
   private readonly trustPreflight: CreateTrustPreflight | undefined;
@@ -488,6 +493,9 @@ export class DockRegistry implements LocalDockToolsHostPort {
       await instance.disposeUnpublished();
       throw new Error("The parent Work was interrupted before its child could start. Send the parent a message to continue.");
     }
+    const lead = parent && this.mainParented.has(parent) ? this.workMessages.mainId(parent.id) : undefined;
+    const helper = lead && { child: helperAddress(lead, id, input.operationId), parent: lead };
+    if (helper) instance.restoreChildState({ mainIdentity: helper });
     if (start) start.publishing = true;
     this.bindInstanceCatalog(instance);
     try {
@@ -507,6 +515,7 @@ export class DockRegistry implements LocalDockToolsHostPort {
     this.instances.set(id, instance);
     if (child !== undefined) this.childGrants.set(instance, child);
     if (mainParented) this.mainParented.add(instance);
+    if (helper) this.workMessages.rememberMainIdentity(id, helper);
     this.trackInstanceForObservation(instance);
     if (child !== undefined) this.workMessages.childStarted(id);
     if (!parentActive()) {
@@ -1060,7 +1069,18 @@ export class DockRegistry implements LocalDockToolsHostPort {
         this.workMessages.send(source, request, child === undefined ? undefined : await this.childForMessage(child, request.operationId)));
     }
     if (request.type === "list" || request.type === "inspect" || request.type === "watch" || request.type === "cancel") {
-      return this.observationService.observe(sourceInstanceId, request);
+      if (!this.mainParented.has(this.get(source.id))) return this.observationService.observe(sourceInstanceId, request);
+      // A remote lead observes its helpers locally. Use their public addresses
+      // in the tool results, but keep the reads scoped to the native child.
+      const child = request.type === "inspect" ? this.ownChild(source, request.target) : undefined;
+      const result = await this.observationService.observe(sourceInstanceId, request.type === "inspect" && child
+        ? { ...request, target: child.id } : request);
+      if (result.type === "list") {
+        result.result.instances = result.result.instances.map(item => this.workMessages.addressedToParent(item.id, item));
+      } else if (result.type === "inspect" && child) {
+        result.result.status = this.workMessages.forParent(child, result.result.status);
+      }
+      return result;
     }
     if (request.type === "machines") throw new Error("Machine discovery requires this work to be connected to Main.");
     if (request.type === "deliver") {

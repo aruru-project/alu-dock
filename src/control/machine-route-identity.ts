@@ -1,5 +1,21 @@
+import { createHash } from "node:crypto";
 import type { InstanceSnapshot } from "../core/managed-instance.js";
 import type { ControlRequest } from "./protocol.js";
+
+/**
+ * A remote lead can open and hear back from a helper before its next inventory,
+ * even offline. Main gives that lead its own unique namespace at assignment.
+ * Both sides use the same first address (UUIDv8), so the original sender is
+ * recorded in the conversation itself, not reconstructed from a live list.
+ * Only Main's published routes authorize access; retired IDs stay retired.
+ */
+export function helperAddress(lead: string, nativeId: string, creation: string): string {
+  const digest = createHash("sha256").update(JSON.stringify(["dock-helper", lead, nativeId, creation])).digest();
+  digest[6] = (digest[6]! & 0x0f) | 0x80;
+  digest[8] = (digest[8]! & 0x3f) | 0x80;
+  const id = digest.toString("hex", 0, 16);
+  return `${id.slice(0, 8)}-${id.slice(8, 12)}-${id.slice(12, 16)}-${id.slice(16, 20)}-${id.slice(20)}`;
+}
 
 export interface MachineRouteIdentity {
   hostId: string;

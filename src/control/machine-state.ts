@@ -88,6 +88,26 @@ interface MachineRouteFile {
   retiredRoutes: MachineRouteRetirement[];
 }
 
+/**
+ * Local helpers can disappear with an inventory, or Main can stop one offline.
+ * While its lead is still known, remember that the first address has been used.
+ * Generation zero retires only the address: every real generation (>= 1) is
+ * still eligible for a fresh ID. An online Stop records its stronger fence.
+ */
+function retireHelperAddresses(previous: readonly MachineRouteRecord[], next: Pick<MachineRouteFile, "routes" | "retiredRoutes">): void {
+  const leads = new Set(next.routes.filter(route => route.assistantParentCreation).map(route => route.mainInstanceId));
+  if (!leads.size) {
+    next.retiredRoutes = next.retiredRoutes.filter(item => item.runtimeGeneration > 0);
+    return;
+  }
+  const known = new Set([...next.routes, ...next.retiredRoutes].map(item => item.nativeInstanceId));
+  for (const { snapshot, nativeInstanceId } of previous) {
+    if (snapshot.parentId && leads.has(snapshot.parentId) && !known.has(nativeInstanceId)) {
+      next.retiredRoutes.push({ nativeInstanceId, runtimeGeneration: 0 });
+    }
+  }
+}
+
 export interface SubHostUpstreamRecord {
   schemaVersion: 1;
   machineId: string;
@@ -262,6 +282,7 @@ export class MainMachineState {
       const candidate = this.trustedRecord(main.machines[machineIndex] as TrustedSubHostIndexRecord);
       const usedMainInstanceIds = new Set([...this.routeValues.values()].flatMap((routes) => routes.routes.map((route) => route.mainInstanceId)));
       update(candidate, { usedMainInstanceIds });
+      retireHelperAddresses(this.routeValues.get(machineId)?.routes ?? [], candidate);
       const parsed = parseTrustedMachine(candidate);
       if (parsed.id !== machineId) throw new Error("A SubHost machine ID cannot be changed");
       const routeFile = parseMachineRouteFile({ schemaVersion: 1, machineId, routes: parsed.routes, retiredRoutes: parsed.retiredRoutes }, machineId);
@@ -328,6 +349,7 @@ export class MainMachineState {
       const current = this.routeValues.get(machineId) ?? { schemaVersion: 1 as const, machineId, routes: [], retiredRoutes: [] };
       const candidate = structuredClone(current);
       const result = work(candidate);
+      retireHelperAddresses(current.routes, candidate);
       const parsed = parseMachineRouteFile(candidate, machineId);
       assertMainRouteIdsAvailable(this.routeValues, machineId, parsed.routes);
       await writeJson(this.routePath(machineId), parsed);

@@ -27,7 +27,7 @@ import { encodeJsonLine, JsonLineDecoder } from "./json-lines.js";
 import { boundedInstanceListPage } from "./instance-list-page.js";
 import { MainMachineState, reportedRoute, SubHostMachineState, type MachineRouteRecord, type SubHostUpstreamRecord, type TrustedSubHostRecord } from "./machine-state.js";
 import { MachineSettingsState, machineListenerConfiguration, sameMachineListenerConfiguration, type MachineListenerConfiguration, type MachineSettings } from "./machine-settings-state.js";
-import { dockResultForMain, recordForMainHost, requestForNativeHost, snapshotForMain, type MachineRouteIdentity } from "./machine-route-identity.js";
+import { dockResultForMain, helperAddress, recordForMainHost, requestForNativeHost, snapshotForMain, type MachineRouteIdentity } from "./machine-route-identity.js";
 import { type RemoteEndpointDecision, type RemoteInstanceDirectory, type RemoteProtocolEndpoint, type RoutedProtocolProxy } from "./instance-manager.js";
 import { MAX_DOCK_TRANSFER_BYTES, MAX_RESPONSE_TRANSFER_CHUNK_BYTES, MAX_RESPONSE_TRANSFER_CHUNKS } from "../core/transport-bounds.js";
 import { MAX_DURABLE_CATALOG_BYTES } from "./durable-catalog-store.js";
@@ -547,13 +547,12 @@ export class MainMachineController implements RemoteInstanceDirectory {
       const { from } = input.message;
       // Peers address one another by Main's IDs. A child and its local parent use their own
       // Host directly; the parent also knows the child's Main ID from spawn.
-      const parent = from.relation === "parent" ? this.instanceBindings.get(from.id) : undefined;
+      if (from.relation !== "parent") return { kind: "machine_work_message", requestId, delivery };
+      const parent = this.instanceBindings.get(from.id);
       if (parent?.machineId === binding.machineId) {
         delivery.message = { ...input.message, from: { ...from, id: parent.route.nativeInstanceId } };
-        return { kind: "machine_work_message", requestId, delivery, mainIdentity: { child: input.instanceId, parent: from.id } };
-      }
-      if (from.relation === "parent") this.requireAssistantChild(input.instanceId, from.id);
-      return { kind: "machine_work_message", requestId, delivery };
+      } else this.requireAssistantChild(input.instanceId, from.id);
+      return { kind: "machine_work_message", requestId, delivery, mainIdentity: { child: input.instanceId, parent: from.id } };
     });
     const expected = input.message.from.relation === "parent" ? "child" : "peer";
     if (result.type !== "work_message" || result.to !== expected || result.target.id !== input.instanceId
@@ -614,7 +613,7 @@ export class MainMachineController implements RemoteInstanceDirectory {
       });
     });
     if (record.kind === "machine_child_action" && record.request.type === "stop" && result.type === "stop"
-      && result.instance.lifecycle === "stopped" && result.instance.id === binding.route.nativeInstanceId) {
+      && result.instance.lifecycle === "stopped" && (result.instance.id === binding.route.nativeInstanceId || result.instance.id === instanceId)) {
       // The child can stop before ever appearing in an inventory. Retire its grant with its route.
       const removed = await this.retireOnlineRoute(connection, binding.route.nativeInstanceId, result.instance.runtimeGeneration);
       if (removed) for (const listener of this.disconnectListeners) listener([removed.mainInstanceId]);
@@ -1593,7 +1592,14 @@ export class MainMachineController implements RemoteInstanceDirectory {
       // Allocate the complete identity set first: offline inventories may list a child before its parent.
       const parentIds = new Map<string, string>();
       for (const snapshot of admitted) {
-        const mainInstanceId = byNative.get(snapshot.id)?.mainInstanceId ?? uniqueMainInstanceId(usedMainIds);
+        let mainInstanceId = byNative.get(snapshot.id)?.mainInstanceId;
+        if (!mainInstanceId) {
+          const lead = snapshot.parentId && byNative.get(snapshot.parentId);
+          const helper = lead && lead.assistantParentCreation && !retiredByNative.has(snapshot.id)
+            && reportedByNative.get(lead.nativeInstanceId)?.creationOperationId === lead.snapshot.creationOperationId
+            ? helperAddress(lead.mainInstanceId, snapshot.id, snapshot.creationOperationId) : undefined;
+          mainInstanceId = helper && !usedMainIds.has(helper) ? helper : uniqueMainInstanceId(usedMainIds);
+        }
         usedMainIds.add(mainInstanceId);
         parentIds.set(snapshot.id, mainInstanceId);
       }

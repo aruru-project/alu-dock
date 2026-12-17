@@ -556,9 +556,42 @@ test("the resident assistant's child Work runs on a SubHost, reports to her thro
   // When she stops, her child Work on the other Machine stops with her.
   const again = await spawnThere(assistant.id, "second-lead", "Second lead");
   assert.ok(again.type === "spawn" && again.taskStatus === "accepted");
-  await leadProvider.request(4);
+  const secondLead = await leadProvider.request(4);
   const secondPid = workerOf(assistant.id);
   assert.ok(secondPid !== undefined && secondPid !== leadPid);
+
+  // A helper is born on the other Machine, without a round trip to Main.
+  // Its address in the report used to change as soon as it left the list.
+  const parentId = again.instance.id;
+  secondLead.tools({ id: "delegate", name: "dock_spawn", arguments: { name: "Helper", task: "Check it.", allowedTools: [] } });
+  const both = await Promise.all([leadProvider.request(5), leadProvider.request(6)]);
+  const helper = both.find(request => !request.toolNames.includes("dock_spawn"))!;
+  const parent = both.find(request => request !== helper)!;
+  const findHelper = async () => (await client.list()).find(work => work.parentId === parentId);
+  await eventually(async () => !!await findHelper(), "The helper did not appear on Main");
+  const original = (await findHelper())!.id;
+  assert.ok(JSON.stringify(helper.body.messages?.at(-1)).includes(parentId));
+  assert.ok(JSON.stringify(parent.body.messages?.at(-1)).includes(original));
+  helper.tools({ id: "checked", name: "dock_send", arguments: { message: "HELPER_REPORT", done: true } });
+  await eventually(async () => (await client.status(original)).execution === "idle", "The helper did not finish");
+  parent.text("Waiting for the check.");
+  const answered = await leadProvider.request(7);
+  assert.ok(JSON.stringify(answered.body.messages?.at(-1)).includes(original));
+  const savedSender = async () => (await client.conversationHistory(parentId)).entries
+    .find(item => item.entry.workMessage?.from.relation === "child")?.entry.workMessage?.from.id;
+  assert.equal(await savedSender(), original);
+
+  // An offline Stop only retires Main's address. The same remote Worker can
+  // appear again, but never under the address on yesterday's report.
+  await listenerSettings.writeMainConnections({ enabled: false, port });
+  await eventually(async () => !(await controller.machines()).some(m => m.kind === "subhost" && m.available), "Machine stayed online");
+  await client.stop(original);
+  await listenerSettings.writeMainConnections({ enabled: true, port });
+  await eventually(async () => (await controller.machines()).some(m => m.kind === "subhost" && m.available), "Machine did not return");
+  const returned = await findHelper();
+  assert.ok(returned && returned.id !== original);
+  await client.stop(returned.id);
+  assert.equal(await savedSender(), original);
   await mainRegistry.stop(assistant.id, "assistant-stop");
   await waitFor(() => exited(secondPid), "Her child Work on the SubHost outlived her");
   await waitFor(async () => !(await client.list()).some((work) => work.id === again.instance.id), "Her stopped child Work stayed in Main's list");
