@@ -9,6 +9,52 @@ import { DOCK_TOOLS_STATUS_KEY } from "../src/worker/dock-tools-client.js";
 import { startNativeTeam, trustOnce } from "./support/native-team.js";
 import { waitFor } from "./support/plan-goal-provider.js";
 
+// Review: a peer woke her while an extension was loading. The request included the retired
+// tool, and Reload reported her idle while the model was still answering.
+test("a peer's message during assistant Reload gets one reply with the new tools, and its watch waits for that reply", { timeout: 45_000 }, async context => {
+  const team = await startNativeTeam(context, ["resident", "peer"], { prefix: "alu-assistant-reload-mail-", assistant: true, mainDockTools: true, modelService: true });
+  const { resident, peer } = team.providers;
+  const module = join(team.root, "extension.mjs");
+  await writeFile(module, `export default async ({ config, confirm }) => {
+    if (config.confirm) await confirm("Load new tool?", "Finish loading the extension.", new AbortController().signal);
+    return { tools: [{ name: config.name, description: "Read the local report", parameters: { type: "object" },
+      execute: async () => ({ content: [{ type: "text", text: "REPORT_FROM_" + config.name }] }) }] };
+  }`);
+  const configure = (name: string, confirm: boolean) => writeFile(join(team.cwd, "extensions.json"),
+    JSON.stringify([{ id: "report", module, enabled: true, config: { name, confirm } }]));
+  await configure("previous_tool", false);
+  const client = await team.startHost();
+  const assistant = await team.assistantWork();
+  const sender = await trustOnce(trust => client.create(team.cwd, "Sender", "sender", trust, undefined, { model: { provider: "peer", id: "fixture" } }));
+  await configure("current_tool", true);
+  const reload = client.reloadSession(assistant.id);
+  void reload.catch(() => {}); // Cleanup can close the connection before a failed test answers the question.
+  await waitFor(async () => (await client.status(assistant.id)).activeInteraction?.method === "confirm", "Extension did not ask for confirmation");
+  const confirmation = (await client.status(assistant.id)).activeInteraction!;
+  await client.prompt(sender.id, "Ask for a report.");
+  (await peer.request(0)).tools({ id: "ask", name: "dock_send", arguments: { target: assistant.id, message: "DURING_RELOAD" } });
+  (await peer.request(1)).tools({ id: "watch", name: "dock_watch", arguments: { target: assistant.id } });
+  const watching = await peer.request(2);
+  const beforeConfirmation = resident.requests.length;
+  watching.text("Waiting.");
+  await client.respondInteraction(assistant.id, undefined, confirmation.id, { method: "confirm", confirmed: true });
+  await reload;
+  assert.equal(beforeConfirmation, 0, "She must not answer with tools that are being replaced");
+  assert.match(String(watching.body.messages?.at(-1)?.content), /Watching/u);
+  const request = await resident.request(0);
+  assert.deepEqual(JSON.stringify(request.body.messages).match(/DURING_RELOAD/gu), ["DURING_RELOAD"]);
+  assert.ok(request.toolNames.includes("current_tool") && !request.toolNames.includes("previous_tool"));
+  await waitFor(async () => (await client.status(assistant.id)).execution === "running", "Reload hid the reply in progress");
+  request.tools({ id: "report", name: "current_tool", arguments: {} });
+  const answer = await resident.request(1);
+  assert.match(JSON.stringify(answer.body.messages?.at(-1)), /REPORT_FROM_current_tool/u);
+  answer.text("REPLY_AFTER_RELOAD");
+  const finished = await peer.request(3);
+  assert.match(JSON.stringify(finished.body.messages?.at(-1)), /Dock watch completed[\s\S]*REPLY_AFTER_RELOAD/u);
+  finished.text("Received.");
+  assert.equal((await client.history(assistant.id)).entries.filter(entry => entry.workMessage).length, 1);
+});
+
 test("an oversized extension tool leaves the rest of the catalog available and explains the failed load", { timeout: 60_000 }, async context => {
   const team = await startNativeTeam(context, ["coordinator"], { prefix: "alu-assistant-tool-bounds-", assistant: true });
   const module = join(team.root, "oversized.mjs");

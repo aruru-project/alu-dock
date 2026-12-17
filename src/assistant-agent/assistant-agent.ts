@@ -12,6 +12,7 @@ import {
   AgentCompactionKnownFailureError,
   AgentInvalidDeliveryModeError,
   AgentQueueRejectedBeforeEffectError,
+  AgentReloadBusyError,
   THINKING_LEVELS,
   type AgentCleanupResult,
   type AgentCommandPreflightResult,
@@ -165,6 +166,8 @@ class AssistantAgent implements WorkerAgent {
   private readonly reminders: Reminders;
   private readonly savedState = new Map<string, string>();
   private manualCompacting = false;
+  /** The messages themselves are already in the conversation. Only their wake-up waits. */
+  private reloading?: { wokenBy?: string };
   /** What clients are shown of her conversation: from the hand-over record before the latest one on. */
   private readonly shown: RecentConversation;
   /** The last entry already counted in `metricsValue`. */
@@ -302,6 +305,7 @@ class AssistantAgent implements WorkerAgent {
       ...(sessionFile === undefined ? {} : { sessionFile }),
       ...(durable ? { durableSessionFile: sessionFile } : {}),
       isStreaming: this.engine.isStreaming,
+      ...(this.reloading?.wokenBy && this.model && !this.disposed ? { hasPendingMail: true } : {}),
       isCompacting: this.manualCompacting,
       modelState: this.modelState(),
       metrics: this.metrics(),
@@ -380,12 +384,31 @@ class AssistantAgent implements WorkerAgent {
    * anew before her next reply: how what the owner just changed reaches a conversation that never
    * starts over.
    */
-  private async reload(operationId: string): Promise<{ cancelled: boolean }> {
-    if (this.engine.isStreaming) {
-      this.tell("她正在回复，等这一轮结束再 Reload。");
-      return { cancelled: true };
+  private async reload(operationId: string): Promise<{ cancelled: false }> {
+    if (this.engine.isStreaming || this.manualCompacting || this.reloading) throw new AgentReloadBusyError();
+    this.reloading = {};
+    let ready = false;
+    try {
+      await this.reloadResources(operationId);
+      ready = true;
+      return { cancelled: false };
+    } finally {
+      const { wokenBy } = this.reloading;
+      this.reloading = undefined;
+      if (wokenBy && !this.disposed) {
+        // Only start a reply after the new tools and the replacement event. Passing the
+        // mail again would duplicate the entries recorded while Reload was in progress.
+        if (ready && this.model) void this.engine.prompt([], wokenBy);
+        else {
+          void this.recorder.sync();
+          if (!ready) this.publish({ type: "dock_extension_error", error: "重新加载未完成，收到的消息已保留。请重新加载后继续对话。" });
+        }
+      }
     }
-    // Nothing of hers is on its way to Main when the Host starts counting from the reloaded conversation.
+  }
+
+  private async reloadResources(operationId: string): Promise<void> {
+    // Finish earlier writes before Main starts counting from the reloaded conversation.
     await this.recorder.sync();
     await this.models.refresh({ allowNetwork: false });
     const previous = this.model;
@@ -406,7 +429,6 @@ class AssistantAgent implements WorkerAgent {
     });
     this.showStatus();
     if (previous && !this.model) this.tell(MODEL_UNAVAILABLE, "warning", operationId);
-    return { cancelled: false };
   }
 
   /** Her owner's switch for collaboration. Reading files and attachments stays available. */
@@ -597,6 +619,14 @@ class AssistantAgent implements WorkerAgent {
    */
   private arrive(entry: { customType: string; content: string; display: boolean; details?: unknown }, wokenBy: string, delivery?: "steer" | "followUp"): void {
     const message = customMessage(entry.customType, entry.content, entry.display, entry.details);
+    if (this.reloading) {
+      // The first message event must already tell a watcher that the reply is pending.
+      const previous = this.reloading.wokenBy;
+      this.reloading.wokenBy ??= wokenBy;
+      try { this.engine.recordUnanswered(message); }
+      catch (error) { this.reloading.wokenBy = previous; throw error; }
+      return;
+    }
     this.engine.arrive(message, wokenBy, delivery);
   }
 
