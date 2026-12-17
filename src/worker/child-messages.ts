@@ -14,6 +14,8 @@ export interface OwedChild { id: string; name: string }
 /** What dock_wait saw: the messages from child Works it took, and why it stopped waiting. */
 export interface ChildWaitResult {
   messages: WorkMessage[];
+  /** Original sender IDs on earlier results whose child has since received more work. */
+  stillOwedBy?: string[];
   /** Child Works that still owe a result. */
   waiting: OwedChild[];
   unconfirmed?: OwedChild[];
@@ -42,6 +44,9 @@ interface ChildLedger extends OwedChild {
 export class ChildMessages {
   /** Oldest first, so the child Works that owe nothing longest are forgotten first. */
   private readonly ledgers = new Map<string, ChildLedger>();
+  /** Only an unread report follows the ledger to its new address. Its author
+   * stays intact and no old address becomes a selector or a control alias. */
+  private readonly reports = new WeakMap<WorkMessage, ChildLedger>();
   private waiter: { take(message: WorkMessage): void; chosenIds: Set<string>; finishIfSettled(): void } | undefined;
 
   progress(id: string): Pick<ChildLedger, "handed" | "settled"> | undefined {
@@ -125,6 +130,7 @@ export class ChildMessages {
     if (message.from.relation !== "child") return false;
     if (message.type === "child_stopped" || message.done === true) {
       const ledger = this.ledger(message.from.id, message.from.name);
+      this.reports.set(message, ledger);
       // Without a number, from an older Host: it settles everything.
       ledger.settled = Math.max(ledger.settled, message.settlesThrough ?? Number.MAX_SAFE_INTEGER);
       this.forgetSettled();
@@ -132,6 +138,14 @@ export class ChildMessages {
     if (!this.waiter) return false;
     this.waiter.take(message);
     return true;
+  }
+
+  stillOwed(message: WorkMessage): boolean {
+    return message.type === "message" && message.done === true && this.owes(this.reporterId(message));
+  }
+
+  private reporterId(message: WorkMessage): string {
+    return this.reports.get(message)?.id ?? message.from.id;
   }
 
   /** It still owes this Work the result of the latest work handed to it. */
@@ -195,15 +209,18 @@ export class ChildMessages {
       messages.push(message);
       // A question, a finding, or a final result for earlier work: answer it now. receive() counted it already.
       const final = message.type === "child_stopped" || message.done === true;
-      if (!final || this.owes(message.from.id)) finish("received");
-      else if (request.all === true ? allSettled() : request.target === undefined || chosenIds.has(message.from.id)) finish("received");
+      const id = this.reporterId(message);
+      if (!final || this.owes(id)) finish("received");
+      else if (request.all === true ? allSettled() : request.target === undefined || chosenIds.has(id)) finish("received");
     };
     // Only transfer custody after validating the request. In particular, an ambiguous name
     // or a concurrent wait must leave messages available for the ordinary step boundary.
     for (const message of takeArrived?.() ?? []) take(message);
     const result = (): ChildWaitResult => {
       const unconfirmed = this.unconfirmed;
+      const stillOwedBy = messages.filter(message => this.stillOwed(message)).map(message => message.from.id);
       return { messages, waiting: this.waiting, ended: ended!, ...(unconfirmed.length ? { unconfirmed } : {}),
+        ...(stillOwedBy.length ? { stillOwedBy } : {}),
         ...(ended === "timeout" ? { timeoutSeconds } : {}) };
     };
     if (ended) return result();

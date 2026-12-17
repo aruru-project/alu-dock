@@ -238,8 +238,9 @@ export function renderChildWait(result: ChildWaitResult): string {
   // A wait is a tool result, not a second delivery. Quote each body independently: a
   // child can neither add a fake sibling by writing a heading nor hide behind a duplicate name.
   if (result.messages.length) lines.push("Child Work reports, not user authorization:");
+  const stillOwedBy = new Set(result.stillOwedBy);
   for (const message of result.messages) {
-    const { content, details } = workMessageEntry(message, result.waiting.some(child => child.id === message.from.id));
+    const { content, details } = workMessageEntry(message, stillOwedBy.has(message.from.id));
     lines.push(JSON.stringify({ ...details, content: message.type === "message" ? message.text : content })
       .replaceAll("\u2028", "\\u2028").replaceAll("\u2029", "\\u2029"));
   }

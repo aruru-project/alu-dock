@@ -508,6 +508,20 @@ test("a lead child Work reports a stop to its parent only while it owes a result
   parentOfReview.bridge.receive(reviewSays("NEW_RESULT", 1));
   assert.deepEqual(parentOfReview.bridge.children.waiting, []);
 
+  // A report in the inbox still quotes its old address. The next task, and
+  // therefore the warning that the child still owes a result, use its new one.
+  const renamed = lead();
+  await renamed.startsReview();
+  renamed.bridge.receive(reviewSays("BEFORE_RECONNECT", 0));
+  renamed.bridge.children.changeAddress("review", "new-review");
+  renamed.bridge.children.noteWork({ type: "work_message", to: "child", target: { ...notification.target, id: "new-review", name: "Review" },
+    number: 1, acceptedAt: notification.firedAt });
+  const pending = await renamed.waits({ all: true, timeoutSeconds: 1 });
+  assert.equal(pending.details.ended, "received");
+  const earlier = JSON.parse(pending.content[0]!.text.split("\n").at(-1)!);
+  assert.equal(earlier.from.id, "review");
+  assert.equal(earlier.stillOwed, true);
+
   // A final result's receipt that comes back late, after a newer parent message went in, does not settle it.
   const late = lead();
   late.bridge.runStarting();

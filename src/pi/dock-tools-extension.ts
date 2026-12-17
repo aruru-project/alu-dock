@@ -399,7 +399,7 @@ export class DockToolsBridge {
       const item = this.inbox[i]!;
       if (boundary === "request" && !dueAtNextStep(item)) { i++; continue; }
       const entry = item.kind === "work"
-        ? workMessageEntry(item.message, this.children.owes(item.message.from.id), this.receipts?.workId, this.receipts?.id(item.message))
+        ? workMessageEntry(item.message, this.children.stillOwed(item.message), this.receipts?.workId, this.receipts?.id(item.message))
         : watchNoticeEntry(item.notification);
       append(entry);
       this.inbox.splice(i, 1);
