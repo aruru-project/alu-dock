@@ -89,6 +89,9 @@ export class InstanceManager {
     }
   }
 
+  /** Only the owning Host can see a Worker preparing a reply ahead of its published state. */
+  localWorkerBusy(instanceId: string): boolean { return this.registry.localWorkerBusy(instanceId); }
+
   subscribeSnapshot(instanceId: string, listener: (snapshot: InstanceSnapshot) => void): (() => void) | undefined {
     const remoteSubscription = this.remote?.subscribeSnapshot(instanceId, listener);
     if (remoteSubscription) return remoteSubscription;

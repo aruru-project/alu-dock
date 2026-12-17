@@ -271,6 +271,7 @@ export class DockRegistry implements LocalDockToolsHostPort {
     this.observationService = new InstanceObservationService({
       listSnapshots: () => this.list(),
       getSnapshot: (instanceId) => this.getSnapshot(instanceId),
+      localWorkerBusy: (id) => this.localWorkerBusy(id),
       readLiveConversation: async (instanceId) => {
         const instance = this.instances.get(instanceId);
         if (!instance) return undefined;
@@ -1138,6 +1139,10 @@ export class DockRegistry implements LocalDockToolsHostPort {
     return child;
   }
 
+  localWorkerBusy(instanceId: string): boolean {
+    return this.instances.get(instanceId)?.workerBusy() === true;
+  }
+
   observationStatus(instanceId: string) {
     return observationStatus(this.getSnapshot(instanceId));
   }
@@ -1244,15 +1249,18 @@ export class DockRegistry implements LocalDockToolsHostPort {
     });
     const record = removed[0];
     if (!record) throw new InstanceNotFoundError(instanceId);
-    const ids = removed.map((item) => item.id);
-    this.notifyCatalogRemoval(ids);
-    await this.cleanupObservationForForgottenTargets(ids);
     const instance = catalogSnapshotFromRecord(record, this.hostEpoch);
     instance.lifecycle = "stopped";
     instance.reopenable = false;
     instance.updatedAt = new Date().toISOString();
     delete instance.interruption;
     delete instance.lastError;
+    // There is no Worker lifecycle event for an interrupted child. Settle its live parent's
+    // wait after the removal commits, before cleanup forgets the receipts and Main's IDs.
+    if (!record.childGrant?.mainParent) this.workMessages.interruptedChildStopped(instance);
+    const ids = removed.map((item) => item.id);
+    this.notifyCatalogRemoval(ids);
+    await this.cleanupObservationForForgottenTargets(ids);
     return { instance, receipt: { instanceId, operationId, alreadyStopped: false, stopped: true } };
   }
 

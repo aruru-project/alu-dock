@@ -40,6 +40,7 @@ interface ObservationLiveConversation {
 interface InstanceObservationQueryPort {
   listSnapshots(): InstanceSnapshot[];
   getSnapshot(instanceId: string): InstanceSnapshot;
+  localWorkerBusy(instanceId: string): boolean;
   readLiveConversation(instanceId: string): Promise<ObservationLiveConversation | undefined>;
   /**
    * The target's saved conversation, newest page first. Entries carry previews; one whose
@@ -350,10 +351,10 @@ export class InstanceObservationService {
       target: observationStatus(target),
       registeredAt: this.now(),
     };
-    const immediateReason = observationTerminalReason(target);
+    const immediateReason = observationTerminalReason(target, this.port);
     if (immediateReason) return { type: "watch", status: "completed", completion: await this.completion(receipt, immediateReason, receipt.target, finishedWithReply(target, immediateReason)) };
     const unsubscribe = this.port.subscribe(target.id, (snapshot) => {
-      const reason = observationTerminalReason(snapshot);
+      const reason = observationTerminalReason(snapshot, this.port);
       if (!reason) return;
       const captured = observationStatus(snapshot);
       const withReply = finishedWithReply(snapshot, reason);
@@ -366,7 +367,7 @@ export class InstanceObservationService {
     }
     this.watches.set(watchId, { receipt, sourceInstanceId, targetInstanceId: target.id, unsubscribe });
     const afterSubscribe = this.port.getSnapshot(target.id);
-    const racedReason = observationTerminalReason(afterSubscribe);
+    const racedReason = observationTerminalReason(afterSubscribe, this.port);
     if (!racedReason) return { type: "watch", status: "watching", receipt };
     const withReply = finishedWithReply(afterSubscribe, racedReason);
     const completion = await this.completeWatchLocked(watchId, racedReason, observationStatus(afterSubscribe), false, withReply);
@@ -391,19 +392,21 @@ export class InstanceObservationService {
 
   /** A Work that finished its turn hands its final reply along, so the watcher need not read it back. */
   private async completion(receipt: ObservationWatchReceipt, reason: ObservationTerminalReason, target: ObservedInstanceStatus, withReply: boolean): Promise<ObservationNotification> {
-    const reply = withReply ? await this.finalReply(receipt.target.id) : undefined;
+    const reply = withReply ? await this.finalReply(target) : undefined;
     return notification(receipt, reason, reply === undefined ? target : { ...target, reply }, this.now());
   }
 
-  private async finalReply(targetInstanceId: string): Promise<string | undefined> {
+  private async finalReply(target: ObservedInstanceStatus): Promise<string | undefined> {
     try {
-      // Saved messages only: text still being written belongs to a run that started since.
-      const saved = await this.port.readConversationHistory(targetInstanceId, undefined, HISTORY_SCAN_PAGE_ITEMS);
-      for (const item of [...(saved?.entries ?? [])].reverse()) {
-        const reply = (await this.readEntry(targetInstanceId, item, ["assistant"])).at(-1)?.text;
-        if (reply !== undefined) return shortenReply(reply, MAX_OBSERVATION_REPLY_CHARS);
-      }
-      return undefined;
+      const saved = await this.port.readConversationHistory(target.id, undefined, HISTORY_SCAN_PAGE_ITEMS);
+      if (!saved || saved.instance.runtimeGeneration !== target.runtimeGeneration
+        || saved.instance.executionChangedAt !== target.executionChangedAt || saved.instance.execution !== target.execution) return undefined;
+      // A turn ending in a tool result (notably dock_send) has no final text. Never search
+      // backwards for a substitute: even the parent's copied conversation can contain one.
+      const last = saved.entries.findLast(({ entry }) => isConversationMessage(entry, true));
+      if (last?.entry.source !== "assistant") return undefined;
+      const reply = (await this.readEntry(target.id, last, ["assistant"])).at(-1)?.text;
+      return reply === undefined ? undefined : shortenReply(reply, MAX_OBSERVATION_REPLY_CHARS);
     } catch {
       return undefined; // The completion still says it finished; dock_inspect can read the reply.
     }
@@ -558,12 +561,15 @@ function unavailableStatus(status: ObservedInstanceStatus, timestamp: string): O
   return { ...status, lifecycle: "stopped", execution: "unavailable", compacting: false, executionChangedAt: timestamp, runStartedAt: undefined };
 }
 
-function observationTerminalReason(snapshot: InstanceSnapshot): ObservationTerminalReason | undefined {
+function observationTerminalReason(snapshot: InstanceSnapshot, port: InstanceObservationQueryPort): ObservationTerminalReason | undefined {
   if (snapshot.lifecycle === "stopped") return "stopped";
   if (snapshot.lifecycle === "host_lost") return "host_lost";
   if (snapshot.lifecycle === "runtime_error") return "runtime_error";
-  if (snapshot.execution === "failed") return "execution_failed";
   if (snapshot.execution === "unavailable") return "execution_unavailable";
+  // Private mail does not enter the user Queue. A Worker can already be preparing a
+  // reply while its last committed execution is still idle (or a previous failure).
+  if (snapshot.execution === "running" || (snapshot.lifecycle === "active" && port.localWorkerBusy(snapshot.id))) return undefined;
+  if (snapshot.execution === "failed") return "execution_failed";
   // Queued input starts another run, so the Work is not done while any is waiting.
   if (snapshot.execution === "idle" && !snapshot.compacting && snapshot.pending.total === 0) return "idle";
   return undefined;

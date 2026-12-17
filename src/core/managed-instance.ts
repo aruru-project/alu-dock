@@ -577,6 +577,12 @@ export class ManagedInstance {
 
   private agentState() { return this.session.state(); }
 
+  /** A private delivery can already be starting a reply before run.started reaches the committed snapshot. */
+  workerBusy(): boolean {
+    const state = this.agentState();
+    return state.isStreaming || state.isPreparing === true;
+  }
+
   private invokeAgent<T>(type: AgentRequest["type"], params: Record<string, unknown>, options?: AgentInvokeOptions): Promise<T> {
     const requestId = typeof params.operationId === "string" ? params.operationId : randomUUID();
     const request = { kind: "request", version: 2, requestId, type, params: { instanceId: this.id, ...params } } as AgentRequest;

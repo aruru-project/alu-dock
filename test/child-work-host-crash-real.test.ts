@@ -4,6 +4,7 @@ import { join } from "node:path";
 import test from "node:test";
 import { isDeepStrictEqual } from "node:util";
 
+import { DockClient } from "../src/control/dock-client.js";
 import { launchHost, startNativeTeam, trustOnce } from "./support/native-team.js";
 import { waitFor } from "./support/plan-goal-provider.js";
 
@@ -78,6 +79,51 @@ test("after a Host is killed the reopened parent finds its interrupted child and
     assert.ok(done.body.messages?.some(message => JSON.stringify(message.content).includes("[来自子 Work「Reviewer」· 已完成]\\nREVIEW_COMPLETE")),
       "The reopened coordinator did not receive the original reviewer's final result");
     done.text("Review received.");
+  } finally {
+    host.client.closeActiveConnections();
+    await host.stop();
+  }
+});
+
+// After a Host crash a Stop from a different client used to remove the child but leave its parent waiting.
+test("stopping an interrupted child from another client ends the reopened parent's dock_wait", { timeout: 60_000 }, async (context) => {
+  const team = await startNativeTeam(context, ["coordinator", "reviewer"], { prefix: "alu-wait-stop-" });
+  const { coordinator, reviewer } = team.providers;
+  let host = launchHost(team, context.signal);
+  try {
+    await host.ready;
+    const parent = await trustOnce(trust => host.client.create(team.cwd, "Coordinator", "parent", trust));
+    await host.client.prompt(parent.id, "Arrange a review.");
+    (await coordinator.request(0)).tools({ id: "start", name: "dock_spawn", arguments: {
+      name: "Reviewer", task: "Review.", model: { provider: "reviewer", id: "fixture" },
+    } });
+    (await coordinator.request(1)).text("Waiting for the review.");
+    const interrupted = await reviewer.request(0);
+    await waitFor(async () => (await host.client.status(parent.id)).execution === "idle", "Coordinator did not settle");
+    const child = (await host.client.list()).find(work => work.parentId === parent.id)!;
+    host.client.closeActiveConnections();
+    await host.crash();
+    await waitFor(() => interrupted.closed, "Interrupted request did not close");
+
+    host = launchHost(team, context.signal);
+    await host.ready;
+    await host.client.reopen(parent.id, "reopen");
+    assert.equal((await host.client.status(child.id)).lifecycle, "host_lost");
+    await host.client.prompt(parent.id, "Wait for the review.");
+    (await coordinator.request(2)).tools({ id: "waiting", name: "dock_wait", arguments: { target: child.id, timeoutSeconds: 2 } });
+    await waitFor(async () => (await host.client.read(parent.id)).page.events.some(event =>
+      event.type === "tool.started" && event.data.toolCallId === "waiting"), "The parent did not start waiting");
+    const other = new DockClient({ socketPath: join(team.root, "dock.sock") });
+    try { await other.stop(child.id, "stop-reviewer"); } finally { other.closeActiveConnections(); }
+    const woke = await coordinator.request(3);
+    const result = woke.body.messages?.at(-1);
+    assert.equal(result?.role, "tool");
+    assert.match(String(result?.content), /Reviewer[\s\S]*被停止/u);
+    assert.equal((await host.client.status(parent.id)).pending.total, 0);
+    woke.tools({ id: "check", name: "dock_wait", arguments: { timeoutSeconds: 1 } });
+    const cleared = await coordinator.request(4);
+    assert.match(String(cleared.body.messages?.at(-1)?.content), /No child Work owes/u);
+    cleared.text("Review stopped.");
   } finally {
     host.client.closeActiveConnections();
     await host.stop();

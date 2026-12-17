@@ -1,4 +1,4 @@
-import { INITIAL_WORK_PROGRESS, type WorkProgress } from "../core/work-progress.js";
+import { INITIAL_WORK_PROGRESS, unconfirmedDelivery, type WorkProgress } from "../core/work-progress.js";
 import { shortenLastWords, type DockToolsRequest, type DockToolsResult, type WorkDelivery, type WorkDeliveryReceipt, type WorkMessage, type WorkMessageSender } from "../core/dock-tools.js";
 import type { InstanceSnapshot } from "../core/instance-dto.js";
 import type { ObservedInstanceStatus } from "../core/instance-observation.js";
@@ -44,8 +44,6 @@ interface Ledger extends WorkProgress {
    */
   held: Array<() => void>;
 }
-
-const owes = (ledger: Ledger): boolean => Math.max(ledger.answered, ledger.closed) < ledger.handed;
 
 /**
  * Messages between a Work and its own child Works on the Host that runs the child Work, and whether each
@@ -169,34 +167,41 @@ export class WorkMessages {
   /** A child Work is stopping or crashed. Its parent hears of it once if a result was still owed, unless the parent is leaving too. */
   childLeaving(child: ManagedInstance): void {
     const ledger = this.ledgers.get(child.id);
-    if (ledger) this.leaving(child, ledger);
+    if (ledger) this.leaving(child.snapshot(), ledger, child);
   }
 
-  private leaving(child: ManagedInstance, ledger: Ledger): void {
+  interruptedChildStopped(snapshot: InstanceSnapshot): void {
+    const ledger = this.ledgers.get(snapshot.id);
+    if (ledger) this.leaving(snapshot, ledger);
+  }
+
+  private leaving(snapshot: InstanceSnapshot, ledger: Ledger, live?: ManagedInstance, from = this.childSender(snapshot)): void {
     if (ledger.takingBack > 0) {
-      ledger.held.push(() => this.leaving(child, ledger));
+      // Keep Main's ID even if Stop has already removed the child when the parent gets its receipt.
+      ledger.held.push(() => this.leaving(snapshot, ledger, live, from));
       return;
     }
-    if (!owes(ledger)) return;
-    const snapshot = child.snapshot();
+    // An interrupted child has no Worker left to check its inbox. Stop settles any
+    // unconfirmed delivery as well; no reply to it can come after retirement.
+    const through = () => live ? ledger.handed : unconfirmedDelivery(ledger) ?? ledger.handed;
+    const owes = () => Math.max(ledger.answered, ledger.closed) < through();
+    if (!owes()) return;
     const parent = snapshot.parentId === undefined ? undefined : this.port.parent(snapshot);
     if (!parent) return;
     const crashed = snapshot.lifecycle === "runtime_error";
-    const lastWords = child.lastAgentReply();
-    // Decided when its turn comes: a final result queued before it may settle everything yet. Nothing follows,
-    // so everything that reached it is settled once the notice arrives; one that failed to arrive is sent
-    // again when the child is seen leaving next, as it is for stopping and then stopped.
-    let through = ledger.handed;
+    const lastWords = live?.lastAgentReply();
+    // Decide again when its turn comes: a final result ahead of the notice can still settle it.
+    let settlesThrough: number;
     void this.deliver(parent, () => {
-      if (!owes(ledger)) return undefined;
-      through = ledger.handed;
+      if (!owes()) return undefined;
+      settlesThrough = through();
       return {
-        type: "child_stopped", from: this.childSender(snapshot), reason: crashed ? "crashed" : "stopped",
+        type: "child_stopped", from, reason: crashed ? "crashed" : "stopped",
         ...(crashed && snapshot.lastError ? { error: shortenLastWords(snapshot.lastError) } : {}),
         ...(lastWords === undefined ? {} : { lastWords: shortenLastWords(lastWords) }),
-        settlesThrough: through,
+        settlesThrough,
       };
-    }, () => { ledger.closed = Math.max(ledger.closed, through); return this.save(child.id, ledger); }).catch(() => { /* The parent's Worker is gone as well. */ });
+    }, () => { ledger.closed = Math.max(ledger.closed, settlesThrough); return this.save(snapshot.id, ledger); }).catch(() => { /* The parent's Worker is gone as well. */ });
   }
 
   private async reportUnreported(source: InstanceSnapshot, request: Extract<DockToolsRequest, { type: "unreported_stop" }>, ledger: Ledger | undefined): Promise<Extract<DockToolsResult, { type: "unreported_stop" }>> {

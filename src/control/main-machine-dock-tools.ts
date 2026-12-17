@@ -46,6 +46,7 @@ export class MainMachineDockToolsAuthority {
     this.observation = new InstanceObservationService({
       listSnapshots: snapshots,
       getSnapshot: get,
+      localWorkerBusy: (id) => options.instances().localWorkerBusy(id),
       readLiveConversation: async (instanceId) => {
         const read = await this.read(instanceId, "conversation_bootstrap") as InstanceReadResult;
         return { instance: read.instance, liveEvents: read.page.events };
