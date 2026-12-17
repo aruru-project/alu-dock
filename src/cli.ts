@@ -370,6 +370,7 @@ async function serve(socketPath: string, socketExplicit: boolean, args: string[]
       snapshots: () => registry.list(),
       acceptProtocolSocket: (socket) => host.acceptProtocolSocket(socket),
       onMainRestarted: () => registry.mainRestarted(),
+      onWorkAddresses: addresses => registry.receiveMainAddresses(addresses),
       onConnectionChanged: (connected) => {
         if (connected) registry.mainReconnected();
         return statusReporter.update(connected);

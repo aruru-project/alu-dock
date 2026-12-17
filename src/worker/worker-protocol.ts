@@ -52,6 +52,7 @@ import {
   MAX_IMAGE_MIME_TYPE_CHARS,
   MAX_IMAGE_PATH_CHARS,
   MAX_INPUT_IMAGES,
+  MAX_INSTANCE_ID_CHARS,
   MAX_CONVERSATION_CONTENT_PAGE_BYTES,
   MAX_SEMANTIC_HISTORY_PAGE_BYTES,
   MAX_SEMANTIC_HISTORY_PAGE_ITEMS,
@@ -136,7 +137,8 @@ export type WorkerEnvelope =
  * calls belong to the Work itself; neither carries input into the new conversation. */
 export function isWorkScopedCall(envelope: WorkerEnvelope): boolean {
   if (envelope.kind === "agent_request") return survivesSessionReplacement(envelope.request);
-  return envelope.kind === "agent_control" && envelope.control.type === "child_receipts_checked" && envelope.control.retired === true;
+  return envelope.kind === "agent_control" && (envelope.control.type === "child_address_changed"
+    || (envelope.control.type === "child_receipts_checked" && envelope.control.retired === true));
 }
 
 export type IpcSend = (message: WorkerFrame, callback: (error: Error | null) => void) => boolean;
@@ -744,7 +746,7 @@ function parseAgentInvokeContext(raw: unknown): AgentInvokeContext {
 
 function parseAgentWorkerControl(raw: unknown): AgentWorkerControl {
   const value = record(raw, "Worker Agent control");
-  const type = oneOf(value.type, ["activate", "resolve_session_target", "resolve_file_source", "wait_for_idle", "observation_delivery", "work_message", "child_receipts_checked", "branch_for_child", "dispose"], "Worker Agent control type");
+  const type = oneOf(value.type, ["activate", "resolve_session_target", "resolve_file_source", "wait_for_idle", "observation_delivery", "work_message", "child_address_changed", "child_receipts_checked", "branch_for_child", "dispose"], "Worker Agent control type");
   if (type === "resolve_file_source") {
     exactKeys(value, ["type", "kind", "ref"], "Worker source resolution");
     const kind = oneOf(value.kind, ["published", "resource"], "Worker file source kind");
@@ -753,9 +755,13 @@ function parseAgentWorkerControl(raw: unknown): AgentWorkerControl {
   if (type === "resolve_session_target") { exactKeys(value, ["type", "sessionFile"], "Worker Agent control"); return { type, sessionFile: boundedString(value.sessionFile, 16_384, "Session file") }; }
   if (type === "observation_delivery") { exactKeys(value, ["type", "notification"], "Worker Agent control"); return { type, notification: parseObservationNotification(value.notification) }; }
   if (type === "work_message") { exactKeys(value, ["type", "message"], "Worker Agent control"); return { type, message: parseWorkMessage(value.message) }; }
+  if (type === "child_address_changed") {
+    exactKeys(value, ["type", "previousId", "id"], "New child address");
+    return { type, previousId: boundedString(value.previousId, MAX_INSTANCE_ID_CHARS, "Previous child ID"), id: boundedString(value.id, MAX_INSTANCE_ID_CHARS, "Child ID") };
+  }
   if (type === "child_receipts_checked") {
     exactKeys(value, ["type", "id", "handed", "retired"], "Checked child receipts");
-    const id = boundedString(value.id, 128, "Child ID");
+    const id = boundedString(value.id, MAX_INSTANCE_ID_CHARS, "Child ID");
     if (value.retired === true && value.handed === undefined) return { type, id, retired: true };
     if (value.retired !== undefined) throw new Error("Invalid child retirement receipt");
     return { type, id, handed: optionalNonNegativeInteger(value.handed, "Received number") };

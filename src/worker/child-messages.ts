@@ -42,7 +42,7 @@ interface ChildLedger extends OwedChild {
 export class ChildMessages {
   /** Oldest first, so the child Works that owe nothing longest are forgotten first. */
   private readonly ledgers = new Map<string, ChildLedger>();
-  private waiter: { take(message: WorkMessage): void } | undefined;
+  private waiter: { take(message: WorkMessage): void; chosenIds: Set<string> } | undefined;
 
   progress(id: string): Pick<ChildLedger, "handed" | "settled"> | undefined {
     const child = this.ledgers.get(id);
@@ -57,6 +57,17 @@ export class ChildMessages {
   restoreFromHost(children: WorkRecovery["children"]): void {
     this.restore(children.map((child) => ({ id: child.id, name: child.name, handed: child.handed,
       settled: Math.max(child.answered, child.closed), unconfirmed: unconfirmedDelivery(child) })));
+  }
+
+  /** Reconnection can give an existing child another address. Never treat its
+   * previous address as a selector for a new wait. */
+  changeAddress(previousId: string, id: string): void {
+    const child = this.ledgers.get(previousId);
+    if (!child) return;
+    this.ledgers.delete(previousId);
+    child.id = id;
+    this.ledgers.set(id, child);
+    if (this.waiter?.chosenIds.delete(previousId)) this.waiter.chosenIds.add(id);
   }
 
   checked(id: string, handed = -1, retired = false): void {
@@ -172,7 +183,7 @@ export class ChildMessages {
       // A question, a finding, or a final result for earlier work: answer it now. receive() counted it already.
       const final = message.type === "child_stopped" || message.done === true;
       if (!final || this.owes(message.from.id)) finish("received");
-      else if (request.all === true ? chosen.every((child) => !this.owes(child.id)) : request.target === undefined || chosenIds.has(message.from.id)) finish("received");
+      else if (request.all === true ? [...chosenIds].every(id => !this.owes(id)) : request.target === undefined || chosenIds.has(message.from.id)) finish("received");
     };
     // Only transfer custody after validating the request. In particular, an ambiguous name
     // or a concurrent wait must leave messages available for the ordinary step boundary.
@@ -187,7 +198,7 @@ export class ChildMessages {
       ended = this.unconfirmed.some((child) => request.target === undefined || named(child)) ? "unconfirmed" : "nothing_pending";
       return result();
     }
-    const waiter = { take };
+    const waiter = { take, chosenIds };
     this.waiter = waiter;
     const timer = setTimeout(() => finish("timeout"), timeoutSeconds * 1_000);
     const poll = setInterval(() => { if (hasPendingMessages()) finish("message"); }, WAIT_POLL_MS);

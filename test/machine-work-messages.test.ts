@@ -66,6 +66,7 @@ async function machinePair(context: TestContext, remoteFactory?: InstanceFactory
     state: subState, address: "127.0.0.1", port: address.port, hostEpoch: "other",
     snapshots: () => remote.list(), acceptProtocolSocket: (socket) => sub.acceptProtocolSocket(socket),
     watchTarget: (id, finished) => remote.watchTarget(id, finished),
+    onWorkAddresses: addresses => remote.receiveMainAddresses(addresses),
     workDelivery: (input, identity) => remote.deliverWork(input, identity),
   });
   const away: SubHostDockToolsPort = new SubHostDockToolsPort({ upstream, local: () => remote });
@@ -166,7 +167,7 @@ export default function(pi) {
 });
 
 test("a peer on another Machine can reply to its creator and recognize a child that answers before spawn returns", { timeout: 15_000 }, async (context) => {
-  const { root, client, local, remote, away, workers } = await machinePair(context);
+  const { root, client, local, remote, away, workers, upstream } = await machinePair(context);
   const source = await client.create(root, "Author", "author");
   const create = { type: "create", operationId: "review", machine: "Other", cwd: root, name: "Reviewer", task: "/review" } as const;
   const result = await local.invokeDockTool(source.id, create);
@@ -208,4 +209,19 @@ test("a peer on another Machine can reply to its creator and recognize a child t
   assert.ok(mode.type === "persistent");
   assert.equal(mode.instance.id, child.instance.id);
   assert.equal(mode.instance.parentId, result.instance.id);
+
+  // The owner used to advertise the new ID in dock_list but accept only the retired one.
+  await upstream.stop();
+  await waitFor(async () => (await client.list()).some(item => item.id === child.instance.id && item.lifecycle === "host_lost"), "Not offline");
+  await client.stop(child.instance.id);
+  await upstream.start();
+  await waitFor(() => upstream.connected(), "Not reconnected");
+  const list = await away.invokeDockTool(reviewer.id, { type: "list" });
+  assert.ok(list.type === "list");
+  const current = list.result.instances.find(item => item.parentId === result.instance.id)!;
+  assert.notEqual(current.id, child.instance.id);
+  await assert.rejects(away.invokeDockTool(reviewer.id, { ...follow, operationId: "old-address" }));
+  const sent = await away.invokeDockTool(reviewer.id, { ...follow, operationId: "new-address", target: current.id });
+  assert.ok(sent.type === "work_message" && sent.to === "child" && sent.number === 2);
+  assert.equal(sent.target.id, current.id);
 });

@@ -581,6 +581,14 @@ test("the resident assistant's child Work runs on a SubHost, reports to her thro
     .find(item => item.entry.workMessage?.from.relation === "child")?.entry.workMessage?.from.id;
   assert.equal(await savedSender(), original);
 
+  // Keep a specific dock_wait open while the address changes.
+  answered.tools({ id: "more", name: "dock_send", arguments: { target: original, message: "Check again." } });
+  const active = await Promise.all([leadProvider.request(8), leadProvider.request(9)]);
+  const working = active.find(request => !request.toolNames.includes("dock_spawn"))!;
+  active.find(request => request !== working)!.tools({ id: "wait", name: "dock_wait", arguments: { target: original, timeoutSeconds: 10 } });
+  await eventually(async () => (await client.read(parentId)).page.events.some(event =>
+    event.type === "tool.started" && event.data.toolName === "dock_wait"), "Lead did not wait for the helper");
+
   // An offline Stop only retires Main's address. The same remote Worker can
   // appear again, but never under the address on yesterday's report.
   await listenerSettings.writeMainConnections({ enabled: false, port });
@@ -590,6 +598,9 @@ test("the resident assistant's child Work runs on a SubHost, reports to her thro
   await eventually(async () => (await controller.machines()).some(m => m.kind === "subhost" && m.available), "Machine did not return");
   const returned = await findHelper();
   assert.ok(returned && returned.id !== original);
+  working.tools({ id: "checked-again", name: "dock_send", arguments: { message: "SECOND_REPORT", done: true } });
+  const waited = (await leadProvider.request(10)).body.messages?.at(-1);
+  assert.ok(waited?.role === "tool" && JSON.stringify(waited).includes("SECOND_REPORT") && JSON.stringify(waited).includes(returned.id));
   await client.stop(returned.id);
   assert.equal(await savedSender(), original);
   await mainRegistry.stop(assistant.id, "assistant-stop");

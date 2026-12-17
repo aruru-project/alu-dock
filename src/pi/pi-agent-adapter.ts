@@ -573,11 +573,13 @@ export class PiAgentAdapter {
       case "resolve_file_source": return resolveFileSource(request, this.options.publishedFiles, () => this.getDocumentResources());
       case "wait_for_idle": await this.waitForIdle(); return null;
       case "observation_delivery":
+      case "child_address_changed":
       case "child_receipts_checked":
       case "work_message": {
         const bridge = this.options.dockToolsBridge;
         if (!bridge) throw new Error("This Work is not connected to Dock tools.");
         if (request.type === "observation_delivery") bridge.deliver(request.notification);
+        else if (request.type === "child_address_changed") bridge.children.changeAddress(request.previousId, request.id);
         else if (request.type === "child_receipts_checked") bridge.children.checked(request.id, request.handed, request.retired);
         else {
           // Switching files would acknowledge in one conversation and wake another.

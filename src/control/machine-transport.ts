@@ -16,12 +16,12 @@ import { isNativeAbsoluteLocalPath, isPortableAbsoluteLocalPath, isPortableLocal
 import { StaleRuntimeGenerationError, type InstanceSnapshot } from "../core/managed-instance.js";
 import { MAX_DOCK_TOOL_NAME_CHARS, MAX_DOCK_TOOL_TARGET_CHARS, type DockToolsHostPort, type DockToolsRequest, type DockToolsResult, type LocalDockToolsHostPort, type MainParentRequest, type WorkDelivery, type WorkDeliveryReceipt, type WorkMessage } from "../core/dock-tools.js";
 import { parseDockToolsRequest, parseDockToolsResult, parseWorkDelivery, parseWorkMessage } from "../core/dock-tools-codec.js";
-import { childAliasRoute, UnconfirmedParentDelivery, type MainIdentity, type WorkParent } from "./work-messages.js";
+import { childAliasRoute, UnconfirmedParentDelivery, type MainIdentity, type MainWorkAddresses, type WorkAddress, type WorkParent } from "./work-messages.js";
 import { OperationLedger } from "./operation-ledger.js";
 import type { TargetWatch, WatchOnOwner } from "./instance-observation-service.js";
 import { MODEL_SPEED_TIERS, type ModelSpeedTier } from "../core/model-speed.js";
 import type { ObservationDeliverySink, ObservationNotification } from "../core/instance-observation.js";
-import { MACHINE_PLATFORMS, MAX_CONTROL_CWD_CHARS, MAX_CONTROL_LINE_BYTES, MAX_INSTANCE_LIST_RESULT_BYTES, type ControlError, type ControlRequest, type EnsureResult, type MachineDto, type MachinePlatform, ProtocolValidationError } from "./protocol.js";
+import { MACHINE_PLATFORMS, MAX_CONTROL_CWD_CHARS, MAX_CONTROL_LINE_BYTES, MAX_INSTANCE_ID_CHARS, MAX_INSTANCE_LIST_RESULT_BYTES, type ControlError, type ControlRequest, type EnsureResult, type MachineDto, type MachinePlatform, ProtocolValidationError } from "./protocol.js";
 import { requestOptionCapabilities, capabilityForRequest, decodeResponseTransfer, parseControlResponse, parseEnsureResult, parseForgetResult, parseHelloReply, parseInstanceSnapshot, parseResponseTransferFrame, ProtocolHelloRejectedError, requiredCapabilities } from "./protocol.js";
 import { encodeJsonLine, JsonLineDecoder } from "./json-lines.js";
 import { boundedInstanceListPage } from "./instance-list-page.js";
@@ -75,7 +75,7 @@ const UPDATE_FOR_MESSAGES = "This request needs a newer version of Alu Dock. Upd
 
 type MachineWireRecord =
   | { kind: "machine_hello"; machineId: string; machineName: string; platform: MachinePlatform; homePath: string; workspaceRoots: string[]; joinToken?: string; hostEpoch: string }
-  | { kind: "machine_ready"; mainHostEpoch: string }
+  | { kind: "machine_ready"; mainHostEpoch: string; workIds?: (string | null)[] }
   | { kind: "machine_inventory_chunk"; inventoryId: string; hostEpoch: string; index: number; count: number; data: string }
   | { kind: "machine_stream_open"; streamId: string }
   | { kind: "machine_stream_data"; streamId: string; data: string }
@@ -1069,7 +1069,12 @@ export class MainMachineController implements RemoteInstanceDirectory {
             if (!snapshots) continue;
             await this.completeInitialInventory(connection, record.hostEpoch, snapshots);
             initialInventoryPending = false;
-            await writeMachine(socket, { kind: "machine_ready", mainHostEpoch: this.options.mainHostEpoch });
+            // Match addresses by position in the inventory just acknowledged. Even
+            // a full catalog of UUIDs fits one frame; no conversation data goes back.
+            const ids = supportsMachineV2(socket) && snapshots.some(item => item.parentId)
+              ? this.parentIdsForMachine(connection.machine.id) : undefined;
+            await writeMachine(socket, { kind: "machine_ready", mainHostEpoch: this.options.mainHostEpoch,
+              ...(ids ? { workIds: snapshots.map(item => ids.get(item.id) ?? null) } : {}) });
             this.markAcceptedSocketReady(socket);
             // After it is ready: what this may stop reaches the SubHost as routed requests.
             this.remoteChildrenReconciled(connection.machine.id, true);
@@ -1826,6 +1831,7 @@ export class SubHostMachineConnection {
     acceptProtocolSocket: (socket: Socket) => void;
     onConnectionChanged?: (connected: boolean) => void | Promise<void>;
     onMainRestarted?: () => Promise<void>;
+    onWorkAddresses?: (addresses: MainWorkAddresses) => Promise<void>;
     watchTarget?: (instanceId: string, finished: (snapshot: InstanceSnapshot) => void) => TargetWatch | undefined;
     /** Main has identified the sender; this Host owns the recipient and the delivery receipt. */
     workDelivery?: (input: WorkDelivery, mainIdentity?: MainIdentity) => Promise<WorkDeliveryReceipt>;
@@ -2037,6 +2043,7 @@ export class SubHostMachineConnection {
     const decoder = new JsonLineDecoder(MAX_MACHINE_LINE_BYTES);
     let ready = false;
     let admitted!: () => void;
+    let initial: WorkAddress[] = [];
     let processing = Promise.resolve();
     socket.once("secureConnect", async () => {
       try {
@@ -2044,7 +2051,9 @@ export class SubHostMachineConnection {
         if (!peer.raw) throw new Error("Main certificate is missing");
         const fingerprint = new X509Certificate(peer.raw).fingerprint256.replaceAll(":", "").toLowerCase();
         if (fingerprint !== record.mainFingerprint) throw new Error("Main certificate does not match the join file");
-        const serialized = serializeInventory(await this.options.snapshots());
+        const inventory = await this.options.snapshots();
+        const serialized = serializeInventory(inventory);
+        initial = inventory.map(({ id, creationOperationId }) => ({ id, creationOperationId }));
         await writeMachine(socket, {
           kind: "machine_hello",
           machineId: record.machineId,
@@ -2079,6 +2088,19 @@ export class SubHostMachineConnection {
               await this.options.onMainRestarted?.();
               if (this.socket !== socket || socket.destroyed) return;
             }
+            if (machineRecord.workIds && this.options.onWorkAddresses) {
+              if (!supportsMachineV2(socket) || machineRecord.workIds.length !== initial.length) {
+                throw new Error("Main's Work addresses did not match this inventory");
+              }
+              const addresses = new Map<string, WorkAddress>();
+              machineRecord.workIds.forEach((id, index) => {
+                const work = initial[index]!;
+                if (id) addresses.set(work.id, { id, creationOperationId: work.creationOperationId });
+              });
+              await this.options.onWorkAddresses(addresses);
+              if (this.socket !== socket || socket.destroyed) return;
+            }
+            initial = [];
             this.mainHostEpoch = machineRecord.mainHostEpoch;
             ready = true;
             this.ready = true;
@@ -2455,7 +2477,16 @@ function parseMachineRecord(line: string): MachineWireRecord {
     const workspaceRoots = wireWorkspaceRoots(value.workspaceRoots, platform);
     return { kind, machineId: wireText(value.machineId, "machine ID", 128), machineName: wireText(value.machineName, "machine name", 256), platform, homePath, workspaceRoots, ...(value.joinToken === undefined ? {} : { joinToken: wireText(value.joinToken, "join token", 64) }), hostEpoch: wireText(value.hostEpoch, "Host identity", 128) };
   }
-  if (kind === "machine_ready") { wireExact(value, ["kind", "mainHostEpoch"]); return { kind, mainHostEpoch: wireText(value.mainHostEpoch, "Main Host identity", 128) }; }
+  if (kind === "machine_ready") {
+    wireExact(value, ["kind", "mainHostEpoch", "workIds"]);
+    const mainHostEpoch = wireText(value.mainHostEpoch, "Main Host identity", 128);
+    if (value.workIds === undefined) return { kind, mainHostEpoch };
+    if (!Array.isArray(value.workIds) || value.workIds.length > MAX_CATALOG_INSTANCES) throw new Error("Invalid Main Work addresses");
+    const workIds = value.workIds.map(id => id === null ? null : wireText(id, "Main Work ID", MAX_INSTANCE_ID_CHARS));
+    const present = workIds.filter(id => id !== null);
+    if (new Set(present).size !== present.length) throw new Error("Duplicate Main Work addresses");
+    return { kind, mainHostEpoch, workIds };
+  }
   if (kind === "machine_inventory_chunk") {
     wireExact(value, ["kind", "inventoryId", "hostEpoch", "index", "count", "data"]);
     const data = wireBase64(value.data, "machine inventory chunk", MAX_MACHINE_INVENTORY_CHUNK_BYTES);
@@ -2467,7 +2498,7 @@ function parseMachineRecord(line: string): MachineWireRecord {
   if (kind === "machine_child_alias") {
     wireExact(value, ["kind", "requestId", "sourceNativeId", "selector"]);
     return { kind, requestId: wireText(value.requestId, "alias request ID", 128),
-      sourceNativeId: wireText(value.sourceNativeId, "tool source ID", 128),
+      sourceNativeId: wireText(value.sourceNativeId, "tool source ID", MAX_INSTANCE_ID_CHARS),
       selector: wireText(value.selector, "Work selector", MAX_DOCK_TOOL_TARGET_CHARS) };
   }
   if (kind === "machine_child_alias_result") {
@@ -2476,11 +2507,11 @@ function parseMachineRecord(line: string): MachineWireRecord {
     if (value.route === "local" || value.route === "ambiguous") return { kind, requestId, route: value.route };
     const match = wireObject(value.route, "peer address");
     wireExact(match, ["peer"]);
-    return { kind, requestId, route: { peer: wireText(match.peer, "peer ID", 128) } };
+    return { kind, requestId, route: { peer: wireText(match.peer, "peer ID", MAX_INSTANCE_ID_CHARS) } };
   }
   if (kind === "machine_tool_request") {
     wireExact(value, ["kind", "requestId", "sourceNativeId", "request"]);
-    return { kind, requestId: wireText(value.requestId, "tool request ID", 128), sourceNativeId: wireText(value.sourceNativeId, "tool source ID", 128), request: parseDockToolsRequest(value.request) };
+    return { kind, requestId: wireText(value.requestId, "tool request ID", 128), sourceNativeId: wireText(value.sourceNativeId, "tool source ID", MAX_INSTANCE_ID_CHARS), request: parseDockToolsRequest(value.request) };
   }
   if (kind === "machine_tool_response") {
     wireExact(value, ["kind", "requestId", "ok", "result", "error"]);
@@ -2505,9 +2536,9 @@ function parseMachineRecord(line: string): MachineWireRecord {
   if (kind === "machine_tool_notification") {
     wireExact(value, ["kind", "sourceNativeId", "notification"]);
     parseDockToolsResult({ type: "watch", status: "completed", completion: value.notification });
-    return { kind, sourceNativeId: wireText(value.sourceNativeId, "tool source ID", 128), notification: structuredClone(value.notification) as ObservationNotification };
+    return { kind, sourceNativeId: wireText(value.sourceNativeId, "tool source ID", MAX_INSTANCE_ID_CHARS), notification: structuredClone(value.notification) as ObservationNotification };
   }
-  if (kind === "machine_tool_source_off") { wireExact(value, ["kind", "requestId", "sourceNativeId"]); return { kind, requestId: wireText(value.requestId, "tool request ID", 128), sourceNativeId: wireText(value.sourceNativeId, "tool source ID", 128) }; }
+  if (kind === "machine_tool_source_off") { wireExact(value, ["kind", "requestId", "sourceNativeId"]); return { kind, requestId: wireText(value.requestId, "tool request ID", 128), sourceNativeId: wireText(value.sourceNativeId, "tool source ID", MAX_INSTANCE_ID_CHARS) }; }
   if (kind === "machine_tool_source_off_ack") { wireExact(value, ["kind", "requestId"]); return { kind, requestId: wireText(value.requestId, "tool request ID", 128) }; }
   if (kind === "machine_model_request") {
     wireExact(value, ["kind", "requestId", "request"]);
@@ -2523,7 +2554,7 @@ function parseMachineRecord(line: string): MachineWireRecord {
     wireExact(value, ["kind", "requestId", "parentId", "message"]);
     const message = parseWorkMessage(value.message);
     if (message.from.relation !== "child") throw new Error("A message to a parent comes from its child Work");
-    return { kind, requestId: wireText(value.requestId, "parent message ID", 128), parentId: wireText(value.parentId, "parent ID", 128), message };
+    return { kind, requestId: wireText(value.requestId, "parent message ID", 128), parentId: wireText(value.parentId, "parent ID", MAX_INSTANCE_ID_CHARS), message };
   }
   if (kind === "machine_parent_message_ack") {
     wireExact(value, ["kind", "requestId", "error"]);
@@ -2536,7 +2567,7 @@ function parseMachineRecord(line: string): MachineWireRecord {
     if (value.mainIdentity === undefined) return { kind, requestId, delivery };
     const identity = wireObject(value.mainIdentity, "Main Work IDs");
     wireExact(identity, ["child", "parent"]);
-    const mainIdentity = { child: wireText(identity.child, "child ID", 128), parent: wireText(identity.parent, "parent ID", 128) };
+    const mainIdentity = { child: wireText(identity.child, "child ID", MAX_INSTANCE_ID_CHARS), parent: wireText(identity.parent, "parent ID", MAX_INSTANCE_ID_CHARS) };
     return { kind, requestId, delivery, mainIdentity };
   }
   if (kind === "machine_child_action") {
@@ -2546,12 +2577,12 @@ function parseMachineRecord(line: string): MachineWireRecord {
     if (typeof parent.name !== "string" || parent.name.length < 1 || parent.name.length > MAX_DOCK_TOOL_NAME_CHARS) throw new Error("child Work's parent name is invalid");
     const request = parseDockToolsRequest(value.request);
     if (request.type !== "send" && request.type !== "interrupt" && request.type !== "stop") throw new Error("A parent may only message, interrupt or stop its child Work");
-    return { kind, requestId: wireText(value.requestId, "child action ID", 128), parent: { id: wireText(parent.id, "parent ID", 128), name: parent.name }, childNativeId: wireText(value.childNativeId, "child Work ID", 128), request };
+    return { kind, requestId: wireText(value.requestId, "child action ID", 128), parent: { id: wireText(parent.id, "parent ID", MAX_INSTANCE_ID_CHARS), name: parent.name }, childNativeId: wireText(value.childNativeId, "child Work ID", 128), request };
   }
   if (kind === "machine_parent_speed") {
     wireExact(value, ["kind", "parentId", "tier"]);
     if (!MODEL_SPEED_TIERS.includes(value.tier as ModelSpeedTier)) throw new Error("model speed is invalid");
-    return { kind, parentId: wireText(value.parentId, "parent ID", 128), tier: value.tier as ModelSpeedTier };
+    return { kind, parentId: wireText(value.parentId, "parent ID", MAX_INSTANCE_ID_CHARS), tier: value.tier as ModelSpeedTier };
   }
   if (kind === "machine_child_action_result") {
     wireExact(value, ["kind", "requestId", "ok", "result", "error"]);

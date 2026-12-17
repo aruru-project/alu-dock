@@ -1,6 +1,7 @@
 import { INITIAL_WORK_PROGRESS, unconfirmedDelivery, type WorkProgress } from "../core/work-progress.js";
 import { shortenLastWords, type DockToolsRequest, type DockToolsResult, type WorkDelivery, type WorkDeliveryReceipt, type WorkMessage, type WorkMessageSender } from "../core/dock-tools.js";
 import type { InstanceSnapshot } from "../core/instance-dto.js";
+import type { CatalogInstanceRecord } from "../core/catalog.js";
 import type { ObservedInstanceStatus } from "../core/instance-observation.js";
 import type { ManagedInstance } from "../core/managed-instance.js";
 import { matchToolTarget, observationStatus } from "./instance-observation-service.js";
@@ -29,7 +30,9 @@ interface WorkMessagesPort {
 }
 
 /** The IDs Main gave a child Work created on this SubHost and its parent; the parent names them by these. */
-export interface MainIdentity { child: string; parent?: string }
+export type MainIdentity = NonNullable<CatalogInstanceRecord["mainIdentity"]>;
+export type WorkAddress = Pick<InstanceSnapshot, "id" | "creationOperationId">;
+export type MainWorkAddresses = ReadonlyMap<string, WorkAddress>;
 
 type SendRequest = Extract<DockToolsRequest, { type: "send" }>;
 type WorkMessageResult = Extract<DockToolsResult, { type: "work_message" }>;
@@ -253,6 +256,16 @@ export class WorkMessages {
 
   mainId(id: string): string | undefined { return this.mainIdentities.get(id)?.child; }
 
+  /** Old reports keep their address. A wait already in progress moves with
+   * the child, in between reports addressed before and after reconnection. */
+  changeAddress(id: string, identity: MainIdentity, parent?: ManagedInstance): void {
+    const old = this.mainId(id) ?? id;
+    this.rememberMainIdentity(id, identity);
+    if (!parent || old === identity.child) return;
+    void this.inOrder(parent.id, () => parent.childAddressChanged(old, identity.child))
+      .catch(() => { /* Reopening the parent reads the new addresses from the catalog. */ });
+  }
+
   /** A child Work's status as its parent knows it, under the IDs Main gave them. */
   forParent(child: InstanceSnapshot, status = observationStatus(child)): ObservedInstanceStatus {
     return this.addressedToParent(child.id, status);
@@ -289,16 +302,19 @@ export class WorkMessages {
    * and `delivered` runs as soon as it arrived, before the next one is decided.
    */
   private deliver(recipient: WorkMessageRecipient, message: WorkMessage | (() => WorkMessage | undefined | Promise<WorkMessage>), delivered?: () => void | Promise<void>): Promise<void> {
-    const previous = this.deliveries.get(recipient.id) ?? Promise.resolve();
-    const delivery = previous.then(async () => {
+    return this.inOrder(recipient.id, async () => {
       const decided = typeof message === "function" ? await message() : message;
       if (decided === undefined) return;
       await recipient.deliverWorkMessage(decided);
       await delivered?.();
     });
+  }
+
+  private inOrder(id: string, action: () => Promise<void>): Promise<void> {
+    const delivery = (this.deliveries.get(id) ?? Promise.resolve()).then(action);
     const tail = delivery.then(() => undefined, () => undefined);
-    this.deliveries.set(recipient.id, tail);
-    void tail.finally(() => { if (this.deliveries.get(recipient.id) === tail) this.deliveries.delete(recipient.id); });
+    this.deliveries.set(id, tail);
+    void tail.finally(() => { if (this.deliveries.get(id) === tail) this.deliveries.delete(id); });
     return delivery;
   }
 }

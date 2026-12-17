@@ -47,7 +47,7 @@ import { assertChildMayRequest, childCreationOperation, createDockWork, sendDock
 import { inheritedModelSpeed, type ModelSpeedSelection, type ModelSpeedTier } from "../core/model-speed.js";
 import type { SettingDto, SettingUpdate } from "../core/config-projection.js";
 import { OperationLedger } from "./operation-ledger.js";
-import { childAliasRoute, WorkMessages, type MainIdentity, type WorkMessageRecipient, type WorkParent } from "./work-messages.js";
+import { childAliasRoute, WorkMessages, type MainIdentity, type MainWorkAddresses, type WorkMessageRecipient, type WorkParent } from "./work-messages.js";
 import {
   catalogReopenSessionFile,
   catalogSnapshotFromRecord,
@@ -775,9 +775,12 @@ export class DockRegistry implements LocalDockToolsHostPort {
     const nextGeneration = record.runtimeGeneration + 1;
     const child = record.parentId !== undefined && record.childGrant !== undefined
       ? { parentId: record.parentId, role: record.childGrant.role, allowedTools: record.childGrant.allowedTools } : undefined;
+    const openingChildren = new Map<string, string>();
     const children = this.catalog.current().instances.flatMap((child) => {
       if (child.parentId !== record.id || child.childGrant?.mainParent || child.lifecycle !== "host_lost" || !child.workProgress) return [];
-      return [{ id: child.mainIdentity?.child ?? child.id, name: child.name ?? child.id, ...child.workProgress }];
+      const address = child.mainIdentity?.child ?? child.id;
+      openingChildren.set(child.id, address);
+      return [{ id: address, name: child.name ?? child.id, ...child.workProgress }];
     });
     let receipts: RecoveredChildReceipt[] | undefined;
     const candidate = await this.factory({
@@ -855,9 +858,13 @@ export class DockRegistry implements LocalDockToolsHostPort {
       // child meanwhile. Correct only those receipts, ahead of any new input, without
       // delivering a stop message that would wake the still-opening parent.
       if (children.length > 0) {
-        const remaining = new Set(this.catalog.current().instances.filter(item => item.parentId === record.id).map(item => item.mainIdentity?.child ?? item.id));
-        for (const { id } of children) if (!remaining.has(id)) {
-          void candidate.childReceiptsChecked(id, "retired").catch(() => { /* A lost Worker will read the current catalog on reopen. */ });
+        const remaining = new Map(this.catalog.current().instances.filter(item => item.parentId === record.id)
+          .map(item => [item.id, item.mainIdentity?.child ?? item.id]));
+        for (const [native, id] of openingChildren) {
+          const current = remaining.get(native);
+          if (current === id) continue;
+          const update = current ? candidate.childAddressChanged(id, current) : candidate.childReceiptsChecked(id, "retired");
+          void update.catch(() => { /* A lost Worker will read the current catalog on reopen. */ });
         }
       }
       candidate.markCatalogCommitted();
@@ -874,7 +881,7 @@ export class DockRegistry implements LocalDockToolsHostPort {
     this.trackInstanceForObservation(candidate);
     if (checked !== undefined && child && !record.childGrant?.mainParent && own) {
       // This is a receipt, not work. A disappearing parent does not veto an already committed reopen.
-      void this.instances.get(child.parentId)?.childReceiptsChecked(record.mainIdentity?.child ?? record.id, own.handed).catch(() => {});
+      void this.instances.get(child.parentId)?.childReceiptsChecked(this.workMessages.mainId(record.id) ?? record.id, own.handed).catch(() => {});
     }
     for (const listener of this.runtimeReopenListeners) {
       try { listener(record.id); } catch { /* A stale client cannot roll back a committed reopen. */ }
@@ -1046,11 +1053,19 @@ export class DockRegistry implements LocalDockToolsHostPort {
     });
   }
 
+  async receiveMainAddresses(addresses: MainWorkAddresses): Promise<void> {
+    const changes = await this.catalog.updateMainAddresses(addresses);
+    for (const { id, parentId, identity } of changes) {
+      this.instances.get(id)?.restoreChildState({ mainIdentity: identity });
+      this.workMessages.changeAddress(id, identity, this.instances.get(parentId));
+    }
+  }
+
   async noteSpawnedChild(sourceInstanceId: string, spawnOperationId: string, result: DockToolsResult): Promise<void> {
     if (result.type !== "spawn") return;
     const creation = childCreationOperation(spawnOperationId);
     const child = [...this.instances.values()].find((instance) => instance.parentId === sourceInstanceId && instance.creationOperationId === creation);
-    if (!child) return;
+    if (!child || this.workMessages.mainId(child.id)) return;
     const mainIdentity = { child: result.instance.id, ...(result.instance.parentId === undefined ? {} : { parent: result.instance.parentId }) };
     await child.saveChildState({ mainIdentity }, "post_effect");
     this.workMessages.rememberMainIdentity(child.id, mainIdentity);

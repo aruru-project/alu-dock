@@ -710,6 +710,10 @@ export class ManagedInstance {
     return this.session.control({ type: "observation_delivery", notification }).then(() => undefined);
   }
 
+  async childAddressChanged(previousId: string, id: string): Promise<void> {
+    await this.session.control({ type: "child_address_changed", previousId, id });
+  }
+
   async childReceiptsChecked(id: string, handed: number | "retired"): Promise<void> {
     await this.session.control({ type: "child_receipts_checked", id, ...(handed === "retired" ? { retired: true } : handed < 0 ? {} : { handed }) });
   }
