@@ -32,6 +32,7 @@ import {
   AgentInvalidTreeTargetError,
   AgentMutationEffectUnknownError,
   AgentQueueRejectedBeforeEffectError,
+  AgentReloadBusyError,
   AgentSettingsWriteError,
   AgentUnavailableBeforeEffectError,
 } from "./agent-worker.js";
@@ -523,6 +524,7 @@ export class ManagedInstance {
       version: truncate(options.executor?.version, 128),
       model: options.executor?.model ? { provider: truncate(options.executor.model.provider, 256) ?? "unknown", id: truncate(options.executor.model.id, 512) ?? "unknown", name: truncate(options.executor.model.name, 256) } : undefined,
       thinkingLevel: options.executor?.thinkingLevel,
+      persistent: options.executor?.persistent,
       piSessionId: truncate(this.agentState().sessionId, 128) ?? "unknown",
       sessionFile: truncate(this.agentState().sessionFile, 16_384),
     };
@@ -556,7 +558,7 @@ export class ManagedInstance {
         cwd: this.cwd,
         name: this.name,
         displayName: this.projectedDisplayName(),
-        executor: this.executorIdentity,
+        executor: cloneJson(this.executorIdentity),
       });
     }
     this.extensionUi.bind({
@@ -575,6 +577,12 @@ export class ManagedInstance {
   }
 
   private agentState() { return this.session.state(); }
+
+  /** A private delivery can already be starting a reply before run.started reaches the committed snapshot. */
+  workerBusy(): boolean {
+    const state = this.agentState();
+    return state.isStreaming || state.isPreparing === true || state.hasPendingMail === true;
+  }
 
   private invokeAgent<T>(type: AgentRequest["type"], params: Record<string, unknown>, options?: AgentInvokeOptions): Promise<T> {
     const requestId = typeof params.operationId === "string" ? params.operationId : randomUUID();
@@ -702,19 +710,44 @@ export class ManagedInstance {
     return this.session.control({ type: "observation_delivery", notification }).then(() => undefined);
   }
 
-  async childReceiptsChecked(id: string, handed: number): Promise<void> {
-    await this.session.control({ type: "child_receipts_checked", id, ...(handed < 0 ? {} : { handed }) });
+  async childAddressChanged(previousId: string, id: string): Promise<void> {
+    await this.session.control({ type: "child_address_changed", previousId, id });
   }
 
-  /** Resolves once the Worker holds the message; it writes it into the conversation at the Agent's next step. */
-  deliverWorkMessage(message: WorkMessage): Promise<void> {
-    return this.session.control({ type: "work_message", message }).then(() => undefined);
+  async childReceiptsChecked(id: string, handed: number | "retired"): Promise<void> {
+    await this.session.control({ type: "child_receipts_checked", id, ...(handed === "retired" ? { retired: true } : handed < 0 ? {} : { handed }) });
+  }
+
+  /** A first delivery can create the file before there is a reply, or any model at all.
+   * Its acknowledgement includes the catalog write needed to recover that file after a crash. */
+  async deliverWorkMessage(message: WorkMessage): Promise<void> {
+    // A new file does not inherit messages, but dock_wait belongs to the Work.
+    // Only a permanent Stop/Forget retires a child even if the switch is cancelled.
+    if (this.replacementIntent && this.replacementIntent.kind !== "reload"
+      && message.type === "child_stopped" && message.reason === "stopped") {
+      return this.childReceiptsChecked(message.from.id, "retired");
+    }
+    const first = !this.durableSessionFileValue;
+    await this.session.control({ type: "work_message", message });
+    if (first && this.runtimeDurableSessionFile()) {
+      await this.enqueueTransition(async () => {
+        this.catalogPort?.assertWritable();
+        // Reload keeps the file, so its first receipt must be recoverable even before
+        // resource discovery finishes. A switch to another file still owns its own commit.
+        const sameFile = !this.replacementIntent || this.replacementIntent.kind === "reload";
+        if (this.state.lifecycle === "active" && sameFile && !this.durableSessionFileValue) {
+          await this.commitCatalogTransition({ kind: "session.saved", effect: "post_effect", instanceId: this.id }, () => {});
+        }
+      });
+    }
   }
 
   /** The Agent's last saved reply, from the Host's own copy of the conversation, so it is there after the Worker is gone too. */
   lastAgentReply(): string | undefined {
     const entries = this.journal.historyPage(undefined, 20).entries;
     for (const entry of entries.reverse()) {
+      // Don't quote an earlier assignment or the parent's copied conversation as this child's answer.
+      if (entry.workMessage || entry.source === "user") break;
       if (entry.kind !== "message" || entry.source !== "assistant") continue;
       const text = entry.content.flatMap((block) => block.type === "text" ? [block.text] : []).join("\n").trim();
       if (text) return text;
@@ -728,7 +761,8 @@ export class ManagedInstance {
     await this.disposeRuntimeOnce();
   }
 
-  shutdownForHostDrain(): Promise<void> {
+  /** A SubHost also drains the assistant's branch when its Main has crashed. */
+  shutdownForHostDrain(reason: "host_shutdown" | "host_crash" = "host_shutdown"): Promise<void> {
     if (this.hostDrainPromise) return this.hostDrainPromise;
     this.hostDrainPromise = (async () => {
       if (!this.catalogPort) {
@@ -737,7 +771,8 @@ export class ManagedInstance {
       }
       const shutdownRequestedAt = this.timestamp();
       try {
-        await this.enqueueTransition(() => this.commitCatalogTransition(
+        // A second Host crash during this drain still leaves an interrupted child, not a clean shutdown.
+        if (reason === "host_shutdown") await this.enqueueTransition(() => this.commitCatalogTransition(
           { kind: "host.shutdown.intent", effect: "pre_effect", instanceId: this.id },
           () => {
             this.shutdownRequestedAt = shutdownRequestedAt;
@@ -746,9 +781,7 @@ export class ManagedInstance {
         ));
       } catch (intentError) {
         const lastKnown = this.currentLastKnownState();
-        const recoverySessionFile = this.replacementIntent?.previousSessionFile
-          ?? this.recoverySessionFile
-          ?? this.durableSessionFileValue;
+        const recoverySessionFile = this.savedRecoveryPoint();
         try {
           await this.drainRuntimeWithoutCatalog();
         } catch (disposalError) {
@@ -800,15 +833,13 @@ export class ManagedInstance {
         || this.catalogAdmissionOperationId !== undefined
         || lastKnown.pendingCount > 0
         || this.replacementIntent !== undefined;
-      const recoverySessionFile = this.replacementIntent?.previousSessionFile
-        ?? this.recoverySessionFile
-        ?? this.durableSessionFileValue;
+      const recoverySessionFile = this.savedRecoveryPoint();
       await this.drainRuntimeWithoutCatalog();
       this.catalogAdmissionOperationId = undefined;
       this.replacementIntent = undefined;
       this.recoverySessionFile = recoverySessionFile;
       this.lastKnownValue = lastKnown;
-      this.interruptionValue = { reason: "host_shutdown", at: this.timestamp() };
+      this.interruptionValue = { reason, at: this.timestamp() };
       this.stopRequestedAt = undefined;
       this.shutdownRequestedAt = undefined;
       this.state.lifecycle = "host_lost";
@@ -820,7 +851,9 @@ export class ManagedInstance {
       this.state.activeCommandId = undefined;
       this.state.pendingSteering = 0;
       this.state.pendingFollowUp = 0;
-      this.state.lastError = "Alu Dock Host shut down; explicitly reopen to continue this session context";
+      this.state.lastError = reason === "host_crash"
+        ? (recoverySessionFile ? "Main 意外退出，子 Work 已中断。父 Work 可以发消息继续原对话。" : "子 Work 中断前没有保存可继续的会话。请让父 Work 重新分派任务。")
+        : "Alu Dock Host shut down; explicitly reopen to continue this session context";
       this.touch();
       await this.catalogPort.commit(this.catalogRecord(), {
         kind: "host.shutdown.complete",
@@ -883,6 +916,7 @@ export class ManagedInstance {
         && (this.state.lifecycle === "host_lost" || this.state.lifecycle === "runtime_error")
         && (this.recoverySessionFile !== undefined || this.durableSessionFileValue !== undefined),
       runtimeGeneration: this.runtimeGeneration,
+      supportsSessionTarget: true,
       ownerHostEpoch: this.state.lifecycle === "active" || this.state.lifecycle === "stopping" ? this.hostEpoch : undefined,
       ...(this.interruptionValue === undefined ? {} : { interruption: cloneJson(this.interruptionValue) }),
       pending: {
@@ -952,9 +986,7 @@ export class ManagedInstance {
       "changing tool expansion",
     );
     try {
-      if (expectedRuntimeGeneration !== this.runtimeGenerationValue) {
-        throw new StaleRuntimeGenerationError(expectedRuntimeGeneration, this.runtimeGenerationValue);
-      }
+      this.assertSessionTarget(expectedRuntimeGeneration);
       if (this.extensionUi.isSuspended()) throw new InstanceBusyError(this.id, "changing tool expansion during session replacement");
       this.extensionUi.setToolsExpanded(expanded);
       return this.snapshot();
@@ -973,9 +1005,7 @@ export class ManagedInstance {
       "rendering extension widgets",
     );
     try {
-      if (expectedRuntimeGeneration !== this.runtimeGenerationValue) {
-        throw new StaleRuntimeGenerationError(expectedRuntimeGeneration, this.runtimeGenerationValue);
-      }
+      this.assertSessionTarget(expectedRuntimeGeneration);
       if (this.extensionUi.isSuspended()) throw new InstanceBusyError(this.id, "rendering extension widgets during session replacement");
       this.extensionUi.setWidgetViewport(leaseToken, viewport);
     } finally {
@@ -1143,8 +1173,8 @@ export class ManagedInstance {
     return this.withProjectionRead(() => this.invokeAgent<AgentToolProjection>("tool.list", {}));
   }
 
-  async setActiveTools(names: string[], operationId = this.createCommandId()): Promise<AgentToolProjection> {
-    const configuration = await this.beginConfiguration("changing active tools", { admission: "live" });
+  async setActiveTools(names: string[], operationId = this.createCommandId(), expectedRuntimeGeneration?: number): Promise<AgentToolProjection> {
+    const configuration = await this.beginConfiguration("changing active tools", { admission: "live", expectedRuntimeGeneration });
     try {
       const projected = await this.invokeAgent<AgentToolProjection>("tool.set_active", { operationId, names: [...names] });
       await this.enqueueTransition(() => this.commitCatalogTransition(
@@ -1332,8 +1362,8 @@ export class ManagedInstance {
     return { ...result, projection: projected };
   }
 
-  async selectModel(provider: string, modelId: string, operationId = this.createCommandId()): Promise<AgentModelState> {
-    const configuration = await this.beginConfiguration("switching model", { kind: "model-settings" });
+  async selectModel(provider: string, modelId: string, operationId = this.createCommandId(), expectedRuntimeGeneration?: number): Promise<AgentModelState> {
+    const configuration = await this.beginConfiguration("switching model", { kind: "model-settings", expectedRuntimeGeneration });
     this.modelConfigurationActive = true;
     try {
       const state = await this.invokeAgent<AgentModelState>("model.set", { operationId, provider, modelId });
@@ -1363,8 +1393,23 @@ export class ManagedInstance {
     }
   }
 
-  async setThinkingLevel(level: ThinkingLevel, operationId = this.createCommandId()): Promise<AgentModelState> {
-    const configuration = await this.beginConfiguration("changing thinking level", { kind: "model-settings" });
+  async setPersistent(enabled: boolean, operationId = this.createCommandId(), expectedRuntimeGeneration?: number): Promise<void> {
+    const configuration = await this.beginConfiguration("changing persistent mode", { kind: "model-settings", expectedRuntimeGeneration });
+    try {
+      await this.invokeAgent("persistent.set", { operationId, enabled });
+      // The Worker response also carries the current model state. Its observation
+      // precedes the response; return the same snapshot a live subscriber sees.
+      await this.transitionTail;
+    } catch (error) {
+      if (error instanceof AgentMutationEffectUnknownError) throw new RuntimeEffectUnknownError(operationId, error);
+      throw error;
+    } finally {
+      this.endConfiguration(configuration);
+    }
+  }
+
+  async setThinkingLevel(level: ThinkingLevel, operationId = this.createCommandId(), expectedRuntimeGeneration?: number): Promise<AgentModelState> {
+    const configuration = await this.beginConfiguration("changing thinking level", { kind: "model-settings", expectedRuntimeGeneration });
     this.modelConfigurationActive = true;
     try {
       const state = await this.invokeAgent<AgentModelState>("thinking.set", { operationId, level });
@@ -1402,6 +1447,7 @@ export class ManagedInstance {
     operationId = this.createCommandId(),
     images?: readonly ImagePathDto[],
     attachments?: readonly AttachmentDto[],
+    expectedRuntimeGeneration?: number,
   ): Promise<CommandReceipt> {
     const inputLease = this.requireCommandStart(
       this.commandScheduler.admit({ class: "input", deferToHost: this.runtimeCompactionInProgress() }),
@@ -1410,6 +1456,7 @@ export class ManagedInstance {
     let inputImages: ImagePathDto[];
     let inputAttachments: AttachmentDto[];
     try {
+      this.assertSessionTarget(expectedRuntimeGeneration);
       inputImages = cloneInputImages(images);
       inputAttachments = cloneInputAttachments(attachments);
       if (message.trim().length === 0 && inputImages.length === 0 && inputAttachments.length === 0) {
@@ -1803,6 +1850,9 @@ export class ManagedInstance {
       }
       await this.enqueueTransition(async () => {
         this.discardAcceptedPrompt(commandId);
+        // The terminal event already explains how to restore the conversation. A
+        // late command response from that failed Worker cannot improve that advice.
+        if (this.state.lifecycle === "runtime_error") return;
         this.appendEvent("instance.error", { operationId: commandId, source: "command_background", error: messageText });
       });
       // Pi emits agent_settled from _runAgentPrompt.finally before the
@@ -2382,19 +2432,21 @@ export class ManagedInstance {
       try {
         resumeHostQueue = false;
         const request = restoreQueue ? "command.abort_restore_queue" : "command.abort";
+        const settledBefore = this.agentSettledCount;
         if (running) this.abortRequestedWhileRunning = true;
         const cleared = await this.invokeAgent<ClearedAgentQueue | null>(request, { operationId });
-        // Since Pi 1.2 a reply is busy while extensions still prepare it, and they
-        // cannot be interrupted. The Agent has recorded the stop, so the reply ends
-        // before its first request; like Pi's own Esc, do not wait for them.
-        if (running && this.agentState().isPreparing !== true) {
+        // Consume the stopped run's events before checking for idle. A preserved draft
+        // can already have started another run, which must accept its own Stop and input.
+        await this.transitionTail;
+        // During preparation the Agent recorded the stop but still awaits an extension.
+        if (running && this.agentSettledCount === settledBefore && this.agentState().isPreparing !== true) {
           await this.session.control({ type: "wait_for_idle" });
           const compactionBoundary = this.compactionBoundary;
           if (compactionBoundary) await compactionBoundary;
         }
         await this.closeRuntimeOperationBoundary(operationId);
         const receipt = restoreQueue ? await this.commitRestoredQueue(operationId, pendingBefore, cleared!, "abort") : nothingRestored;
-        if (running && this.state.execution === "running" && !this.agentState().isStreaming) {
+        if (running && this.agentSettledCount === settledBefore && this.state.execution === "running" && !this.agentState().isStreaming) {
           await this.enqueueTransition(() => this.commitCatalogTransition(
             { kind: "command.abort.completed", effect: "post_effect", operationId, instanceId: this.id },
             () => {
@@ -2515,6 +2567,9 @@ export class ManagedInstance {
       () => {
         this.stopRequestedWhileRunning = this.state.execution === "running" || this.agentState().isStreaming;
         this.stopRequestedAt = requestedAt;
+        // Stop supersedes an in-place Reload. It keeps the same file and there is
+        // no second conversation to recover if the Host stops during cleanup.
+        if (this.replacementIntent?.kind === "reload") this.replacementIntent = undefined;
         // A committed explicit stop retires this instance from its business
         // entry immediately. Cleanup continues by instance ID and must not
         // block a fresh keyed instance in a corrected or moved workspace.
@@ -2685,6 +2740,12 @@ export class ManagedInstance {
     throw new InstanceBusyError(this.id, action);
   }
 
+  private assertSessionTarget(expected: number | undefined): void {
+    if (expected !== undefined && expected !== this.runtimeGenerationValue) {
+      throw new StaleRuntimeGenerationError(expected, this.runtimeGenerationValue);
+    }
+  }
+
   private assertCommandCurrent(lease: InstanceCommandLease): void {
     if (!lease.current(this.runtimeGenerationValue)) {
       throw new StaleRuntimeGenerationError(lease.generation, this.runtimeGenerationValue);
@@ -2818,6 +2879,12 @@ export class ManagedInstance {
     this.timedExecutionValue = checkpoint.timedExecution;
   }
 
+  /** A new session may only have a reserved filename. Keep the previous
+   * saved conversation until the Worker confirms the new one is on disk. */
+  private savedRecoveryPoint(): string | undefined {
+    return this.replacementIntent?.previousSessionFile ?? this.recoverySessionFile ?? this.durableSessionFileValue;
+  }
+
   private runtimeDurableSessionFile(): string | undefined {
     const value = this.agentState().durableSessionFile;
     const projected = truncate(value, 16_384);
@@ -2830,6 +2897,7 @@ export class ManagedInstance {
     if (durable === undefined) return;
     this.durableSessionFileValue = durable;
     if (this.replacementIntent === undefined) this.recoverySessionFile = undefined;
+    else if (this.replacementIntent.kind === "reload") this.replacementIntent.previousSessionFile = durable;
   }
 
   private async withCommittedProjectionRead<T>(read: () => T): Promise<T> {
@@ -2895,6 +2963,7 @@ export class ManagedInstance {
     options: {
       admission?: "idle" | "live" | "run_preempting";
       kind?: "general" | "navigation" | "compaction" | "model-settings";
+      expectedRuntimeGeneration?: number;
     } = {},
   ): Promise<InstanceCommandLease> {
     this.catalogPort?.assertWritable();
@@ -2910,6 +2979,7 @@ export class ManagedInstance {
       if (decision.kind === "wait") await decision.forCompletion;
       await this.transitionTail;
       this.assertCommandCurrent(lease);
+      this.assertSessionTarget(options.expectedRuntimeGeneration);
       this.catalogPort?.assertWritable();
       this.assertActive();
       return lease;
@@ -2938,11 +3008,14 @@ export class ManagedInstance {
     const configuration = await this.beginConfiguration(action);
     try {
       await validateTarget?.();
+      // Private mail can wake an idle Work while Reload waits for a read or a system selection.
+      if (kind === "reload") {
+        this.assertActive();
+        if (this.state.execution === "running" || this.workerBusy() || this.compactionActive) throw new InstanceBusyError(this.id, action);
+      }
       const startedAt = this.timestamp();
       const currentDurableSessionFile = this.runtimeDurableSessionFile();
-      const previousRecoverySessionFile = currentDurableSessionFile
-        ?? this.recoverySessionFile
-        ?? this.durableSessionFileValue;
+      const previousRecoverySessionFile = currentDurableSessionFile ?? this.savedRecoveryPoint();
       const restoreCurrentSessionRecovery = (): void => {
         const durable = this.runtimeDurableSessionFile();
         this.durableSessionFileValue = durable;
@@ -2979,6 +3052,7 @@ export class ManagedInstance {
             () => { this.replacementIntent = undefined; restoreCurrentSessionRecovery(); this.touch(); },
           ));
         }
+        if (error instanceof AgentReloadBusyError) throw new InstanceBusyError(this.id, action);
         throw error;
       }
       await this.closeRuntimeOperationBoundary(operationId);
@@ -3019,11 +3093,29 @@ export class ManagedInstance {
     const changed = this.executorIdentity.model?.provider !== state.model?.provider || this.executorIdentity.model?.id !== state.model?.id;
     this.executorIdentity.model = state.model ? { provider: truncate(state.model.provider, 256) ?? "unknown", id: truncate(state.model.id, 512) ?? "unknown" } : undefined;
     this.executorIdentity.thinkingLevel = state.thinkingLevel;
-    return changed;
+    const persistentChanged = this.persistentChanged(state.persistent);
+    this.executorIdentity.persistent = state.persistent;
+    return changed || persistentChanged;
+  }
+
+  private persistentChanged(persistent: AgentModelState["persistent"]): boolean {
+    const previous = this.executorIdentity.persistent;
+    return previous?.enabled !== persistent?.enabled || previous?.overridesThinking !== persistent?.overridesThinking
+      || previous?.deadline !== persistent?.deadline || previous?.waitingUntil !== persistent?.waitingUntil;
+  }
+
+  /** These timers belong to the live session, not to the Host's catalog. */
+  private updatePersistent(persistent: AgentModelState["persistent"]): void {
+    this.executorIdentity.persistent = persistent;
+    if (this.committedSnapshotValue) {
+      const snapshot = this.committedSnapshotValue;
+      this.committedSnapshotValue = { ...snapshot, executor: { ...snapshot.executor, persistent } };
+    }
   }
 
   private appendModelChanged(state: AgentModelState): void {
     this.appendEvent("model.changed", {
+      persistent: state.persistent,
       provider: state.model?.provider ?? "unknown",
       id: state.model?.id ?? "unknown",
       thinkingLevel: state.thinkingLevel,
@@ -3115,7 +3207,8 @@ export class ManagedInstance {
       this.admissionBufferedEvents.push(received);
       return;
     }
-    if (!this.catalogPort) {
+    // A failed replacement has to release the Worker even without a durable catalog.
+    if (!this.catalogPort && event.type !== "dock_runtime_error") {
       try {
         this.handleAgentEvent(received);
         if (event.type === "conversation_checkpoint") this.installConversationCheckpoint(event);
@@ -3138,6 +3231,12 @@ export class ManagedInstance {
   private enqueueCatalogAgentEvent(received: AgentEventReceipt): Promise<void> {
     const { event } = received;
     return this.enqueueTransition(async () => {
+      // A broken Agent cannot answer again, but its Worker is still alive. Release it
+      // before offering to reopen the file. A dock_runtime_lost Worker was already reaped.
+      if (event.type === "dock_runtime_error") {
+        await this.disposeRuntimeOnce();
+        if (this.stopRequestedAt !== undefined) return; // Explicit Stop owns the terminal state.
+      }
       try {
         await this.handleCatalogAgentEvent(received);
         // Pi writes a new session during its first turn, after admission. A long tool call
@@ -3318,7 +3417,15 @@ export class ManagedInstance {
         if (observation.runtimeGeneration !== this.runtimeGenerationValue || this.state.lifecycle !== "active") return;
         if (this.executorIdentity.model?.provider === model.model?.provider
           && this.executorIdentity.model?.id === model.model?.id
-          && this.executorIdentity.thinkingLevel === model.thinkingLevel) return;
+          && this.executorIdentity.thinkingLevel === model.thinkingLevel) {
+          if (!this.persistentChanged(model.persistent)) return;
+          return {
+            kind: "persistent.observed",
+            durable: false,
+            mutate: () => this.updatePersistent(model.persistent),
+            publish: () => this.appendEvent("persistent.changed", { persistent: model.persistent }),
+          };
+        }
         return {
           kind: "model.observed",
           durable: true,
@@ -3337,8 +3444,9 @@ export class ManagedInstance {
         const reason = this.replacementIntent?.kind === "clone"
           ? "clone"
           : event.reason === "resume" || event.reason === "reload" || event.reason === "fork" ? event.reason : "new";
-        const previousDurableSessionFile = this.replacementIntent?.previousSessionFile ?? previousSessionFile;
-        const modelState = event.modelState as AgentModelState | undefined;
+        const previousDurableSessionFile = this.savedRecoveryPoint();
+        const modelState = (event.modelState as AgentModelState | undefined) ?? this.agentState().modelState;
+        const persistentChanged = this.persistentChanged(modelState.persistent);
         const operationId = this.resolveAgentEventOperationId(event);
         const requestedTrust = this.replacementIntent?.operationId === operationId
           ? this.replacementIntent?.requestedProjectTrust : undefined;
@@ -3387,12 +3495,13 @@ export class ManagedInstance {
             this.executorIdentity.sessionFile = truncate(this.agentState().sessionFile, 16_384);
             this.durableSessionFileValue = this.runtimeDurableSessionFile();
             this.recoverySessionFile = this.durableSessionFileValue === undefined ? previousDurableSessionFile : undefined;
-            this.applyModelState(modelState ?? this.agentState().modelState);
+            this.applyModelState(modelState);
             this.touch();
           },
           publish: () => {
             this.journal.resetGeneration(this.runtimeGenerationValue);
             this.appendEvent("session.replaced", { reason, previousSessionFile, sessionFile, runtimeGeneration: this.runtimeGenerationValue, cwd: this.cwdValue, piSessionId: this.executorIdentity.piSessionId, name: this.nameValue, displayName: this.projectedDisplayName(), gitBranch: this.gitBranchValue });
+            if (persistentChanged) this.appendEvent("persistent.changed", { persistent: modelState.persistent });
             if (replacedQueue.total > 0) this.appendEvent("queue.cleared", { ...replacedQueue, reason: "replacement" });
           },
           settle: () => void this.extensionUi.completeGenerationChange(),
@@ -3415,9 +3524,7 @@ export class ManagedInstance {
       case "dock_runtime_lost": {
         const runtimeLost = event.type === "dock_runtime_lost";
         const error = boundedRuntimeString(event.error, 2_048, runtimeLost ? "Runtime worker was lost" : "Runtime replacement failed");
-        const recoverySessionFile = optionalRuntimeString(event.recoverySessionFile, 16_384)
-          ?? this.replacementIntent?.previousSessionFile
-          ?? this.durableSessionFileValue;
+        const recoverySessionFile = optionalRuntimeString(event.recoverySessionFile, 16_384) ?? this.savedRecoveryPoint();
         const lastKnown = this.currentLastKnownState();
         return {
           kind: "session.runtime_error",

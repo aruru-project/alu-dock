@@ -60,7 +60,16 @@ export function projectSnapshot(snapshot: InstanceSnapshot, event: DockEvent): I
         ...snapshot.executor,
         model: provider && id ? { provider, id } : snapshot.executor.model,
         thinkingLevel,
+        persistent: event.data.persistent,
       },
+      updatedAt: event.occurredAt,
+      eventCursor: advanceCursor(snapshot, event),
+    };
+  }
+  if (event.type === "persistent.changed") {
+    return {
+      ...snapshot,
+      executor: { ...snapshot.executor, persistent: event.data.persistent },
       updatedAt: event.occurredAt,
       eventCursor: advanceCursor(snapshot, event),
     };

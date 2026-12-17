@@ -27,7 +27,6 @@ interface CodingWorkerInit extends WorkInit {
   projectTrusted: boolean;
   /** A child reports to its parent; a lead can also start children. */
   child?: ChildRole;
-  taskOperationId?: string;
   /** A child's exact tool ceiling, chosen by its parent. */
   allowedTools?: string[];
   parentConversation?: true;
@@ -84,7 +83,6 @@ export function parsePiWorkerInit(raw: unknown): PiWorkerInitOptions {
       mode: "coding",
       projectTrusted: value.projectTrusted,
       child: value.child,
-      taskOperationId: value.taskOperationId === undefined ? undefined : text(value.taskOperationId, 256, "Initial task operation"),
       allowedTools: value.allowedTools === undefined ? undefined : parseAllowedTools(value.allowedTools),
       parentConversation: value.parentConversation,
       forkFrom: value.forkFrom === undefined ? undefined : text(value.forkFrom, MAX_CONTROL_CWD_CHARS, "Source session file"),

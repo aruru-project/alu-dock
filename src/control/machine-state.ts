@@ -29,6 +29,18 @@ export interface MachineRouteRecord {
   mainInstanceId: string;
   nativeInstanceId: string;
   snapshot: InstanceSnapshot;
+  /** Only Main can grant this, on its own successful creation for the resident assistant. */
+  assistantParentCreation?: string;
+}
+
+/** Replacing a reported Work, even with the same native ID, cannot inherit a grant. */
+export function reportedRoute(previous: MachineRouteRecord | undefined, nativeInstanceId: string, snapshot: InstanceSnapshot): MachineRouteRecord {
+  const route: MachineRouteRecord = { mainInstanceId: snapshot.id, nativeInstanceId, snapshot };
+  if (previous?.assistantParentCreation && previous.mainInstanceId === snapshot.id && previous.nativeInstanceId === nativeInstanceId
+    && previous.snapshot.creationOperationId === snapshot.creationOperationId && previous.snapshot.parentId === snapshot.parentId) {
+    route.assistantParentCreation = previous.assistantParentCreation;
+  }
+  return route;
 }
 
 export interface MachineRouteRetirement {
@@ -74,6 +86,26 @@ interface MachineRouteFile {
   machineId: string;
   routes: MachineRouteRecord[];
   retiredRoutes: MachineRouteRetirement[];
+}
+
+/**
+ * Local helpers can disappear with an inventory, or Main can stop one offline.
+ * While its lead is still known, remember that the first address has been used.
+ * Generation zero retires only the address: every real generation (>= 1) is
+ * still eligible for a fresh ID. An online Stop records its stronger fence.
+ */
+function retireHelperAddresses(previous: readonly MachineRouteRecord[], next: Pick<MachineRouteFile, "routes" | "retiredRoutes">): void {
+  const leads = new Set(next.routes.filter(route => route.assistantParentCreation).map(route => route.mainInstanceId));
+  if (!leads.size) {
+    next.retiredRoutes = next.retiredRoutes.filter(item => item.runtimeGeneration > 0);
+    return;
+  }
+  const known = new Set([...next.routes, ...next.retiredRoutes].map(item => item.nativeInstanceId));
+  for (const { snapshot, nativeInstanceId } of previous) {
+    if (snapshot.parentId && leads.has(snapshot.parentId) && !known.has(nativeInstanceId)) {
+      next.retiredRoutes.push({ nativeInstanceId, runtimeGeneration: 0 });
+    }
+  }
 }
 
 export interface SubHostUpstreamRecord {
@@ -212,6 +244,22 @@ export class MainMachineState {
     });
   }
 
+  /** Revoke the parent's grants before Stop, including for machines that cannot yet receive it. */
+  async revokeAssistantChildren(parentId: string): Promise<Array<{ machineId: string; route: MachineRouteRecord }>> {
+    const retired: Array<{ machineId: string; route: MachineRouteRecord }> = [];
+    const belongs = (route: MachineRouteRecord) => route.snapshot.parentId === parentId && route.assistantParentCreation !== undefined;
+    for (const machine of await this.list()) {
+      if (!machine.routes.some(belongs)) continue;
+      await this.mutateRoute(machine.id, (file) => {
+        for (const route of file.routes.filter(belongs)) {
+          delete route.assistantParentCreation;
+          retired.push({ machineId: machine.id, route });
+        }
+      });
+    }
+    return retired;
+  }
+
   async removeRoute(mainInstanceId: string): Promise<MachineRouteRecord | undefined> {
     for (const machine of await this.list()) {
       const removed = await this.mutateRoute(machine.id, (candidate) => {
@@ -234,6 +282,7 @@ export class MainMachineState {
       const candidate = this.trustedRecord(main.machines[machineIndex] as TrustedSubHostIndexRecord);
       const usedMainInstanceIds = new Set([...this.routeValues.values()].flatMap((routes) => routes.routes.map((route) => route.mainInstanceId)));
       update(candidate, { usedMainInstanceIds });
+      retireHelperAddresses(this.routeValues.get(machineId)?.routes ?? [], candidate);
       const parsed = parseTrustedMachine(candidate);
       if (parsed.id !== machineId) throw new Error("A SubHost machine ID cannot be changed");
       const routeFile = parseMachineRouteFile({ schemaVersion: 1, machineId, routes: parsed.routes, retiredRoutes: parsed.retiredRoutes }, machineId);
@@ -300,6 +349,7 @@ export class MainMachineState {
       const current = this.routeValues.get(machineId) ?? { schemaVersion: 1 as const, machineId, routes: [], retiredRoutes: [] };
       const candidate = structuredClone(current);
       const result = work(candidate);
+      retireHelperAddresses(current.routes, candidate);
       const parsed = parseMachineRouteFile(candidate, machineId);
       assertMainRouteIdsAvailable(this.routeValues, machineId, parsed.routes);
       await writeJson(this.routePath(machineId), parsed);
@@ -492,12 +542,14 @@ function assertMainRouteIdsAvailable(
 }
 
 function parseRoute(input: unknown): MachineRouteRecord {
-  const value = object(input, "SubHost instance route"); exact(value, ["mainInstanceId", "nativeInstanceId", "snapshot"]);
+  const value = object(input, "SubHost instance route"); exact(value, ["mainInstanceId", "nativeInstanceId", "snapshot", "assistantParentCreation"]);
   const mainInstanceId = checkedId(value.mainInstanceId, "Main instance ID");
   const nativeInstanceId = text(value.nativeInstanceId, "native instance ID", 128);
   const snapshot = parseInstanceSnapshot(value.snapshot);
   if (snapshot.id !== mainInstanceId) throw new Error("Stored SubHost snapshot does not use its Main instance identity");
-  return { mainInstanceId, nativeInstanceId, snapshot };
+  if (value.assistantParentCreation === undefined) return { mainInstanceId, nativeInstanceId, snapshot };
+  if (!snapshot.parentId) throw new Error("An assistant child route must have a parent");
+  return { mainInstanceId, nativeInstanceId, snapshot, assistantParentCreation: text(value.assistantParentCreation, "parent creation", 128) };
 }
 
 function parseSubHostFile(input: unknown): SubHostUpstreamRecord {

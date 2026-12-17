@@ -1,5 +1,6 @@
 import type { AutocompleteItem } from "@earendil-works/pi-tui";
 
+import type { PersistentStatus } from "../core/agent-worker.js";
 import type { SettingDto, SettingUpdate } from "../core/config-projection.js";
 import { MODEL_SPEED_TIERS, parseModelSpeedSelection } from "../core/model-speed.js";
 
@@ -93,15 +94,26 @@ export function parseSettingCommandValue(setting: SettingDto, rawValue: string):
   return { key: setting.key, value } as SettingUpdate;
 }
 
-export function settingCompletions(settings: SettingDto[], prefix: string, child = false): AutocompleteItem[] {
+export function persistentSetting(mode: PersistentStatus): AutocompleteItem {
+  return { value: "persistent", label: "Persistent", description: mode.enabled ? "on" : "off" };
+}
+
+export function settingCompletions(settings: SettingDto[], prefix: string, child = false, persistent?: PersistentStatus): AutocompleteItem[] {
   const separator = prefix.indexOf(" ");
   if (separator < 0) {
-    return settings
+    const items: AutocompleteItem[] = settings
       .filter((setting) => settingVisible(setting) && setting.key.startsWith(prefix))
       .map((setting) => ({ value: setting.key, label: settingName(setting), description: `${formatSettingValue(setting.value)}${setting.writable ? "" : " · read-only"}` }));
+    if (persistent && "persistent".startsWith(prefix)) {
+      items.unshift(persistentSetting(persistent));
+    }
+    return items;
   }
   const key = prefix.slice(0, separator);
   const valuePrefix = prefix.slice(separator + 1);
+  if (key === "persistent" && persistent) {
+    return ["on", "off"].filter(value => value.startsWith(valuePrefix)).map(label => ({ value: `persistent ${label}`, label }));
+  }
   const setting = settings.find((candidate) => candidate.key === key);
   if (!setting?.writable || !settingVisible(setting)) return [];
   return settingValueChoices(setting, child)

@@ -15,6 +15,10 @@
 .alu-session-form { display: flex; min-height: 0; flex: 1; flex-direction: column; padding-top: 10px; }
 .alu-session-form > label { display: flex; min-height: 0; flex: 1; flex-direction: column; color: var(--alu-text-muted); font-size: var(--alu-meta-size); }
 .alu-session-form > label > span { padding: 5px 16px 0; }
+.alu-toggle-track { position: relative; width: 38px; height: 22px; flex: 0 0 auto; border: 1px solid var(--alu-border-light); border-radius: 999px; background: var(--alu-switch-track); transition: border-color .18s ease, background .18s ease; }
+.alu-toggle-track i { position: absolute; top: 3px; left: 3px; width: 14px; height: 14px; border-radius: 50%; background: var(--alu-text-faint); box-shadow: var(--alu-switch-knob-shadow); transition: transform .18s cubic-bezier(.2, .85, .2, 1), background .18s ease; }
+.alu-toggle-track.is-on { border-color: var(--alu-success-border-strong); background: var(--alu-switch-track-on); }
+.alu-toggle-track.is-on i { background: var(--alu-success); transform: translateX(16px); }
 /* Picking one of a few at once: chips that wrap, or a two-way switch. The chosen one is a selected item. */
 .alu-chips { display: flex; flex-wrap: wrap; gap: 6px; }
 .alu-chip { min-height: 30px; padding: 0 11px; cursor: pointer; border: 1px solid var(--alu-border-light); border-radius: 999px; color: var(--alu-text-dim); font-size: var(--alu-meta-size); }

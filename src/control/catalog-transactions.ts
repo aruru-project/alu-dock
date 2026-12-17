@@ -13,6 +13,7 @@ import {
 
 import type { RecoveredChildReceipt, WorkProgress } from "../core/work-progress.js";
 import { catalogBranches } from "./catalog-family.js";
+import type { MainIdentity, MainWorkAddresses } from "./work-messages.js";
 
 export type CatalogHealth = "healthy" | "mutation_faulted" | "draining";
 
@@ -156,28 +157,59 @@ export class CatalogTransactionCoordinator {
     return this.enqueue(record, context, "replace");
   }
 
+  /** Main can issue new addresses after an offline Stop. An address is not a
+   * grant: only update the same, already linked local parent and child. */
+  async updateMainAddresses(addresses: MainWorkAddresses) {
+    const changed: { id: string; parentId: string; identity: MainIdentity }[] = [];
+    await this.updateRecords({ kind: "child.identity", effect: "pre_effect" }, records => {
+      for (const record of records.values()) {
+        if (!record.parentId || !record.childGrant || record.childGrant.mainParent || !record.mainIdentity) continue;
+        const localParent = records.get(record.parentId);
+        const child = addresses.get(record.id), parent = addresses.get(record.parentId);
+        if (!localParent || !child || !parent || child.creationOperationId !== record.creationOperationId
+          || parent.creationOperationId !== localParent.creationOperationId) continue;
+        if (record.mainIdentity.child === child.id && record.mainIdentity.parent === parent.id) continue;
+        const identity = { child: child.id, parent: parent.id };
+        records.set(record.id, { ...record, mainIdentity: identity });
+        changed.push({ id: record.id, parentId: record.parentId, identity });
+      }
+      return changed.length > 0;
+    });
+    return changed;
+  }
+
   private enqueue(record: CatalogInstanceRecord, context: CatalogMutationContext, mode: "create" | "replace",
     updateChildren?: (records: Map<string, CatalogInstanceRecord>) => void): Promise<void> {
+    return this.updateRecords(context, records => {
+      validateCatalogRecord(record);
+      const previous = records.get(record.id);
+      if (mode === "create" && previous) throw new Error(`Catalog instance already exists: ${record.id}`);
+      if (mode === "replace" && !previous) {
+        // Forget may retire a crashed child while its parent's acknowledgement of the
+        // crash is still coming back. There is no remaining child whose progress to save.
+        if (context.kind === "child.progress" && context.effect === "post_effect" && record.parentId !== undefined) return false;
+        throw new Error(`Catalog instance is not committed: ${record.id}`);
+      }
+      // A late Worker checkpoint cannot change a grant or undo a new address.
+      records.set(record.id, structuredClone({
+        ...record,
+        ...(previous?.childGrant ? { childGrant: previous.childGrant } : {}),
+        ...(previous?.mainIdentity ? { mainIdentity: previous.mainIdentity } : {}),
+      }));
+      updateChildren?.(records);
+      return true;
+    });
+  }
+
+  private updateRecords(context: CatalogMutationContext, change: (records: Map<string, CatalogInstanceRecord>) => boolean): Promise<void> {
     const task = this.tail.then(async () => {
       if (this.healthValue !== "healthy") {
         if (context.effect === "post_effect") throw new CatalogEffectUnknownError(context, this.faultValue?.error);
         throw new MutationFaultedError();
       }
       try {
-        validateCatalogRecord(record);
         const records = new Map(this.projection.instances.map((item) => [item.id, item]));
-        if (mode === "create" && records.has(record.id)) throw new Error(`Catalog instance already exists: ${record.id}`);
-        if (mode === "replace" && !records.has(record.id)) {
-          // Forget may retire a crashed child while its parent's acknowledgement of the
-          // crash is still coming back. There is no remaining child whose progress to save.
-          if (context.kind === "child.progress" && context.effect === "post_effect" && record.parentId !== undefined) return;
-          throw new Error(`Catalog instance is not committed: ${record.id}`);
-        }
-        // The role and tool ceiling belong to the Work, not the particular Worker
-        // reporting its latest state. Only creation grants them, never a later commit.
-        const grant = records.get(record.id)?.childGrant;
-        records.set(record.id, structuredClone(grant === undefined ? record : { ...record, childGrant: grant }));
-        updateChildren?.(records);
+        if (!change(records)) return;
         const candidate: CatalogProjection = {
           schemaVersion: 1,
           revision: this.projection.revision + 1,

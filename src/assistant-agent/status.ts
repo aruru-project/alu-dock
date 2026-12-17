@@ -6,6 +6,8 @@ import type { Reminder } from "./reminders.js";
 export interface WorkNote {
   /** The first line of the last thing it sent her. */
   lastSaid?: string;
+  /** The mail receipt or watch whose first line she is quoting (absent in older sessions). */
+  lastSaidSource?: string;
   /** It still owes her a result for work she handed it. */
   owes?: boolean;
   unconfirmed?: boolean;
@@ -36,7 +38,8 @@ const MAX_LISTED_WORKS = 12;
  * what the Works she handed things to are doing, and her waiting reminders. Other Works are only
  * counted, so the list never crowds out the conversation.
  */
-export function renderStatus(input: StatusInput): string {
+export function renderStatus(input: StatusInput) {
+  const workQuotes: Array<string | null> = [];
   const lines = [`[现状 · ${localMinute(input.now)} ${WEEKDAYS[input.now.getDay()]}] 这是 Dock 自动附上的，不是主人说的话。`, `叫醒你的：${input.wokenBy}`];
   if (!input.dockTools) {
     lines.push("你的 Dock tools 现在关着：派不了 Work，也看不到别的 Work。要动手的事先告诉主人，他在输入框发 /dock-tools on 就能打开。");
@@ -47,7 +50,11 @@ export function renderStatus(input: StatusInput): string {
     const others = input.works.filter((work) => work.id !== input.selfId && work.parentId === undefined && !mine.includes(work));
     if (mine.length > 0) {
       lines.push("你派出去或在跟着的 Work：");
-      for (const work of mine.slice(0, MAX_LISTED_WORKS)) lines.push(`- ${describeWork(work, input.now, input.notes.get(work.id), work.parentId === input.selfId)}`);
+      for (const work of mine.slice(0, MAX_LISTED_WORKS)) {
+        const note = input.notes.get(work.id);
+        if (note?.lastSaid) workQuotes.push(note.lastSaidSource ?? null);
+        lines.push(`- ${describeWork(work, input.now, note, work.parentId === input.selfId)}`);
+      }
       if (mine.length > MAX_LISTED_WORKS) lines.push(`- 还有 ${mine.length - MAX_LISTED_WORKS} 个，用 dock_list 看。`);
       // Each idle child Work keeps a process and a line here until she stops it.
       if (mine.some((work) => work.parentId === input.selfId && work.lifecycle === "active" && work.execution === "idle" && !input.notes.get(work.id)?.owes && !input.notes.get(work.id)?.unconfirmed)) {
@@ -61,7 +68,7 @@ export function renderStatus(input: StatusInput): string {
     for (const reminder of input.reminders.slice(0, MAX_LISTED_WORKS)) lines.push(`- ${localMinute(new Date(reminder.at))} ${firstLine(reminder.text)}（#${reminder.id}）`);
     if (input.reminders.length > MAX_LISTED_WORKS) lines.push(`- 还有 ${input.reminders.length - MAX_LISTED_WORKS} 条。`);
   }
-  return lines.join("\n");
+  return { content: lines.join("\n"), details: workQuotes.length > 0 ? { workQuotes } : undefined };
 }
 
 function describeWork(work: ObservedInstanceStatus, now: Date, note: WorkNote | undefined, child: boolean): string {

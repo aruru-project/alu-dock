@@ -1,8 +1,8 @@
 mod presentation;
 pub use presentation::*;
-use std::collections::HashSet;
 use std::{
-    collections::HashMap,
+    borrow::Cow,
+    collections::{HashMap, HashSet},
     sync::{Arc, Mutex},
 };
 
@@ -10,13 +10,34 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::{
-    ClientError, DockClient, ImagePath, InstanceSnapshot, PendingMessage, Result,
+    ClientError, DockClient, ImagePath, InstanceSnapshot, PendingMessage, Result, SourceKind,
     capabilities::{
         ABORT as ABORT_CAPABILITIES, ABORT_RESTORE_QUEUE as ABORT_RESTORE_QUEUE_CAPABILITIES,
         BASH as BASH_CAPABILITIES, QUEUE as QUEUE_CAPABILITIES, RUN_ABORT_RESTORE_QUEUE_V1,
         submit as submit_capabilities,
     },
 };
+
+const PERSISTENT_COMMAND: &str = "persistent";
+
+// Pi separates an extension command from its arguments at the first ASCII
+// space. Only normalize that separator, never whitespace inside the arguments.
+fn persistent_input(message: &str) -> Option<Cow<'_, str>> {
+    // JavaScript also treats a pasted byte-order mark as whitespace.
+    let whitespace = |c: char| c.is_whitespace() || c == '\u{feff}';
+    let message = message.trim_start_matches(whitespace);
+    let rest = message
+        .strip_prefix('/')?
+        .strip_prefix(PERSISTENT_COMMAND)?;
+    match rest.chars().next() {
+        None | Some(' ') => Some(Cow::Borrowed(message)),
+        Some(c) if whitespace(c) => Some(Cow::Owned(format!(
+            "/{PERSISTENT_COMMAND} {}",
+            &rest[c.len_utf8()..]
+        ))),
+        _ => None,
+    }
+}
 
 /// One shell command line, the same bound the Host applies to `bash.run`.
 pub const MAX_BASH_COMMAND_CHARS: usize = 8_000;
@@ -55,6 +76,8 @@ pub struct SubmitResult {
 #[serde(rename_all = "camelCase")]
 struct SubmitParams<'a> {
     operation_id: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    expected_runtime_generation: Option<u64>,
     instance_id: &'a str,
     message: &'a str,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -163,24 +186,39 @@ impl DockClient {
         operation_id: Option<&str>,
     ) -> Result<SubmitResult> {
         validate_submit_content(message, attachment_file_ids, images)?;
+        let command = persistent_input(message);
+        let checked_epoch = if command.is_some() {
+            let has_files = !attachment_file_ids.is_empty() || !images.is_empty();
+            Some(
+                self.check_persistent_command(instance_id, has_files)
+                    .await?,
+            )
+        } else {
+            None
+        };
         let generated = Uuid::new_v4().to_string();
         let operation_id = operation_id.unwrap_or(&generated);
         let attachments = (!attachment_file_ids.is_empty()).then_some(attachment_file_ids);
         let images = (!images.is_empty()).then_some(images);
-        let capabilities = submit_capabilities(attachments.is_some(), images.is_some());
-        let result: SubmitResult = self
-            .request(
+        let mut capabilities = submit_capabilities(attachments.is_some(), images.is_some());
+        let expected_runtime_generation = command
+            .as_ref()
+            .and_then(|_| self.session_generation(&mut capabilities));
+        let (result, _): (SubmitResult, _) = self
+            .request_with_hello(
                 "command.submit",
                 &SubmitParams {
                     operation_id,
+                    expected_runtime_generation,
                     instance_id,
-                    message,
+                    message: command.as_deref().unwrap_or(message),
                     attachments,
                     images,
                     delivery,
                 },
                 &capabilities,
                 Some(operation_id),
+                checked_epoch.as_deref(),
             )
             .await?;
         if result.receipt.operation_id != operation_id
@@ -193,6 +231,37 @@ impl DockClient {
             });
         }
         Ok(result)
+    }
+
+    async fn check_persistent_command(&self, instance_id: &str, has_files: bool) -> Result<String> {
+        if has_files {
+            return Err(ClientError::Action {
+                code: "persistent_command_unavailable",
+                message: "/persistent 只接收文字。消息和附件没有发送，请移除附件后重试。",
+            });
+        }
+        // A Main's hello doesn't describe the target SubHost. Old Workers
+        // treat unknown commands as prompts, so ask this Work specifically.
+        let (catalog, epoch) = self
+            .commands_with_host_epoch(instance_id, Some(PERSISTENT_COMMAND))
+            .await?;
+        if !catalog.commands.iter().any(|entry| {
+            entry.name == PERSISTENT_COMMAND
+                && matches!(
+                    entry.source.kind,
+                    SourceKind::BuiltIn | SourceKind::Extension
+                )
+        }) {
+            return Err(ClientError::Action {
+                code: "persistent_command_unavailable",
+                message: if catalog.truncated {
+                    "未能确认这个 Work 有 /persistent 命令，消息没有发送。请刷新命令列表后重试。"
+                } else {
+                    "这个 Work 没有 /persistent 命令，消息没有发给模型。请更新工作所在机器的 Dock 后重试。"
+                },
+            });
+        }
+        Ok(epoch)
     }
 
     pub async fn dequeue_messages(
@@ -383,12 +452,33 @@ fn validate_submit_content(
 mod tests {
     use super::*;
 
+    // A pasted command must not fall through to the model on an older Worker.
+    #[test]
+    fn pasted_persistent_commands_keep_their_arguments_but_not_the_leading_whitespace() {
+        for (text, command) in [
+            ("/persistent", "/persistent"),
+            (" \n\t/persistent", "/persistent"),
+            ("/persistent\u{3000}on  a\nb", "/persistent on  a\nb"),
+            ("\u{feff}/persistent\u{feff}off", "/persistent off"),
+        ] {
+            assert_eq!(persistent_input(text).as_deref(), Some(command));
+        }
+        for text in [
+            "ordinary /persistent on",
+            "/persistent-other",
+            "/persistent/extra",
+        ] {
+            assert!(persistent_input(text).is_none());
+        }
+    }
+
     #[test]
     fn attachment_only_submit_is_valid_and_projects_file_ids() {
         let attachments = vec!["file-a".to_owned(), "file-b".to_owned()];
         validate_submit_content("   ", &attachments, &[]).expect("attachment-only submit");
         let value = serde_json::to_value(SubmitParams {
             operation_id: "operation",
+            expected_runtime_generation: None,
             instance_id: "instance",
             message: "",
             attachments: Some(&attachments),
@@ -408,6 +498,7 @@ mod tests {
     fn text_only_submit_omits_optional_payloads_and_image_capability() {
         let value = serde_json::to_value(SubmitParams {
             operation_id: "operation",
+            expected_runtime_generation: None,
             instance_id: "instance",
             message: "hello",
             attachments: None,
@@ -429,6 +520,7 @@ mod tests {
         validate_submit_content("", &[], &images).expect("image-only submit");
         let value = serde_json::to_value(SubmitParams {
             operation_id: "operation",
+            expected_runtime_generation: None,
             instance_id: "instance",
             message: "",
             attachments: None,

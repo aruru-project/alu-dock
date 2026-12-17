@@ -56,7 +56,7 @@ import {
 } from "../core/managed-instance.js";
 import { InvalidHistoryCursorError } from "../core/instance-event-journal.js";
 import type { JsonObject } from "../core/json-value.js";
-import { AgentCompactionKnownFailureError, AgentConversationCursorError, AgentInvalidSettingValueError, AgentInvalidTreeTargetError, AgentModelNotFoundError, AgentQueryTimeoutError, AgentSettingsWriteError, AgentUnavailableBeforeEffectError, AgentUnknownToolError } from "../core/agent-worker.js";
+import { AgentCompactionKnownFailureError, AgentConversationCursorError, AgentInvalidSettingValueError, AgentInvalidTreeTargetError, AgentModelNotFoundError, AgentPersistentUnsupportedError, AgentQueryTimeoutError, AgentSettingsWriteError, AgentUnavailableBeforeEffectError, AgentUnknownToolError } from "../core/agent-worker.js";
 import { PublishedFileUnavailableError } from "../core/published-file.js";
 import { ResourceContentError } from "../core/resource-content.js";
 import { DeliverableUnavailableError } from "../core/instance-deliverables.js";
@@ -240,6 +240,8 @@ export class DockHost {
     };
     this.registry.bindDockToolsMutationPort({
       childModels: async () => this.childModels ? await this.childModels.read() : { models: [] },
+      setPersistent: async (instanceId, enabled, operationId, expectedRuntimeGeneration) =>
+        observationStatus((await this.setPersistent({ instanceId, enabled, operationId, expectedRuntimeGeneration })).instance),
       speed: async (instanceId, operationId, selection) => {
         if (selection !== undefined) return this.operationLedger.run(operationId, "settings.update", { instanceId, update: { key: "modelSpeed", value: selection } }, () => this.registry.updateSetting(instanceId, { key: "modelSpeed", value: selection }, operationId));
         const setting = (await this.registry.get(instanceId).getSettings()).find(item => item.key === "modelSpeed");
@@ -250,22 +252,7 @@ export class DockHost {
       stop: async (instanceId, operationId) => { const result = await this.registry.stop(instanceId, operationId); return observationStatus(result.instance); },
       create: (input) => this.operationLedger.run(systemToolOperation(input.operationId, "intent"), "dock.create", input, () => createDockSystem(systemPort, input)),
       system: (input) => readDockSystem(systemPort, input),
-      send: async (input) => {
-        const result = await this.instanceManager.submit({
-          operationId: input.operationId,
-          instanceId: input.instanceId,
-          message: input.message,
-          delivery: input.delivery,
-        });
-        return {
-          target: this.registry.observationStatus(result.instance.id),
-          receipt: {
-            delivery: result.receipt.delivery,
-            queued: result.receipt.queued,
-            acceptedAt: result.receipt.acceptedAt,
-          },
-        };
-      },
+      send: (input) => this.instanceManager.deliverWork(input),
     });
     this.faultDrainTimeoutMs = Math.max(1, options.faultDrainTimeoutMs ?? 5_000);
     this.initialize = options.initialize;
@@ -345,6 +332,14 @@ export class DockHost {
       return task;
     })).then(() => {});
     return this.startupRecovery;
+  }
+
+  private setPersistent(params: Extract<ControlRequest, { type: "persistent.set" }>["params"]) {
+    return this.operationLedger.run(params.operationId, "persistent.set", params, async () => {
+      const instance = this.registry.get(params.instanceId);
+      await instance.setPersistent(params.enabled, params.operationId, params.expectedRuntimeGeneration);
+      return { instance: instance.snapshot() };
+    });
   }
 
   private async reopenInstance(params: Extract<ControlRequest, { type: "instance.reopen" }>["params"]): Promise<ReopenResult> {
@@ -1067,16 +1062,20 @@ export class DockHost {
         return;
       }
       case "model.set": {
-        const result=await this.operationLedger.run(request.params.operationId,request.type,request.params,async()=>{const instance=this.registry.get(request.params.instanceId);await instance.selectModel(request.params.provider,request.params.modelId,request.params.operationId);return {instance:instance.snapshot(),settingsWrite:{persisted:true as const}};});
+        const result=await this.operationLedger.run(request.params.operationId,request.type,request.params,async()=>{const instance=this.registry.get(request.params.instanceId);await instance.selectModel(request.params.provider,request.params.modelId,request.params.operationId,request.params.expectedRuntimeGeneration);return {instance:instance.snapshot(),settingsWrite:{persisted:true as const}};});
         this.sendSuccessAndEnd(socket,request.requestId,result); return;
       }
+      case "persistent.set": {
+        this.sendSuccessAndEnd(socket, request.requestId, await this.setPersistent(request.params));
+        return;
+      }
       case "thinking.set": {
-        const result=await this.operationLedger.run(request.params.operationId,request.type,request.params,async()=>{const instance=this.registry.get(request.params.instanceId);const state=await instance.setThinkingLevel(request.params.level,request.params.operationId);return {actualLevel:state.thinkingLevel,availableThinkingLevels:state.availableThinkingLevels,instance:instance.snapshot(),settingsWrite:{persisted:true as const}};});
+        const result=await this.operationLedger.run(request.params.operationId,request.type,request.params,async()=>{const instance=this.registry.get(request.params.instanceId);const state=await instance.setThinkingLevel(request.params.level,request.params.operationId,request.params.expectedRuntimeGeneration);return {actualLevel:state.thinkingLevel,availableThinkingLevels:state.availableThinkingLevels,instance:instance.snapshot(),settingsWrite:{persisted:true as const}};});
         this.sendSuccessAndEnd(socket,request.requestId,result); return;
       }
       case "tool.list": { const instance=this.registry.get(request.params.instanceId); const result=await instance.listTools(); this.sendSuccessAndEnd(socket,request.requestId,{...result,instance:instance.snapshot()}); return; }
       case "tool.set_active": {
-        const result=await this.operationLedger.run(request.params.operationId,request.type,request.params,async()=>{const instance=this.registry.get(request.params.instanceId);const tools=await instance.setActiveTools(request.params.names,request.params.operationId);return {...tools,instance:instance.snapshot()};});
+        const result=await this.operationLedger.run(request.params.operationId,request.type,request.params,async()=>{const instance=this.registry.get(request.params.instanceId);const tools=await instance.setActiveTools(request.params.names,request.params.operationId,request.params.expectedRuntimeGeneration);return {...tools,instance:instance.snapshot()};});
         this.sendSuccessAndEnd(socket,request.requestId,result); return;
       }
       case "settings.get": { const instance=this.registry.get(request.params.instanceId); this.sendSuccessAndEnd(socket,request.requestId,{settings:await instance.getSettings()}); return; }
@@ -1860,6 +1859,7 @@ function mapControlError(error: unknown): { code: string; message: string; retry
   if (error instanceof QueueCapacityError) return { code: "queue_capacity", message: error.message };
   if (error instanceof InstanceAdmissionPendingError) return { code: "admission_pending", message: error.message };
   if (error instanceof InstanceBusyError) return { code: "instance_busy", message: error.message };
+  if (error instanceof AgentPersistentUnsupportedError) return { code: "persistent_unsupported", message: error.message };
   if (error instanceof AgentModelNotFoundError) return { code: "model_not_found", message: error.message };
   if (error instanceof AgentUnknownToolError) return { code: "unknown_tool", message: error.message };
   if (error instanceof AgentInvalidSettingValueError) return { code: "settings_invalid", message: error.message };

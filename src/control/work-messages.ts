@@ -1,9 +1,15 @@
-import { INITIAL_WORK_PROGRESS, type WorkProgress } from "../core/work-progress.js";
-import { shortenLastWords, type DockToolsRequest, type DockToolsResult, type WorkMessage, type WorkMessageSender } from "../core/dock-tools.js";
+import { INITIAL_WORK_PROGRESS, unconfirmedDelivery, type WorkProgress } from "../core/work-progress.js";
+import { shortenLastWords, type DockToolsRequest, type DockToolsResult, type WorkDelivery, type WorkDeliveryReceipt, type WorkMessage, type WorkMessageSender } from "../core/dock-tools.js";
 import type { InstanceSnapshot } from "../core/instance-dto.js";
+import type { CatalogInstanceRecord } from "../core/catalog.js";
 import type { ObservedInstanceStatus } from "../core/instance-observation.js";
 import type { ManagedInstance } from "../core/managed-instance.js";
-import { observationStatus } from "./instance-observation-service.js";
+import { matchToolTarget, observationStatus } from "./instance-observation-service.js";
+
+/** Main may have taken a report even though its answer did not make it back. */
+export class UnconfirmedParentDelivery extends Error {
+  constructor() { super("Main did not confirm delivery. Your parent may already have received the message."); }
+}
 
 /** Who receives a Work message: a Work this Host runs, or the parent on Main of a child Work here. */
 export interface WorkMessageRecipient {
@@ -19,15 +25,25 @@ interface WorkMessagesPort {
   children(parentId: string): InstanceSnapshot[];
   /** A child Work's parent while it can take messages: one running here, or the resident assistant on Main. */
   parent(child: InstanceSnapshot): WorkMessageRecipient | undefined;
-  save?(childId: string, progress: WorkProgress, effect: "pre_effect" | "post_effect"): Promise<void>;
+  save?(childId: string, progress: WorkProgress, effect: "pre_effect" | "post_effect", mainIdentity?: MainIdentity): Promise<void>;
   now(): string;
 }
 
 /** The IDs Main gave a child Work created on this SubHost and its parent; the parent names them by these. */
-interface MainIdentity { child: string; parent?: string }
+export type MainIdentity = NonNullable<CatalogInstanceRecord["mainIdentity"]>;
+export type WorkAddress = Pick<InstanceSnapshot, "id" | "creationOperationId">;
+export type MainWorkAddresses = ReadonlyMap<string, WorkAddress>;
 
 type SendRequest = Extract<DockToolsRequest, { type: "send" }>;
 type WorkMessageResult = Extract<DockToolsResult, { type: "work_message" }>;
+
+/** A selector already matches a local child's name or prefix. A peer's ID
+ * or exact key wins; another name or prefix match requires the caller to choose. */
+export function childAliasRoute(sourceId: string, selector: string, works: readonly InstanceSnapshot[]): "local" | "ambiguous" | { peer: string } {
+  const matches = matchToolTarget(sourceId, works.filter(item => !item.parentId && item.id !== sourceId), selector);
+  if ("exact" in matches) return { peer: matches.exact.id };
+  return matches.aliases.length ? "ambiguous" : "local";
+}
 
 /**
  * What a child Work owes its parent, counted by the numbers of the parent's messages to it; its task counts
@@ -36,6 +52,9 @@ type WorkMessageResult = Extract<DockToolsResult, { type: "work_message" }>;
  * apart, so none undoes another.
  */
 interface Ledger extends WorkProgress {
+  /** A Stop may already have retired this ledger before its own receipt is sent.
+   * In-flight actions still see the last address assigned to this child. */
+  mainIdentity?: MainIdentity;
   /** The parent's interrupts and stops of it still under way. */
   takingBack: number;
   /**
@@ -44,8 +63,6 @@ interface Ledger extends WorkProgress {
    */
   held: Array<() => void>;
 }
-
-const owes = (ledger: Ledger): boolean => Math.max(ledger.answered, ledger.closed) < ledger.handed;
 
 /**
  * Messages between a Work and its own child Works on the Host that runs the child Work, and whether each
@@ -58,20 +75,12 @@ export class WorkMessages {
   private readonly ledgers = new Map<string, Ledger>();
   /** Per recipient, so the messages between one pair arrive in the order they were sent. */
   private readonly deliveries = new Map<string, Promise<void>>();
-  private readonly mainIdentities = new Map<string, MainIdentity>();
 
   constructor(private readonly port: WorkMessagesPort) {}
 
   /** Creation alone hands the child no task. */
   childStarted(childId: string, progress: WorkProgress = INITIAL_WORK_PROGRESS): void {
-    this.ledgers.set(childId, { ...progress, takingBack: 0, held: [] });
-  }
-
-  async issueFirstTask(id: string): Promise<void> {
-    const ledger = this.ledger(id);
-    if (ledger.next !== 0) return;
-    ledger.next = 1;
-    await this.save(id, ledger, "pre_effect");
+    Object.assign(this.ledger(childId), progress);
   }
 
   restoreInbox(id: string, progress: WorkProgress): void {
@@ -80,21 +89,23 @@ export class WorkMessages {
     if (progress.checkedThrough !== undefined) ledger.checkedThrough = Math.max(ledger.checkedThrough ?? -1, progress.checkedThrough);
   }
 
-  async receivedFirstTask(id: string): Promise<void> {
-    const ledger = this.ledger(id);
-    if (ledger.handed >= 0) return;
-    ledger.handed = 0;
-    await this.save(id, ledger);
+  /** A top-level Work accepts peer messages in the same order as its other Work messages. */
+  async toPeer(target: ManagedInstance, message: WorkDelivery["message"]): Promise<WorkDeliveryReceipt> {
+    if (target.parentId !== undefined || message.from.relation !== "peer") throw new Error("Only top-level Works can exchange peer messages. Check dock_list.");
+    if (target.snapshot().lifecycle !== "active") throw new Error("That Work is not running. Check dock_list before sending another message.");
+    await this.deliver(target, message);
+    return { type: "work_message", to: "peer", target: observationStatus(target.snapshot()), acceptedAt: this.port.now() };
+  }
+
+  isChildId(id: string, selector: string): boolean {
+    return id === selector || this.mainId(id) === selector;
   }
 
   /** The source's own child Work that `target` names, by ID, Main's ID, key, name or ID prefix. */
   ownChild(source: InstanceSnapshot, target: string): InstanceSnapshot | "ambiguous" | undefined {
-    const children = this.port.children(source.id);
-    const mainId = (child: InstanceSnapshot) => this.mainIdentities.get(child.id)?.child;
-    const exact = children.find((child) => child.id === target || mainId(child) === target) ?? children.find((child) => child.key === target);
-    if (exact) return exact;
-    const matches = children.filter((child) => child.name === target || child.id.startsWith(target) || mainId(child)?.startsWith(target) === true);
-    return matches.length > 1 ? "ambiguous" : matches[0];
+    const matches = matchToolTarget(source.id, this.port.children(source.id), target, id => this.mainId(id));
+    if ("exact" in matches) return matches.exact;
+    return matches.aliases.length > 1 ? "ambiguous" : matches.aliases[0];
   }
 
   /** A child Work's message to its parent, or a parent's message to its own child Work. */
@@ -107,13 +118,18 @@ export class WorkMessages {
       // What this result answers: the parent messages the child had read when it sent it.
       const settlesThrough = Math.min(request.readThrough ?? ledger?.handed ?? 0, ledger ? ledger.next - 1 : Number.MAX_SAFE_INTEGER);
       const done = request.done === true;
-      await this.deliver(parent, { type: "message", from: this.childSender(source), text: request.message, ...(done ? { done, settlesThrough } : {}) }, () => {
-        // Before anything queued after it is decided, such as Dock's notice that this child left.
-        if (done && ledger && settlesThrough > ledger.answered) {
-          ledger.answered = Math.max(ledger.answered, settlesThrough);
-          return this.save(source.id, ledger);
-        }
-      });
+      try {
+        await this.deliver(parent, { type: "message", from: this.childSender(source), text: request.message, ...(done ? { done, settlesThrough } : {}) }, () => {
+          // Before anything queued after it is decided, such as Dock's notice that this child left.
+          if (done && ledger && settlesThrough > ledger.answered) {
+            ledger.answered = settlesThrough;
+            return this.save(source.id, ledger);
+          }
+        });
+      } catch (error) {
+        if (error instanceof UnconfirmedParentDelivery) return { type: "work_message", to: "parent", unconfirmed: true };
+        throw error;
+      }
       return { type: "work_message", to: "parent", acceptedAt: this.port.now(), ...(done ? { done } : {}) };
     }
     if (request.done !== undefined) throw new Error("done marks a child Work's result for its parent; leave it out when you message a child Work.");
@@ -122,20 +138,24 @@ export class WorkMessages {
   }
 
   /** A parent's message to its own child Work; a parent on Main sends it through Main. */
-  async toChild(parent: WorkParent, text: string, child: ManagedInstance): Promise<WorkMessageResult> {
-    if (child.snapshot().lifecycle !== "active") throw new Error("That child Work is no longer running, so it cannot receive messages. Check it with dock_list.");
+  async toChild(parent: WorkParent, text: string, child: ManagedInstance, initial?: { task: true; mainIdentity?: MainIdentity }): Promise<WorkDeliveryReceipt> {
+    if (child.parentId !== parent.id || child.snapshot().lifecycle !== "active") throw new Error("That child Work is no longer running, so it cannot receive messages. Check it with dock_list.");
     const ledger = this.ledger(child.id);
-    const number = Math.max(1, ledger.next); // 0 belongs only to the initial spawn prompt.
-    ledger.next = number + 1;
+    const number = initial ? 0 : Math.max(1, ledger.next);
+    ledger.next = Math.max(ledger.next, number + 1);
     await this.deliver(child, async () => {
-      // Never send a number another Host run could reuse.
-      await this.save(child.id, ledger, "pre_effect");
-      return { type: "message", from: { relation: "parent", id: parent.id, name: parent.name }, text, number };
+      // Save the number and Main's IDs before a fast child can answer, even before spawn returns.
+      await this.save(child.id, ledger, "pre_effect", initial?.mainIdentity);
+      if (initial?.mainIdentity) this.rememberMainIdentity(child.id, initial.mainIdentity);
+      // Check ownership with the local ID above, but quote the same address that Main's
+      // list and the parent's other messages use, including on the very first request.
+      const id = ledger.mainIdentity?.parent ?? parent.id;
+      return { type: "message", from: { relation: "parent", id, name: parent.name }, text, number, ...(initial ? { task: true } : {}) };
     }, () => {
       ledger.handed = Math.max(ledger.handed, number);
       return this.save(child.id, ledger);
     });
-    return { type: "work_message", to: "child", target: this.forParent(child.snapshot()), acceptedAt: this.port.now(), number };
+    return { type: "work_message", to: "child", target: parentView(observationStatus(child.snapshot()), ledger.mainIdentity), acceptedAt: this.port.now(), number };
   }
 
   /**
@@ -153,13 +173,14 @@ export class WorkMessages {
    * too. Nothing changes until `answered` says whether the request went through; stop reports that come
    * meanwhile are decided then.
    */
-  takeBack(childId: string): { settlesThrough: number; answered(succeeded: boolean): Promise<void> } {
+  takeBack(childId: string) {
     const ledger = this.ledger(childId);
     const through = ledger.next - 1;
     ledger.takingBack += 1;
     return {
       settlesThrough: through,
-      answered: async (succeeded) => {
+      forParent: (status: ObservedInstanceStatus) => parentView(status, ledger.mainIdentity),
+      answered: async (succeeded: boolean) => {
         ledger.takingBack -= 1;
         if (succeeded) {
           ledger.closed = Math.max(ledger.closed, through);
@@ -174,34 +195,41 @@ export class WorkMessages {
   /** A child Work is stopping or crashed. Its parent hears of it once if a result was still owed, unless the parent is leaving too. */
   childLeaving(child: ManagedInstance): void {
     const ledger = this.ledgers.get(child.id);
-    if (ledger) this.leaving(child, ledger);
+    if (ledger) this.leaving(child.snapshot(), ledger, child);
   }
 
-  private leaving(child: ManagedInstance, ledger: Ledger): void {
+  interruptedChildStopped(snapshot: InstanceSnapshot): void {
+    const ledger = this.ledgers.get(snapshot.id);
+    if (ledger) this.leaving(snapshot, ledger);
+  }
+
+  private leaving(snapshot: InstanceSnapshot, ledger: Ledger, live?: ManagedInstance): void {
     if (ledger.takingBack > 0) {
-      ledger.held.push(() => this.leaving(child, ledger));
+      ledger.held.push(() => this.leaving(snapshot, ledger, live));
       return;
     }
-    if (!owes(ledger)) return;
-    const snapshot = child.snapshot();
+    // An interrupted child has no Worker left to check its inbox. Stop settles any
+    // unconfirmed delivery as well; no reply to it can come after retirement.
+    const through = () => live ? ledger.handed : unconfirmedDelivery(ledger) ?? ledger.handed;
+    const owes = () => Math.max(ledger.answered, ledger.closed) < through();
+    if (!owes()) return;
     const parent = snapshot.parentId === undefined ? undefined : this.port.parent(snapshot);
     if (!parent) return;
+    const from = this.childSender(snapshot, ledger);
     const crashed = snapshot.lifecycle === "runtime_error";
-    const lastWords = child.lastAgentReply();
-    // Decided when its turn comes: a final result queued before it may settle everything yet. Nothing follows,
-    // so everything that reached it is settled once the notice arrives; one that failed to arrive is sent
-    // again when the child is seen leaving next, as it is for stopping and then stopped.
-    let through = ledger.handed;
+    const lastWords = live?.lastAgentReply();
+    // Decide again when its turn comes: a final result ahead of the notice can still settle it.
+    let settlesThrough: number;
     void this.deliver(parent, () => {
-      if (!owes(ledger)) return undefined;
-      through = ledger.handed;
+      if (!owes()) return undefined;
+      settlesThrough = through();
       return {
-        type: "child_stopped", from: this.childSender(snapshot), reason: crashed ? "crashed" : "stopped",
+        type: "child_stopped", from, reason: crashed ? "crashed" : "stopped",
         ...(crashed && snapshot.lastError ? { error: shortenLastWords(snapshot.lastError) } : {}),
         ...(lastWords === undefined ? {} : { lastWords: shortenLastWords(lastWords) }),
-        settlesThrough: through,
+        settlesThrough,
       };
-    }, () => { ledger.closed = Math.max(ledger.closed, through); return this.save(child.id, ledger); }).catch(() => { /* The parent's Worker is gone as well. */ });
+    }, () => { ledger.closed = Math.max(ledger.closed, settlesThrough); return this.save(snapshot.id, ledger); }).catch(() => { /* The parent's Worker is gone as well. */ });
   }
 
   private async reportUnreported(source: InstanceSnapshot, request: Extract<DockToolsRequest, { type: "unreported_stop" }>, ledger: Ledger | undefined): Promise<Extract<DockToolsResult, { type: "unreported_stop" }>> {
@@ -214,9 +242,9 @@ export class WorkMessages {
     }
     const readThrough = request.readThrough ?? ledger?.handed ?? 0;
     // The parent took back all that turn carried; a newer message that reaches it is owed a report again.
-    if (ledger && readThrough <= ledger.closed) return { type: "unreported_stop", notified: false };
+    if (ledger && readThrough <= Math.max(ledger.answered, ledger.closed)) return { type: "unreported_stop", notified: false };
     await this.deliver(parent, {
-      type: "child_stopped", from: this.childSender(source), reason: request.reason,
+      type: "child_stopped", from: this.childSender(source, ledger), reason: request.reason,
       ...(request.error === undefined ? {} : { error: request.error }),
       ...(request.lastWords === undefined ? {} : { lastWords: request.lastWords }),
       settlesThrough: readThrough,
@@ -226,21 +254,32 @@ export class WorkMessages {
 
   /** What Main calls a child Work created here through Main, and its parent. */
   rememberMainIdentity(childId: string, identity: MainIdentity): void {
-    this.mainIdentities.set(childId, identity); // forgotten with the catalog record, never while still reachable
+    this.ledger(childId).mainIdentity = identity;
+  }
+
+  mainId(id: string): string | undefined { return this.ledgers.get(id)?.mainIdentity?.child; }
+
+  /** Old reports keep their address. A wait already in progress moves with
+   * the child, in between reports addressed before and after reconnection. */
+  changeAddress(id: string, identity: MainIdentity, parent?: ManagedInstance): void {
+    const old = this.mainId(id) ?? id;
+    this.rememberMainIdentity(id, identity);
+    if (!parent || old === identity.child) return;
+    void this.inOrder(parent.id, () => parent.childAddressChanged(old, identity.child))
+      .catch(() => { /* Reopening the parent reads the new addresses from the catalog. */ });
   }
 
   /** A child Work's status as its parent knows it, under the IDs Main gave them. */
-  forParent(child: InstanceSnapshot): ObservedInstanceStatus {
-    const status = observationStatus(child);
-    const main = this.mainIdentities.get(child.id);
-    return main === undefined ? status : { ...status, id: main.child, ...(main.parent === undefined ? {} : { parentId: main.parent }) };
+  forParent(child: InstanceSnapshot, status = observationStatus(child)): ObservedInstanceStatus {
+    return this.addressedToParent(child.id, status);
+  }
+
+  addressedToParent(id: string, status: ObservedInstanceStatus): ObservedInstanceStatus {
+    return parentView(status, this.ledgers.get(id)?.mainIdentity);
   }
 
   forget(instanceIds: readonly string[]): void {
-    for (const id of instanceIds) {
-      this.ledgers.delete(id);
-      this.mainIdentities.delete(id);
-    }
+    for (const id of instanceIds) this.ledgers.delete(id);
   }
 
   private ledger(childId: string): Ledger {
@@ -249,12 +288,12 @@ export class WorkMessages {
     return ledger;
   }
 
-  private save(id: string, { held: _held, takingBack: _takingBack, ...progress }: Ledger, effect: "pre_effect" | "post_effect" = "post_effect"): Promise<void> | undefined {
-    return this.port.save?.(id, progress, effect);
+  private save(id: string, { held: _held, takingBack: _takingBack, mainIdentity: _address, ...progress }: Ledger, effect: "pre_effect" | "post_effect" = "post_effect", mainIdentity?: MainIdentity): Promise<void> | undefined {
+    return this.port.save?.(id, progress, effect, mainIdentity);
   }
 
-  private childSender(child: InstanceSnapshot): WorkMessageSender {
-    return { relation: "child", id: this.mainIdentities.get(child.id)?.child ?? child.id, name: child.displayName };
+  private childSender(child: InstanceSnapshot, ledger = this.ledgers.get(child.id)): WorkMessageSender {
+    return { relation: "child", id: ledger?.mainIdentity?.child ?? child.id, name: child.displayName };
   }
 
   /**
@@ -262,16 +301,23 @@ export class WorkMessages {
    * and `delivered` runs as soon as it arrived, before the next one is decided.
    */
   private deliver(recipient: WorkMessageRecipient, message: WorkMessage | (() => WorkMessage | undefined | Promise<WorkMessage>), delivered?: () => void | Promise<void>): Promise<void> {
-    const previous = this.deliveries.get(recipient.id) ?? Promise.resolve();
-    const delivery = previous.then(async () => {
+    return this.inOrder(recipient.id, async () => {
       const decided = typeof message === "function" ? await message() : message;
       if (decided === undefined) return;
       await recipient.deliverWorkMessage(decided);
       await delivered?.();
     });
+  }
+
+  private inOrder(id: string, action: () => Promise<void>): Promise<void> {
+    const delivery = (this.deliveries.get(id) ?? Promise.resolve()).then(action);
     const tail = delivery.then(() => undefined, () => undefined);
-    this.deliveries.set(recipient.id, tail);
-    void tail.finally(() => { if (this.deliveries.get(recipient.id) === tail) this.deliveries.delete(recipient.id); });
+    this.deliveries.set(id, tail);
+    void tail.finally(() => { if (this.deliveries.get(id) === tail) this.deliveries.delete(id); });
     return delivery;
   }
+}
+
+function parentView(status: ObservedInstanceStatus, main?: MainIdentity): ObservedInstanceStatus {
+  return main === undefined ? status : { ...status, id: main.child, ...(main.parent === undefined ? {} : { parentId: main.parent }) };
 }

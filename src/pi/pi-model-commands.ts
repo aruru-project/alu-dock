@@ -34,10 +34,12 @@ export function projectPiModelState(
   model: Model<Api> | undefined,
   thinkingLevel: ThinkingLevel,
   availableThinkingLevels: readonly ThinkingLevel[],
+  persistent: AgentModelState["persistent"],
 ): AgentModelState {
   return {
     model: model === undefined ? undefined : { provider: model.provider, id: model.id },
     thinkingLevel,
     availableThinkingLevels: [...availableThinkingLevels],
+    persistent,
   };
 }

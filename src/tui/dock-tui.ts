@@ -40,6 +40,7 @@ import { ExtensionTextDialog } from "./extension-text-dialog.js";
 import { ExtensionWidgetSurface } from "./extension-widget-surface.js";
 import { drainFullHistory, HISTORY_PAGE_SIZE, reconcileFlowingEvents } from "./history-pagination.js";
 import { PendingQueueTray } from "./pending-queue.js";
+import { persistentModelHint, persistentTiming, thinkingSummary } from "./persistent.js";
 import { prependRestoredQueueText, submissionRecovery } from "./queue-restoration.js";
 import {
   abortingActivity,
@@ -59,6 +60,7 @@ import { SessionTreeSurface } from "./session-tree-surface.js";
 import {
   formatSettingValue,
   parseSettingCommandValue,
+  persistentSetting,
   settingChoiceValue,
   settingCompletions,
   settingName,
@@ -68,6 +70,7 @@ import {
 } from "./settings-controls.js";
 import { editorTheme, paint } from "./theme.js";
 import { FixedActionDialog, WorkModalFrame } from "./work-modal.js";
+import { isChildWaitResult, isWorkMessage, workMessageChoices } from "./work-messages.js";
 import localControlCommandNames from "../shared/local-control-command-names.json" with { type: "json" };
 
 const SUBMITTING_FEEDBACK_DELAY_MS = 200;
@@ -137,6 +140,7 @@ export async function runDockTui(
   let commands: CommandDto[] = [];
   let terminalProgressEnabled = false;
   let replacementHistoryGeneration: number | undefined;
+  let replacementMenuNotice: string | undefined;
   let replacementBufferedEvents: DockEvent[] = [];
   let navigationHistoryToken: string | undefined;
   let navigationBufferedEvents: DockEvent[] = [];
@@ -223,6 +227,7 @@ export async function runDockTui(
     if (event.runtimeGeneration === lastEventGeneration && event.sequence <= lastEventSequence) return;
     lastEventGeneration = event.runtimeGeneration;
     lastEventSequence = event.sequence;
+    const wasPersistent = instance.executor.persistent?.enabled;
     instance = projectSnapshot(instance, event);
     status.update(instance);
     pendingQueue.apply(event);
@@ -247,6 +252,7 @@ export async function runDockTui(
       initialHistoryLoading = false;
       initialBufferedEvents = [];
       replacementHistoryGeneration = event.runtimeGeneration;
+      replacementMenuNotice = undefined;
       replacementBufferedEvents = [event];
       conversation.reset();
       conversation.addNotice("Loading replacement session history…");
@@ -281,6 +287,9 @@ export async function runDockTui(
       activeExtensionDialog.closeFromHost();
     }
     if (event.type === "settings.changed") applyLiveSetting(event.data.key, event.data.value);
+    if (wasPersistent && !instance.executor.persistent) {
+      conversation.addNotice("Persistent turned off. This model doesn't support it; switching back won't turn it on again.");
+    }
     if (event.type === "model.changed") {
       const read = ++speedRead;
       const generation = instance.runtimeGeneration;
@@ -535,7 +544,7 @@ export async function runDockTui(
       return;
     }
     if (text === localCommands.help) {
-      conversation.addNotice(workHelpText());
+      conversation.addNotice(workHelpText(commands.some(command => command.name === "persistent")));
       tui.requestRender();
       return;
     }
@@ -670,7 +679,11 @@ export async function runDockTui(
       return;
     }
     if (text === localCommands.context_changes) {
-      await showContextChanges();
+      await showRecordedText("context");
+      return;
+    }
+    if (command === localCommands.work_messages) {
+      await showRecordedText("messages");
       return;
     }
     if ([localCommands.install, localCommands.config, localCommands.login].some((name) => text === name || text.startsWith(`${name} `))) {
@@ -761,7 +774,22 @@ export async function runDockTui(
     try {
       if (!requireCoherentControl()) return;
       const attachments = draftAttachmentIds.length === 0 ? undefined : [...draftAttachmentIds];
-      await client.prompt(instance.id, message, delivery, operationId, undefined, attachments);
+      const persistent = /^\s*\/persistent(?:\s|$)/u.test(message);
+      const session = instance;
+      if (persistent) {
+        if (attachments) throw new Error("/persistent takes text only. Remove the attachments before trying again.");
+        if (!session.supportsSessionTarget) {
+          // An old SubHost without the command would submit the text as a prompt.
+          const catalog = await client.commands(session.id, "persistent");
+          if (!catalog.commands.some(item => item.name === "persistent" && (item.source.kind === "extension" || item.source.kind === "built-in"))) {
+            throw new Error("This Work has no /persistent command. Update Alu Dock on its machine first.");
+          }
+          if (session.runtimeGeneration !== instance.runtimeGeneration) throw new Error("The conversation changed. Check the current session before trying again.");
+        }
+      }
+      const text = persistent ? message.trimStart().replace(/^\/persistent\s/u, "/persistent ") : message;
+      await client.prompt(session.id, text, delivery, operationId, undefined, attachments,
+        persistent && session.supportsSessionTarget ? session.runtimeGeneration : undefined);
       if (attachments !== undefined) draftAttachmentIds = [];
       // A successful admission receipt is not a model run. The stream's
       // run.started or command.handled event alone closes submitting.
@@ -898,13 +926,16 @@ export async function runDockTui(
   }
 
   async function chooseModel(): Promise<void> {
+    const generation = instance.runtimeGeneration;
     blockEditorSubmit();
     showStatus("loading models");
     try {
       const catalog = await client.models(instance.id);
+      if (!stillInSession(generation, localCommands.model, catalog.instance)) return;
       if (catalog.truncated) conversation.addNotice(`Showing ${catalog.models.length} of ${catalog.total} models.`, true);
       const selected = await showModelPicker(catalog.models);
-      if (selected) await switchModel(selected.provider, selected.id);
+      if (!stillInSession(generation, localCommands.model)) return;
+      if (selected) await switchModel(selected.provider, selected.id, generation);
       else showStatus("model unchanged");
     } catch (error) {
       showError(error);
@@ -929,7 +960,7 @@ export async function runDockTui(
       models.map((model) => ({
         value: `${model.provider}/${model.id}`,
         label: terminalSafe(model.name),
-        description: `${terminalSafe(model.provider)}/${terminalSafe(model.id)}${model.reasoning ? " · reasoning" : ""}`,
+        description: [persistentModelHint(model, instance.executor.persistent?.enabled), `${model.provider}/${model.id}`, model.reasoning ? "reasoning" : ""].filter(Boolean).join(" · "),
       })),
       currentKey,
       "type name/provider/id · ↑↓ choose · Enter switch · Esc cancel",
@@ -1123,20 +1154,21 @@ export async function runDockTui(
   }
 
   async function chooseSetting(requestedKey?: SettingDto["key"]): Promise<void> {
+    const generation = instance.runtimeGeneration;
     blockEditorSubmit();
     showStatus("loading settings");
     tui.requestRender();
     try {
       settings = (await client.settings(instance.id)).settings;
-      const key = requestedKey ?? await showChoicePicker(
-        "Work settings",
-        settings.filter(settingVisible).map((setting) => ({
-          value: setting.key,
-          label: settingName(setting),
-          description: `${formatSettingValue(setting.value)} · ${setting.source}${setting.writable ? "" : " · read-only"}${setting.reloadRequired ? " · reload" : ""}${setting.hostRestartRequired ? " · restart Alu Dock" : ""}`,
-        })),
-      );
+      const items: AutocompleteItem[] = settings.filter(settingVisible).map((setting) => ({
+        value: setting.key,
+        label: settingName(setting),
+        description: `${formatSettingValue(setting.value)} · ${setting.source}${setting.writable ? "" : " · read-only"}${setting.reloadRequired ? " · reload" : ""}${setting.hostRestartRequired ? " · restart Alu Dock" : ""}`,
+      }));
+      if (instance.executor.persistent) items.unshift(persistentSetting(instance.executor.persistent));
+      const key = requestedKey ?? await showChoicePicker("Work settings", items);
       if (!key) { showStatus("settings unchanged"); return; }
+      if (key === "persistent") { await changePersistent(undefined, generation); return; }
       const setting = settings.find((candidate) => candidate.key === key);
       if (!setting || !settingVisible(setting)) {
         conversation.addNotice("No acceleration tier is listed for this model.", true);
@@ -1178,7 +1210,59 @@ export async function runDockTui(
     }
   }
 
+  // A picker can outlive its session, even while its initial list is still loading.
+  function stillInSession(generation: number, command: string, page?: InstanceSnapshot): boolean {
+    if (generation === instance.runtimeGeneration && (!page || page.runtimeGeneration === generation)) return true;
+    const notice = `The session changed. Run ${command} again in the current session.`;
+    // A fast confirmation may arrive while the new transcript is still replacing the loading notice.
+    if (replacementHistoryGeneration !== undefined) replacementMenuNotice = notice;
+    conversation.addNotice(notice, true);
+    tui.requestRender();
+    return false;
+  }
+
+  async function changePersistent(value?: string, generation = instance.runtimeGeneration): Promise<void> {
+    if (!stillInSession(generation, localCommands.settings)) return;
+    const current = instance.executor.persistent;
+    if (!current) {
+      conversation.addNotice("Persistent isn't available here. Use /model to look for a supported model.", true);
+      tui.requestRender();
+      return;
+    }
+    blockEditorSubmit();
+    try {
+      const selected = value ?? await showFixedActions(
+        "Persistent",
+        [thinkingSummary(instance.executor), ...persistentTiming(instance)],
+        [
+          { value: "on", label: "On", description: current.overridesThinking ? "Takes priority over regular thinking" : "Keeps your thinking level" },
+          { value: "off", label: "Off" },
+        ],
+        current.enabled ? "on" : "off",
+      );
+      if (!selected) { showStatus("Persistent unchanged"); return; }
+      if (selected !== "on" && selected !== "off") {
+        conversation.addNotice("Use /settings persistent on or /settings persistent off.", true);
+        return;
+      }
+      if (!requireCoherentControl() || !stillInSession(generation, localCommands.settings)) return;
+      showStatus(`turning Persistent ${selected}`);
+      await client.setPersistent(instance.id, selected === "on", undefined, generation);
+      if (instance.runtimeGeneration === generation) showStatus(`Persistent set to ${selected}`);
+    } catch (error) {
+      showError(error);
+    } finally {
+      restoreEditorSubmit();
+      tui.setFocus(editor);
+      tui.requestRender();
+    }
+  }
+
   async function updateSettingFromCommand(target: string): Promise<void> {
+    if (target === "persistent" || target.startsWith("persistent ")) {
+      await changePersistent(target.slice("persistent".length).trim() || undefined);
+      return;
+    }
     const separator = target.indexOf(" ");
     if (separator < 1) {
       conversation.addNotice("Usage: /settings KEY VALUE", true);
@@ -1221,11 +1305,13 @@ export async function runDockTui(
   }
 
   async function chooseTools(): Promise<void> {
+    const generation = instance.runtimeGeneration;
     blockEditorSubmit();
     showStatus("loading tools");
     tui.requestRender();
     try {
       const catalog = await client.tools(instance.id);
+      if (!stillInSession(generation, localCommands.tools, catalog.instance)) return;
       let tools = catalog.tools;
       if (catalog.truncated) conversation.addNotice(`Showing ${tools.length} of ${catalog.total} tools.`, true);
       while (true) {
@@ -1235,11 +1321,13 @@ export async function runDockTui(
           undefined,
           "Enter toggles · Esc done",
         );
+        if (!stillInSession(generation, localCommands.tools)) return;
         if (selected === undefined) break;
         const active = new Set(tools.filter((tool) => tool.active).map((tool) => tool.name));
         if (active.has(selected)) active.delete(selected); else active.add(selected);
         if (!requireCoherentControl()) return;
-        const result = await client.setActiveTools(instance.id, [...active].sort());
+        const result = await client.setActiveTools(instance.id, [...active].sort(), undefined, sessionTarget(generation));
+        if (!stillInSession(generation, localCommands.tools, result.instance)) return;
         tools = result.tools;
         if (result.truncated) conversation.addNotice(`Showing ${tools.length} of ${result.total} tools.`, true);
         showStatus(`tool ${selected} toggled`);
@@ -1261,7 +1349,7 @@ export async function runDockTui(
     tui.requestRender();
     try {
       if (!requireCoherentControl()) return;
-      const result = await client.setActiveTools(instance.id, names);
+      const result = await client.setActiveTools(instance.id, names, undefined, sessionTarget());
       conversation.addNotice(`Active tools: ${result.tools.filter((tool) => tool.active).map((tool) => tool.name).join(", ") || "none"}.`);
       if (result.truncated) conversation.addNotice(`Showing ${result.tools.length} of ${result.total} tools.`, true);
       showStatus("tools updated");
@@ -1270,18 +1358,21 @@ export async function runDockTui(
   }
 
   async function chooseThinking(): Promise<void> {
+    const generation = instance.runtimeGeneration;
     blockEditorSubmit();
     showStatus("loading thinking levels");
     tui.requestRender();
     try {
       const result = await client.models(instance.id);
+      if (!stillInSession(generation, localCommands.thinking, result.instance)) return;
       const selected = await showFixedActions(
-        "Thinking level",
-        [`Current: ${instance.executor.thinkingLevel ?? "off"}`],
+        "Thinking preference",
+        [thinkingSummary(instance.executor)],
         result.availableThinkingLevels.map((level) => ({ value: level, label: level })),
         instance.executor.thinkingLevel,
       );
-      if (selected && isThinkingLevel(selected)) await switchThinking(selected);
+      if (!stillInSession(generation, localCommands.thinking)) return;
+      if (selected && isThinkingLevel(selected)) await switchThinking(selected, generation);
       else showStatus("thinking unchanged");
     } catch (error) { showError(error); }
     finally { restoreEditorSubmit(); tui.setFocus(editor); tui.requestRender(); }
@@ -1741,36 +1832,46 @@ export async function runDockTui(
     finally { restoreEditorSubmit(); tui.setFocus(editor); tui.requestRender(); }
   }
 
-  /** System prompt and model-context changes are recorded outside the chat; read one in full. */
-  async function showContextChanges(): Promise<void> {
+  /** Browse recorded items by their history identity, never by matching a live message's text. */
+  async function showRecordedText(kind: "context" | "messages"): Promise<void> {
+    const generation = instance.runtimeGeneration;
+    const messages = kind === "messages";
+    const subject = messages ? "Work record" : "context change";
+    const command = messages ? localCommands.work_messages : localCommands.context_changes;
     blockEditorSubmit();
-    showStatus("reading context changes");
+    showStatus(`reading ${subject}s`);
     tui.requestRender();
     try {
       // One read view for the whole scan and the records opened from it.
       const view: ConversationReadContext = {};
-      const changes: ConversationHistoryEntryDto[] = [];
+      const matches: ConversationHistoryEntryDto[] = [];
       // Only what names an edited record is kept for the whole conversation, not its text.
       const records = new Map<string, HistoryEntryDto>();
       let cursor: string | undefined;
       let read = 0;
       do {
         const page = await client.conversationHistory(instance.id, cursor, MAX_CONVERSATION_HISTORY_ITEMS, view);
+        if (!stillInSession(generation, command)) return;
         for (const item of [...page.entries].reverse()) {
-          records.set(item.entry.entryId, { ...item.entry, content: [] });
-          if (item.entry.systemPrompt !== undefined || item.entry.contextEdit === "replace") changes.push(item);
+          if (messages) {
+            if (isWorkMessage(item.entry) || isChildWaitResult(item.entry)) matches.push(item);
+          } else {
+            records.set(item.entry.entryId, { ...item.entry, content: [] });
+            if (item.entry.systemPrompt !== undefined || item.entry.contextEdit === "replace") matches.push(item);
+          }
         }
         read += page.entries.length;
         cursor = page.hasEarlier ? page.nextCursor : undefined;
-        if (cursor !== undefined) { showStatus(`reading context changes · ${read.toLocaleString()} records read`); tui.requestRender(); }
+        if (cursor !== undefined) showStatus(`reading ${subject}s · ${read.toLocaleString()} records read`);
       } while (cursor !== undefined);
-      if (changes.length === 0) {
-        conversation.addNotice("This conversation has no system prompt or model context changes yet.");
-        showStatus("no context changes");
+      if (matches.length === 0) {
+        showStatus(messages
+          ? "No Work messages or dock_wait results are saved yet. If one just arrived, try /work-messages again shortly."
+          : "This conversation has no system prompt or model context changes yet.");
         return;
       }
-      showStatus(`${changes.length} context ${changes.length === 1 ? "change" : "changes"}`);
-      const items = changes.map((item, index) => ({
+      showStatus(`${matches.length} ${subject}${matches.length === 1 ? "" : "s"}`);
+      const items = messages ? workMessageChoices(matches) : matches.map((item, index) => ({
         value: String(index),
         label: item.entry.systemPrompt
           ? systemPromptChangeText(item.entry.systemPrompt)
@@ -1779,15 +1880,19 @@ export async function runDockTui(
       }));
       let selected: string | undefined;
       while (true) {
-        selected = await showChoicePicker("Context changes · newest first", items, selected);
-        const change = selected === undefined ? undefined : changes[Number(selected)];
-        if (!change) break;
+        if (!stillInSession(generation, command)) return;
+        selected = await showChoicePicker(messages ? "Work messages · newest first" : "Context changes · newest first", items, selected);
+        if (selected === undefined || !stillInSession(generation, command)) break;
+        const index = Number(selected);
+        const item = matches[index]!;
+        const title = messages ? items[index]!.label
+          : item.entry.systemPrompt ? "System prompt change" : "Model context replacement";
         const reader = new DocumentReader(
-          change.entry.systemPrompt ? "System prompt change" : "Model context replacement",
+          title,
           true,
           () => Math.max(4, Math.floor(terminal.rows * 0.9) - 2),
           () => tui.requestRender(),
-          { origin: "as recorded in this conversation", failure: "Couldn't read this change. The conversation may have moved on; run /context-changes again." },
+          { origin: "as recorded in this conversation", failure: `Couldn't read this ${subject}. The conversation may have moved on; run ${command} again.` },
         );
         let close!: () => void;
         const closed = new Promise<void>((resolve) => { close = resolve; });
@@ -1795,7 +1900,7 @@ export async function runDockTui(
         const frame = new WorkModalFrame(reader);
         const overlay = tui.showOverlay(frame, { width: "96%", maxHeight: "94%", anchor: "center", margin: 0 });
         tui.setFocus(frame);
-        void reader.load((signal) => readRecordText(change, view, signal));
+        void reader.load((signal) => readRecordText(item, view, signal));
         try { await closed; }
         finally { reader.dispose(); overlay.hide(); }
       }
@@ -1809,7 +1914,9 @@ export async function runDockTui(
    * text under what it is.
    */
   async function readRecordText(item: ConversationHistoryEntryDto, view: ConversationReadContext, signal: AbortSignal): Promise<{ text: string }> {
-    const blocks = item.entry.content.map((block) => block.type === "text" || block.type === "thinking" ? block.text : "");
+    const waitResult = isChildWaitResult(item.entry);
+    const blocks = item.entry.content.map(block =>
+      block.type === "text" || block.type === "thinking" || (waitResult && block.type === "tool_result") ? block.text : "");
     if (!item.contentComplete) {
       blocks.length = 0;
       let cursor: string | undefined;
@@ -1817,25 +1924,32 @@ export async function runDockTui(
         signal.throwIfAborted();
         const page = await client.conversationContent(instance.id, item.contentRef, cursor, view);
         for (const chunk of page.chunks) {
-          if (chunk.type === "text" || chunk.type === "thinking") blocks[chunk.blockIndex] = `${blocks[chunk.blockIndex] ?? ""}${chunk.text}`;
+          if (chunk.type === "text" || chunk.type === "thinking" || (waitResult && chunk.type === "tool_result")) {
+            blocks[chunk.blockIndex] = `${blocks[chunk.blockIndex] ?? ""}${chunk.text}`;
+          }
         }
         cursor = page.complete ? undefined : page.nextCursor;
       } while (cursor !== undefined);
     }
+    if (isWorkMessage(item.entry) || waitResult) return { text: blocks.join("") };
     const change = item.entry.systemPrompt;
     if (change === undefined) return { text: blocks.filter((block) => block.length > 0).join("\n\n") };
     const texts = blocks.flatMap((block, index) => block.length > 0 ? [`${systemPromptBlockLabel(change.blocks[index])}\n${"─".repeat(24)}\n${block}`] : []);
     return { text: [systemPromptChangeDetail(change), ...texts].join("\n\n") };
   }
 
-  async function switchModel(provider: string, modelId: string): Promise<void> {
+  function sessionTarget(generation = instance.runtimeGeneration): number | undefined {
+    return instance.supportsSessionTarget ? generation : undefined;
+  }
+
+  async function switchModel(provider: string, modelId: string, generation = instance.runtimeGeneration): Promise<void> {
     blockEditorSubmit();
     showStatus(`switching to ${provider}/${modelId}`);
     tui.requestRender();
     try {
       if (!requireCoherentControl()) return;
-      await client.setModel(instance.id, provider, modelId);
-      showStatus(`model ${modelId}`);
+      const result = await client.setModel(instance.id, provider, modelId, undefined, sessionTarget(generation));
+      if (stillInSession(generation, localCommands.model, result.instance)) showStatus(`model ${modelId}`);
     } catch (error) {
       showError(error);
     } finally {
@@ -1844,14 +1958,16 @@ export async function runDockTui(
     }
   }
 
-  async function switchThinking(level: ThinkingLevel): Promise<void> {
+  async function switchThinking(level: ThinkingLevel, generation = instance.runtimeGeneration): Promise<void> {
     blockEditorSubmit();
-    showStatus(`thinking ${level}`);
+    showStatus(`saving thinking preference: ${level}`);
     tui.requestRender();
     try {
       if (!requireCoherentControl()) return;
-      const result = await client.setThinking(instance.id, level);
-      showStatus(`thinking ${result.instance.executor.thinkingLevel ?? level}`);
+      const result = await client.setThinking(instance.id, level, undefined, sessionTarget(generation));
+      if (stillInSession(generation, localCommands.thinking, result.instance)) {
+        showStatus(`thinking preference: ${result.instance.executor.thinkingLevel ?? level}`);
+      }
     } catch (error) {
       showError(error);
     } finally {
@@ -1890,7 +2006,6 @@ export async function runDockTui(
     ]);
     if (replacementHistoryGeneration !== generation) return;
 
-    conversation.reset();
     let reconciled: DockEvent[] = [];
     if (projectionLoad.status === "fulfilled") {
       const projection = projectionLoad.value;
@@ -1921,6 +2036,7 @@ export async function runDockTui(
       }
       status.update(instance);
       restoreTerminalTitle();
+      conversation.reset();
       conversation.applyHistory(historyEntries, false);
       conversation.applyReplay(reconciled, false);
       if (!full.ok) conversation.addNotice("Some earlier messages could not be reloaded. The messages shown here are ready to use; run /reload to try again.", true);
@@ -1930,11 +2046,14 @@ export async function runDockTui(
       replacementBufferedEvents = [];
       replacementHistoryGeneration = undefined;
       reconciled = reconcileFlowingEvents([], buffered);
+      conversation.reset();
       conversation.addNotice("Conversation history could not be reloaded. Run /reload to try again.", true);
       conversation.applyReplay(reconciled, false);
       conversation.setToolsExpanded(instance.toolsExpanded);
     }
 
+    if (replacementMenuNotice) conversation.addNotice(replacementMenuNotice, true);
+    replacementMenuNotice = undefined;
     if (settingsLoad.status === "fulfilled") {
       settings = settingsLoad.value.settings;
       for (const setting of settings) applyLiveSetting(setting.key, setting.value);
@@ -2035,7 +2154,7 @@ export async function runDockTui(
                 .map((model) => ({
                   value: `${terminalSafe(model.provider)}/${terminalSafe(model.id)}`,
                   label: terminalSafe(model.name),
-                  description: `${terminalSafe(model.provider)}/${terminalSafe(model.id)}`,
+                  description: [persistentModelHint(model, instance.executor.persistent?.enabled), `${terminalSafe(model.provider)}/${terminalSafe(model.id)}`].filter(Boolean).join(" · "),
                 }))
                 .filter((model) => model.value.toLowerCase().includes(prefix.toLowerCase()));
             } catch {
@@ -2044,12 +2163,20 @@ export async function runDockTui(
           },
         };
       }
+      if (command.name === "persistent") {
+        return {
+          ...command,
+          getArgumentCompletions: (prefix: string) => ["on", "off", "status"]
+            .filter(value => value.startsWith(prefix))
+            .map(value => ({ value, label: value })),
+        };
+      }
       if (command.name === "settings" || command.name === "speed") {
         return {
           ...command,
           getArgumentCompletions: (prefix: string) => command.name === "speed"
             ? settingCompletions(settings, `modelSpeed ${prefix}`, !!instance.parentId).map(item => ({ ...item, value: item.value.slice("modelSpeed ".length) }))
-            : settingCompletions(settings, prefix, !!instance.parentId),
+            : settingCompletions(settings, prefix, !!instance.parentId, instance.executor.persistent),
         };
       }
       if (command.name === "tools") {
@@ -2360,8 +2487,15 @@ export async function runDockTui(
         if (rebuiltHistory === undefined) {
           for (const event of next.initial.page.events) onEvent(event, true);
         } else {
+          // The fresh read replaces the entire transcript, including live entries
+          // and any pending branch read from the interrupted stream.
+          replacementHistoryGeneration = undefined;
+          replacementBufferedEvents = [];
+          navigationHistoryToken = undefined;
+          navigationBufferedEvents = [];
           instance = next.initial.instance;
-          pendingQueue.reset(next.initial.pendingMessages);
+          restoreTerminalTitle();
+          conversation.reset();
           conversation.applyHistory(rebuiltHistory, false);
           conversation.applyBootstrapReplay(next.initial.page.events);
           conversation.setToolsExpanded(instance.toolsExpanded);
@@ -2493,7 +2627,8 @@ export function formatWorkStatus(snapshot: InstanceSnapshot): string {
     `Status: ${humanInstanceStatus(snapshot.lifecycle, snapshot.execution)}`,
     `Session: ${terminalSafe(snapshot.name || "(unnamed)")}${snapshot.key === undefined ? "" : ` [${terminalSafe(snapshot.key)}]`}`,
     `Work cwd: ${terminalSafe(snapshot.cwd)}${snapshot.gitBranch === undefined ? "" : ` (${terminalSafe(snapshot.gitBranch)})`}`,
-    `Model: ${model} · thinking ${terminalSafe(snapshot.executor.thinkingLevel ?? "off")}`,
+    `Model: ${model} · ${thinkingSummary(snapshot.executor)}`,
+    ...persistentTiming(snapshot),
     `Saved session: ${snapshot.executor.sessionFile === undefined ? "available after the first message" : "available"}`,
   ].join("\n");
 }
@@ -2563,7 +2698,7 @@ function numericSetting(settings: SettingDto[], key: SettingDto["key"], fallback
   return typeof value === "number" && Number.isFinite(value) ? value : fallback;
 }
 
-export function workHelpText(): string {
+export function workHelpText(hasPersistentCommand = false): string {
   return [
     "CONVERSATION",
     "  /tree                    browse or navigate branches",
@@ -2575,13 +2710,15 @@ export function workHelpText(): string {
     "  /compact [INSTRUCTIONS]   shorten conversation context",
     "PI",
     "  /model [PROVIDER/MODEL]   choose a model",
-    "  /thinking [LEVEL]         set reasoning effort",
+    "  /thinking [LEVEL]         set regular thinking preference",
+    ...(hasPersistentCommand ? ["  /persistent on|off|status  control Persistent for this Work"] : []),
     "  /tools [NAME…]            choose active tools",
     "  /settings [KEY VALUE]     inspect or update settings",
     "  /reload                   reload Pi files and commands",
     "  /resources                inspect loaded Pi files and warnings",
     "  /context-changes          read system prompt and model context changes",
     "WORK",
+    "  /work-messages            read Work messages and dock_wait results",
     "  /speed [TIER [all]]       standard / fast / ultrafast; all: children",
     "  /speed inherit           follow parent, otherwise standard",
     "  /steer MESSAGE            redirect the current response",
@@ -2627,6 +2764,7 @@ export function commandCatalog(commands: CommandDto[]): Array<{ name: string; de
     { name: localControlCommandNames.compact, description: "shorten conversation context", argumentHint: "INSTRUCTIONS" },
     { name: localControlCommandNames.config, description: "show the separate Pi CLI command" },
     { name: localControlCommandNames.context_changes, description: "read system prompt and model context changes" },
+    { name: localControlCommandNames.work_messages, description: "read Work messages and dock_wait results in full" },
     { name: localControlCommandNames.detach, description: "leave Work while the work keeps running" },
     { name: localControlCommandNames.follow, description: "send a message after the current response", argumentHint: "MESSAGE" },
     { name: localControlCommandNames.fork, description: "choose an earlier prompt and return it to the editor" },
@@ -2643,7 +2781,7 @@ export function commandCatalog(commands: CommandDto[]): Array<{ name: string; de
     { name: localControlCommandNames.status, description: "refresh work status" },
     { name: localControlCommandNames.steer, description: "redirect the current response", argumentHint: "MESSAGE" },
     { name: localControlCommandNames.stop, description: "end this work and remove it from Dock" },
-    { name: localControlCommandNames.thinking, description: "choose or set thinking level", argumentHint: "LEVEL" },
+    { name: localControlCommandNames.thinking, description: "choose or set regular thinking preference", argumentHint: "LEVEL" },
     { name: localControlCommandNames.speed, description: "choose request speed and scope; inherit follows the parent", argumentHint: "standard|fast|ultrafast [all] | inherit" },
     { name: localControlCommandNames.tools, description: "choose active tools", argumentHint: "NAME…" },
     { name: localControlCommandNames.tree, description: "browse and choose a point in the current Pi session tree" },

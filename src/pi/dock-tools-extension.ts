@@ -1,8 +1,12 @@
+import type { WorkResultDelivery } from "../core/instance-dto.js";
+import { workResultMarker } from "../core/work-message.js";
 import type { WorkRecovery, WorkProgress } from "../core/work-progress.js";
 import type { WorkMessageReceipts } from "./work-message-receipts.js";
 import { randomUUID } from "node:crypto";
-import type { BoundaryResult, ExtensionAPI, ExtensionContext, ExtensionFactory, ToolExecutionEndEvent } from "@earendil-works/pi-coding-agent";
-import { getSupportedThinkingLevels } from "@earendil-works/pi-ai";
+import type { AgentSession, BoundaryResult, ExtensionAPI, ExtensionContext, ExtensionFactory } from "@earendil-works/pi-coding-agent";
+import type { Api, Model } from "@earendil-works/pi-ai";
+import { describePiModel } from "./pi-model-list.js";
+import { AgentInvalidDeliveryModeError } from "../core/agent-worker.js";
 
 import {
   DOCK_REPORT_TOOL,
@@ -21,7 +25,6 @@ import {
   watchNoticeEntry,
   workMessageEntry,
   WORK_WAKE_TYPE,
-  type DescribedModel,
   type ModelFacts,
 } from "../worker/dock-tools-client.js";
 import { ChildMessages } from "../worker/child-messages.js";
@@ -34,7 +37,7 @@ export const DOCK_TOOL_NAMES: readonly string[] = TOP_LEVEL_DOCK_TOOLS.map((tool
 export const CHILD_DOCK_TOOL_NAMES: readonly string[] = [DOCK_REPORT_TOOL];
 /** What a lead child Work uses on its own child Works besides its dock_send (card #674); it reaches no other Work. */
 const LEAD_DOCK_TOOLS: readonly DockToolDefinition[] = TOP_LEVEL_DOCK_TOOLS.filter((tool) =>
-  [DOCK_SPAWN_TOOL, "dock_wait", "dock_models", "dock_interrupt", "dock_stop", "dock_list", "dock_inspect"].includes(tool.name));
+  [DOCK_SPAWN_TOOL, "dock_wait", "dock_models", "dock_persistent", "dock_interrupt", "dock_stop", "dock_list", "dock_inspect"].includes(tool.name));
 /** A lead child Work's Dock tools: reporting to its parent, and starting and managing child Works of its own. */
 export const LEAD_DOCK_TOOL_NAMES: readonly string[] = [DOCK_REPORT_TOOL, ...LEAD_DOCK_TOOLS.map((tool) => tool.name)];
 const DOCK_TOOLS_EXTENSION_PATH = "<inline:alu-dock-tools>";
@@ -62,6 +65,7 @@ const LEAD_SEND_SCHEMA = {
 export interface DockToolsCallPort {
   configure(action: "on" | "off" | "status"): Promise<{ enabled: boolean }>;
   invoke(request: DockToolsRequest): Promise<DockToolsResult>;
+  wake?(): void;
 }
 
 /** Why a child Work's turn ended without its result reaching its parent, for the Host to tell the parent. */
@@ -80,13 +84,6 @@ class OwedResult {
   private read = -1;
   /** This turn carries the parent's work: the task, a parent message, or for a lead its own child Works' work. */
   private carriesParentWork = false;
-  /** The last top-level call of the turn so far delivered a message to the parent. */
-  private reachedParent = false;
-  /**
-   * The final result reached the parent in this turn and no parent work came after it. Other calls made in
-   * the same step do not undo it: Pi ends a turn after a batch only when every call in it ends the turn.
-   */
-  private resultSent = false;
   private lastWords: string | undefined;
   private failure: string | undefined;
 
@@ -104,7 +101,7 @@ class OwedResult {
   parentMessage(number: number | undefined): void {
     this.owed = true;
     this.read = Math.max(this.read, number ?? 0);
-    this.parentWork();
+    this.carriesParentWork = true;
   }
 
   /**
@@ -112,7 +109,7 @@ class OwedResult {
    * result. They work on what the parent handed a lead, so while that is owed the turn carries it too.
    */
   childMessage(): void {
-    if (this.lead && this.owed) this.parentWork();
+    if (this.lead && this.owed) this.carriesParentWork = true;
   }
 
   replied(text: string, failure: string | undefined): void {
@@ -120,29 +117,25 @@ class OwedResult {
     this.failure = failure;
   }
 
-  /** A top-level call of the turn ended; `toParent` when it delivered a message to the parent. */
-  callEnded(toParent: boolean, done: boolean): void {
-    if (toParent && done) this.resultSent = true;
-    this.reachedParent = toParent || this.resultSent;
-  }
-
   /**
-   * A final result reached the parent, by any call, nested ones included. It settles the debt only if it
-   * answered every parent message read by now: its receipt may come back after a newer one went in.
+   * A receipt can cross a newer assignment. An uncertain delivery settles nothing,
+   * but is not evidence that the child stopped without reporting either.
    */
-  resultDelivered(readThrough: number): void {
-    if (readThrough >= this.read) this.owed = false;
+  finalReport(readThrough: number, confirmed: boolean): void {
+    if (readThrough < this.read) return;
+    if (confirmed) this.owed = false;
+    else this.carriesParentWork = false;
   }
 
   /** The turn ended: what the parent must hear, if anything. The turn's own facts are cleared either way. */
   turnEnded(aborted: boolean, childrenOwe: boolean): UnreportedStop | undefined {
-    const { carriesParentWork, reachedParent, lastWords, failure } = this;
+    const { carriesParentWork, lastWords, failure } = this;
     this.carriesParentWork = false;
-    this.reachedParent = false;
-    this.resultSent = false;
     this.lastWords = undefined;
     this.failure = undefined;
-    if (!carriesParentWork || reachedParent) return undefined;
+    // A question or progress update does not settle an assignment. Only the
+    // acknowledged final result, even from a nested tool, discharges it.
+    if (!carriesParentWork || !this.owed) return undefined;
     // Card #674: a lead ends its turn normally while its own child Works work. That is no stop: their
     // messages wake it, and childMessage counts that turn as the parent's work again.
     if (!aborted && failure === undefined && childrenOwe) return undefined;
@@ -152,12 +145,6 @@ class OwedResult {
       ...(!aborted && failure ? { error: shortenLastWords(failure) } : {}),
       ...(lastWords === undefined ? {} : { lastWords: shortenLastWords(lastWords) }),
     };
-  }
-
-  private parentWork(): void {
-    this.carriesParentWork = true;
-    this.reachedParent = false;
-    this.resultSent = false;
   }
 }
 
@@ -169,8 +156,13 @@ interface ObservedMessage {
   errorMessage?: string;
 }
 
-/** What waits to go into the conversation: a message from a parent or child Work, or a watch notice. */
+/** Work mail and watch notices wait outside the owner's editable queue. */
 type InboxItem = { kind: "work"; message: WorkMessage } | { kind: "watch"; notification: ObservationNotification };
+type InboxEntry = ReturnType<typeof workMessageEntry | typeof watchNoticeEntry>;
+
+function dueAtNextStep(item: InboxItem): boolean {
+  return item.kind !== "work" || item.message.type !== "message" || item.message.delivery !== "followUp";
+}
 
 /** Worker-level bridge survives Pi resource reloads while API closures do not. */
 export class DockToolsBridge {
@@ -180,12 +172,11 @@ export class DockToolsBridge {
   /** Watches whose notice went into the inbox: at most one notice per watch. */
   private readonly deliveredWatchIds = new Set<string>();
   private readonly suppressedWatchIds = new Set<string>();
-  /** While a cancel or off waits for the Host, nothing from the inbox goes into the conversation. */
+  /** During prompt preparation, reload and watch cancellation the inbox still accepts mail. */
   private deliveryFenceDepth = 0;
   /**
    * What reached this Worker and is not in the conversation yet, oldest first: Work messages and watch
-   * notices. Pi's own queues are not used: taking back the user's Queue empties them, extension messages
-   * included.
+   * notices. These are signed deliveries, not editable drafts.
    */
   private readonly inbox: InboxItem[] = [];
   /**
@@ -204,11 +195,14 @@ export class DockToolsBridge {
    * once done, so asking again then would run one turn too many.
    */
   private turnRequested = false;
+  private endAfterReport = false;
+  private steeringPending?: () => boolean;
   /** Kept by a child Work only. */
   private readonly owed: OwedResult | undefined;
   readonly children = new ChildMessages();
   /** Only the outermost call has a tool result in the session. */
   private readonly outerCalls = new Map<string, string>();
+  private readonly nestedDeliveries = new Map<string, WorkResultDelivery>();
   readonly toolNames: readonly string[];
 
   /** `role` is set for a child Work; a top-level Work has none. */
@@ -231,9 +225,34 @@ export class DockToolsBridge {
 
   get enabled(): boolean { return this.enabledValue; }
 
-  /** Its parent's message waits for this Work's next step; a dock_wait in progress stops for it, as for the user's. */
-  get parentMessageWaiting(): boolean {
-    return this.inbox.some((item) => item.kind === "work" && item.message.from.relation === "parent");
+  /** Watching must cover accepted mail even before Pi starts preparing the user's
+   * prompt. Deferred mail counts too, but mail kept only for reading after Abort does not. */
+  get hasPendingMail(): boolean {
+    return !this.stoppedByUser && this.inbox.some(item => item.kind === "work");
+  }
+
+  /** A deferred follow-up must not keep interrupting a wait it cannot yet join. */
+  get inputWaiting(): boolean {
+    return this.endAfterReport || this.inbox.some(dueAtNextStep);
+  }
+
+  bindSession(session: AgentSession): void {
+    session.persistent.hasPendingInput = () => this.inputWaiting;
+    this.steeringPending = () => session.agent.hasSteeringMessages();
+    // Keep mail in our inbox through any summary. Pi appends the whole due batch
+    // before one request, independently of how many user drafts that request takes.
+    session.beforeInference = append => this.handOver("request", append);
+    const finish = session.agent.finishTurn;
+    session.agent.finishTurn = async (turn, signal) => {
+      const completed = this.endAfterReport;
+      this.endAfterReport = false;
+      const next = await finish?.(turn, signal);
+      if (next) return next;
+      // A tool continuation also satisfies this request. A final report, including
+      // a nested or unconfirmed one, ends this assignment unless new mail arrived.
+      if (this.deliveryFenceDepth === 0 && this.inbox.some(dueAtNextStep)) return { action: "continue" };
+      return completed ? { action: "end" } : undefined;
+    };
   }
 
   /** Binds the current runtime; what waited meanwhile goes in now. Messages arrive even when the tools are unavailable. */
@@ -252,8 +271,10 @@ export class DockToolsBridge {
     };
   }
 
-  /** A message from this Work's parent or child Work, or Dock's notice about a child Work. */
   receive(message: WorkMessage): void {
+    if (message.type === "message" && message.delivery === "steer" && this.context?.isIdle()) {
+      throw new AgentInvalidDeliveryModeError("steer", false);
+    }
     this.receipts?.receive(message);
     // A dock_wait in progress took it as its result: it reaches the model there.
     if (this.children.receive(message)) {
@@ -261,7 +282,9 @@ export class DockToolsBridge {
       return;
     }
     this.stoppedByUser = false;
-    this.inbox.push({ kind: "work", message });
+    const item: InboxItem = { kind: "work", message };
+    this.inbox.push(item);
+    if (dueAtNextStep(item)) this.port.wake?.();
     this.deliverWorkMessages();
   }
 
@@ -269,14 +292,15 @@ export class DockToolsBridge {
     if (parent !== undefined) this.outerCalls.set(id, this.outerCalls.get(parent) ?? parent);
   }
 
-  async wait(callId: string, ...args: Parameters<ChildMessages["wait"]>): Promise<Awaited<ReturnType<ChildMessages["wait"]>>> {
-    const result = await this.children.wait(...args);
+  async wait(callId: string, request: Parameters<ChildMessages["wait"]>[0], signal?: AbortSignal) {
+    const result = await this.children.wait(request, signal, () => this.inputWaiting || !!this.steeringPending?.(),
+      () => this.takeArrivedChildMessages());
     this.receipts?.inWait(result.messages, this.outerCalls.get(callId) ?? callId);
     return result;
   }
 
   /** Child Work messages that arrived during the current step, for a dock_wait that starts now. */
-  takeArrivedChildMessages(): WorkMessage[] {
+  private takeArrivedChildMessages(): WorkMessage[] {
     const arrived: WorkMessage[] = [];
     for (let index = 0; index < this.inbox.length;) {
       const item = this.inbox[index]!;
@@ -289,39 +313,35 @@ export class DockToolsBridge {
     return arrived;
   }
 
-  /**
-   * At the end of a step (Pi's turn_end and agent_before_settle): waiting messages join the conversation
-   * right after it, and the Agent gets one more request to answer them instead of stopping.
-   */
+  /** When Pi is about to settle, take deferred follow-ups and any mail that came after the last step. */
   atStepEnd(): BoundaryResult | undefined {
     const api = this.api;
     if (!api) return undefined;
-    try { this.handOver(api); } catch { return undefined; }
+    try { this.addWaitingToConversation(api); } catch { return undefined; }
     return this.awaitingReply ? { continue: true } : undefined;
   }
 
   settled(aborted: boolean): void {
+    this.endAfterReport = false;
     // The Host tells the parent if a result is still owed; the child Work is not asked to report again.
     const unreported = this.owed?.turnEnded(aborted, this.children.waiting.length > 0);
     if (unreported) void this.port.invoke({ type: "unreported_stop", ...unreported })
       .catch(() => { /* Dock tools are off or the Host is gone: no one can be told. */ });
     // Pi's abort leaves no automatic continuation after the user stops a turn, and these messages join
     // that rule. Otherwise what came after the last step, or went unanswered, starts the next turn.
-    if (aborted) {
-      this.stoppedByUser = true;
-      this.awaitingReply = false;
-    }
+    if (aborted) this.holdAfterStop();
     // Pi defers what is sent while it settles; deliver once it is done.
     this.deliverWorkMessagesSoon();
   }
 
+  /** Already accepted mail remains readable, but only new input should start another request. */
+  holdAfterStop(): void {
+    this.stoppedByUser = true;
+    this.awaitingReply = false;
+  }
+
   /** Pi defers what is sent while it settles or binds a runtime; deliver once it is done. */
   deliverWorkMessagesSoon(): void { setTimeout(() => this.deliverWorkMessages(), 0); }
-
-  receivedTask(): void {
-    this.receipts?.receiveTask();
-    this.owed?.parentMessage(0);
-  }
 
   runStarting(): void {
     // The new turn answers whatever waits in the conversation.
@@ -338,43 +358,56 @@ export class DockToolsBridge {
     this.owed?.replied(textOf(message.content), message.stopReason === "error" ? message.errorMessage ?? "" : undefined);
   }
 
-  toolEnded(event: Pick<ToolExecutionEndEvent, "toolName" | "isError" | "parentToolCallId" | "result"> & { toolCallId?: string }): void {
-    if (event.toolCallId) this.outerCalls.delete(event.toolCallId);
-    // #666 looks at the turn's last call the model made itself, not at calls made inside a tool.
-    if (event.parentToolCallId !== undefined) return;
-    const details = (event.result as { details?: { to?: unknown; done?: unknown } } | undefined)?.details;
-    // A lead's message to one of its own child Works does not reach its parent.
-    const toParent = event.toolName === DOCK_REPORT_TOOL && !event.isError && details?.to !== "child";
-    this.owed?.callEnded(toParent, details?.done === true);
+  toolEnded(callId: string): void {
+    this.outerCalls.delete(callId);
+    this.nestedDeliveries.delete(callId);
   }
 
-  /** An idle Work takes waiting messages now and starts a turn for them; a busy one takes them at the end of its step. */
+  /** A nested call's own result isn't stored. Record the delivery on its outer tool, so
+   * reopening shows the real end of this assignment even if the script went on to fail. */
+  nestedDelivery(callId: string, details: unknown) {
+    const delivery = this.nestedDeliveries.get(callId);
+    if (!delivery) return undefined;
+    const original = details && typeof details === "object" && !Array.isArray(details) ? details : { value: details };
+    // The receipt belongs to Dock. Keep it ahead of potentially large script details.
+    const { workResultDelivered: _delivered, workResultUnconfirmed: _unconfirmed, ...rest } = original as Record<string, unknown>;
+    return { details: { [workResultMarker(delivery)]: true, ...rest } };
+  }
+
+  /** An idle Work takes waiting messages now; a busy one takes them before its next request. */
   private deliverWorkMessages(): void {
     const api = this.api, context = this.context;
-    if (!api || !context) return;
+    if (!api || !context || this.deliveryFenceDepth > 0) return;
     try {
       if (!context.isIdle()) return;
-      this.handOver(api);
+      this.addWaitingToConversation(api);
       if (this.stoppedByUser || !this.awaitingReply || this.turnRequested) return;
       api.sendMessage({ customType: WORK_WAKE_TYPE, content: "", display: false }, { triggerTurn: true });
       this.turnRequested = true;
     } catch { /* The runtime is being replaced; the next one delivers them. */ }
   }
 
-  /** Hands waiting items to Pi in arrival order: written at once while idle, after the current step while busy. */
-  private handOver(api: ExtensionAPI): void {
+  private addWaitingToConversation(api: ExtensionAPI): void {
+    this.handOver("settled", entry => api.sendMessage<unknown>(entry, { triggerTurn: false }));
+  }
+
+  /** Only a settling or idle Work takes explicit follow-ups. */
+  private handOver(boundary: "request" | "settled", append: (entry: InboxEntry) => void): void {
     // A cancel or off waiting for the Host decides first which watch notices may still go in.
     if (this.deliveryFenceDepth > 0) return;
-    while (this.inbox.length > 0) {
-      const item = this.inbox[0]!;
-      const entry = item.kind === "work" ? workMessageEntry(item.message, this.children.owes(item.message.from.id), this.receipts?.id(item.message)) : watchNoticeEntry(item.notification);
-      api.sendMessage<unknown>(entry, { triggerTurn: false });
-      this.inbox.shift();
+    for (let i = 0; i < this.inbox.length;) {
+      const item = this.inbox[i]!;
+      if (boundary === "request" && !dueAtNextStep(item)) { i++; continue; }
+      const entry = item.kind === "work"
+        ? workMessageEntry(item.message, this.children.stillOwed(item.message), this.receipts?.workId, this.receipts?.id(item.message))
+        : watchNoticeEntry(item.notification);
+      append(entry);
+      this.inbox.splice(i, 1);
       this.awaitingReply = true;
       if (item.kind !== "work") continue;
       const { message } = item;
       if (message.from.relation === "parent") this.owed?.parentMessage(message.type === "message" ? message.number : undefined);
-      else this.owed?.childMessage();
+      else if (message.from.relation === "child") this.owed?.childMessage();
     }
   }
 
@@ -403,7 +436,7 @@ export class DockToolsBridge {
     }
   }
 
-  async invoke(request: DockToolsRequest): Promise<DockToolsResult> {
+  async invoke(request: DockToolsRequest, toolCallId?: string): Promise<DockToolsResult> {
     if (!this.enabledValue) throw new Error("Dock tools are off. Use /dock-tools on first.");
     if (request.type === "cancel") {
       this.beginDeliveryFence();
@@ -422,8 +455,15 @@ export class DockToolsBridge {
     const result = await this.port.invoke(request);
     this.children.noteWork(result);
     // Whatever made the call, a tool inside another one included.
-    if (result.type === "work_message" && result.to === "parent" && result.done && request.type === "send") {
-      this.owed?.resultDelivered(request.readThrough ?? Number.MAX_SAFE_INTEGER);
+    if (result.type === "work_message" && result.to === "parent" && request.type === "send"
+      && (result.done || (result.unconfirmed && request.done))) {
+      this.owed?.finalReport(request.readThrough ?? Number.MAX_SAFE_INTEGER, result.done === true);
+      this.endAfterReport = true;
+      const outer = toolCallId === undefined ? undefined : this.outerCalls.get(toolCallId);
+      if (outer && this.nestedDeliveries.get(outer) !== "delivered") {
+        this.nestedDeliveries.set(outer, result.done ? "delivered" : "unconfirmed");
+      }
+      this.port.wake?.();
     }
     return result;
   }
@@ -442,7 +482,20 @@ export class DockToolsBridge {
     this.markDelivered(watchId);
     this.stoppedByUser = false;
     this.inbox.push({ kind: "watch", notification });
+    if (this.deliveryFenceDepth === 0) this.port.wake?.();
     this.deliverWorkMessages();
+  }
+
+  /** Accept mail, but keep it in the inbox until the pending user prompt owns its turn
+   * or a reload has finished installing the extensions that will handle the reply. */
+  holdDelivery(): () => void {
+    this.beginDeliveryFence();
+    let released = false;
+    return () => {
+      if (released) return;
+      released = true;
+      this.endDeliveryFence();
+    };
   }
 
   private beginDeliveryFence(): void { this.deliveryFenceDepth += 1; }
@@ -459,7 +512,7 @@ export class DockToolsBridge {
     if (index >= 0) this.inbox.splice(index, 1);
   }
 
-  private withdrawWatchNotices(): void {
+  withdrawWatchNotices(): void {
     for (const item of [...this.inbox]) if (item.kind === "watch") this.withdrawWatchNotice(item.notification.watchId);
   }
 
@@ -491,11 +544,11 @@ export function dockToolsExtension(bridge: DockToolsBridge): ExtensionFactory {
     const tools = bridge.role === "lead" ? LEAD_DOCK_TOOLS : bridge.role === "helper" ? [] : TOP_LEVEL_DOCK_TOOLS;
     for (const tool of tools) pi.registerTool({
       name: tool.name, label: tool.label, description: tool.description, parameters: tool.parameters,
-      execute: async (toolCallId: string, params: unknown, signal: AbortSignal | undefined, _onUpdate: unknown, ctx: PiModelContext & { hasPendingMessages(): boolean }) => piToolResult(await tool.execute(params, {
+      execute: async (toolCallId: string, params: unknown, signal: AbortSignal | undefined, _onUpdate: unknown, ctx: PiModelContext) => piToolResult(await tool.execute(params, {
         invoke: (request) => bridge.invoke(request),
         thinkingLevel: () => pi.getThinkingLevel(),
         modelFacts: () => modelFacts(ctx),
-        wait: (request, waitSignal) => bridge.wait(toolCallId, request, waitSignal, () => ctx.hasPendingMessages() || bridge.parentMessageWaiting, bridge.takeArrivedChildMessages()),
+        wait: (request, waitSignal) => bridge.wait(toolCallId, request, waitSignal),
       }, signal)),
     } as never);
   };
@@ -539,10 +592,9 @@ function registerDockToolsSwitch(pi: ExtensionAPI, bridge: DockToolsBridge): voi
 
 /**
  * Messages between this Work and its parent or child Works join the conversation the way the user's
- * steering does (card #666): at once with a new turn when idle, at the end of the current step when busy.
+ * steering does (card #666): at once with a new turn when idle, before the next request when busy.
  */
 function registerWorkMessages(pi: ExtensionAPI, bridge: DockToolsBridge): void {
-  pi.on("turn_end", () => bridge.atStepEnd());
   pi.on("agent_before_settle", () => bridge.atStepEnd());
   pi.on("agent_settled", (event) => bridge.settled(event.aborted));
   pi.on("session_compact", () => bridge.deliverWorkMessagesSoon());
@@ -551,7 +603,8 @@ function registerWorkMessages(pi: ExtensionAPI, bridge: DockToolsBridge): void {
   pi.on("message_start", (event) => bridge.messageStarted(event.message as ObservedMessage));
   pi.on("message_end", (event) => { bridge.messageEnded(event.message as ObservedMessage); });
   pi.on("tool_execution_start", (event) => bridge.toolStarted(event.toolCallId, event.parentToolCallId));
-  pi.on("tool_execution_end", (event) => bridge.toolEnded(event));
+  pi.on("tool_execution_end", (event) => bridge.toolEnded(event.toolCallId));
+  pi.on("tool_result", (event) => bridge.nestedDelivery(event.toolCallId, event.details));
   // The marker that starts a turn for an idle Work is not something the model reads.
   pi.on("context", (event) => event.messages.some(isWorkWake)
     ? { messages: event.messages.filter((message) => !isWorkWake(message)) }
@@ -572,17 +625,22 @@ function registerReport(pi: ExtensionAPI, bridge: DockToolsBridge, role: ChildRo
       ? `Send a message to the Work that created you, leaving out target: ${toParent} Or send one to a child Work of your own, naming it with target and leaving out done; it gets the message at its next step and owes you a result again. Never send acknowledgments or empty progress such as that you are still working.`
       : `Send a message to the Work that created you; ${toParent} Never send acknowledgments or empty progress such as that you are still working.`),
     parameters: role === "lead" ? LEAD_SEND_SCHEMA : CHILD_SEND_SCHEMA,
-    execute: async (_toolCallId: string, params: { target?: string; message: string; done?: boolean }) => {
+    execute: async (toolCallId: string, params: { target?: string; message: string; done?: boolean }) => {
       if (params.target === undefined && params.done === undefined) {
         throw new Error("Set done when you message the Work that created you: true for your final result, false for something it should know or answer now.");
       }
-      const result = piToolResult(dockToolOutput(await bridge.invoke({
+      const receipt = await bridge.invoke({
         type: "send", operationId: randomUUID(), message: params.message,
         ...(params.target === undefined ? {} : { target: params.target }),
         ...(params.done === undefined ? {} : { done: params.done }),
         // A parent message newer than these crossed this result and is still owed.
         ...(params.target === undefined && params.done === true ? { readThrough: bridge.parentMessagesRead } : {}),
-      })));
+      }, toolCallId);
+      const result = piToolResult(dockToolOutput(receipt));
+      // A missing acknowledgement carries no done flag. Distinguish progress from a final report.
+      if (params.done === false && receipt.type === "work_message" && receipt.to === "parent" && receipt.unconfirmed) {
+        return { ...result, details: { ...receipt, done: false } };
+      }
       // A final result ends the turn: nothing the model would write after it reaches the parent.
       return params.done === true ? { ...result, terminate: true } : result;
     },
@@ -607,20 +665,14 @@ interface PiModelContext {
   model: PiModel | undefined;
   modelRegistry: { getAvailable(): PiModel[] };
 }
-type PiModel = Parameters<typeof getSupportedThinkingLevels>[0];
+type PiModel = Model<Api>;
 
 /** Facts come from this Worker's Pi, the same configuration a child Work on this machine starts with. */
 function modelFacts(ctx: PiModelContext): ModelFacts {
-  const describe = (model: PiModel): DescribedModel => ({
-    provider: model.provider, id: model.id,
-    thinkingLevels: getSupportedThinkingLevels(model),
-    ...(typeof model.contextWindow === "number" && model.contextWindow > 0 ? { contextWindow: model.contextWindow } : {}),
-    images: model.input.includes("image"),
-  });
   const available = new Map(ctx.modelRegistry.getAvailable().map((model) => [`${model.provider}/${model.id}`, model]));
   return {
-    ...(ctx.model ? { current: describe(ctx.model) } : {}),
-    describe: (ref) => { const model = available.get(`${ref.provider}/${ref.id}`); return model ? describe(model) : undefined; },
+    ...(ctx.model ? { current: describePiModel(ctx.model) } : {}),
+    describe: (ref) => { const model = available.get(`${ref.provider}/${ref.id}`); return model ? describePiModel(model) : undefined; },
   };
 }
 

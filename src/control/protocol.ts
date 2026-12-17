@@ -23,6 +23,7 @@ import { MAX_JSON_ARRAY_ITEMS, MAX_JSON_OBJECT_KEYS, MAX_JSON_OMITTED_FIELDS, MA
 import { cloneWorkerConfig } from "../core/worker-config.js";
 import { MAX_ALLOWED_TOOL_NAME_CHARS, parseAllowedTools } from "../core/worker-tool-policy.js";
 import type { DockChildSelection } from "../core/dock-tools.js";
+import { workMessageInfo } from "../core/work-message.js";
 import {
   AssistantError,
   MAX_ASSISTANT_REVISION_CHARS,
@@ -92,6 +93,7 @@ import {
 } from "../core/source-file.js";
 import {
   CONVERSATION_FRAME_TYPES,
+  MAX_INSTANCE_ID_CHARS,
   MAX_BASH_COMMAND_CHARS,
   MAX_CONVERSATION_CHUNK_CHARS,
   MAX_CONVERSATION_CONTENT_BLOCKS,
@@ -105,6 +107,7 @@ import {
   type RecordUsageDto,
   type SystemPromptBlockDto,
   type SystemPromptChangeDto,
+  type WorkMessageInfo,
 } from "../core/instance-dto.js";
 import {
   MAX_DOCK_TRANSFER_BYTES,
@@ -188,14 +191,14 @@ import {
   compareResourceDtos,
   compareToolDtos,
 } from "../core/config-projection.js";
-import { THINKING_LEVELS, type AgentModelInfo, type ThinkingLevel } from "../core/agent-worker.js";
+import { THINKING_LEVELS, type AgentModelInfo, type PersistentStatus, type ThinkingLevel } from "../core/agent-worker.js";
 import type { ProjectTrustChoice } from "./project-trust.js";
 import { CATALOG_SCHEMA_VERSION, DOCK_VERSION, PI_SDK_VERSION } from "../version.js";
 
 export const CONTROL_PROTOCOL_VERSION = 2 as const;
 export const MAX_CONTROL_LINE_BYTES = 1024 * 1024;
 export const MAX_CONTROL_REQUEST_ID_CHARS = 128;
-export const MAX_INSTANCE_ID_CHARS = 128;
+export { MAX_INSTANCE_ID_CHARS };
 export const MAX_INSTANCE_KEY_CHARS = 128;
 export const MAX_INSTANCE_NAME_CHARS = 256;
 export const MAX_CONTROL_CWD_CHARS = 16_384;
@@ -261,6 +264,9 @@ export const MACHINES_CAPABILITY = "machines.v1" as const;
 export const COLLABORATION_CAPABILITY = "instance.collaboration.v1" as const;
 export const CREATE_DIRECTORY_CAPABILITY = "instance.create.directory.v1" as const;
 export const WORKER_CONFIG_CAPABILITY = "instance.worker-config.v1" as const;
+export const PERSISTENT_CAPABILITY = "persistent.v1" as const;
+/** Target a conversation, rather than whatever happens to be open at delivery. */
+export const SESSION_TARGET_CAPABILITY = "session.target.v1" as const;
 /** `session.inventory` accepts the `nextCursor` of an earlier page to continue the same listing. */
 export const SESSION_INVENTORY_PAGES_CAPABILITY = "session.inventory.pages.v1" as const;
 export const MAX_SESSION_INVENTORY_CURSOR_CHARS = 256;
@@ -328,6 +334,8 @@ export const IMPLEMENTED_CAPABILITIES = [
   INSTANCE_KEYS_CAPABILITY,
   INSTANCE_DISPLAY_NAME_CAPABILITY,
   "models.v1",
+  PERSISTENT_CAPABILITY,
+  SESSION_TARGET_CAPABILITY,
   "projection.completeness.v1",
   "queue.control.v1",
   "resources.v1",
@@ -394,12 +402,13 @@ export type HelloError = {
 };
 
 type Request<T extends string, P> = { kind: "request"; version: 2; requestId: string; type: T; params: P };
+type SessionCommandTarget = { operationId: string; instanceId: string; expectedRuntimeGeneration?: number };
 export type ControlRequest =
   | Request<"host.info", Record<string, never>>
   | Request<"machine.list", Record<string, never>>
   | Request<"machine.remove", { operationId: string; hostId: string }>
   | Request<"attachment.upload", { operationId: string; instanceId?: string; name: string; sizeBytes: number; mediaType?: string; sha256: string }>
-  | Request<"instance.create", { operationId: string; cwd: string; createDirectory?: boolean; name?: string; hostId?: string; trustChallengeId?: string; projectTrustDecision?: ProjectTrustChoice; workerConfig?: JsonObject; child?: DockChildSelection; assistant?: boolean }>
+  | Request<"instance.create", { operationId: string; cwd: string; createDirectory?: boolean; name?: string; hostId?: string; trustChallengeId?: string; projectTrustDecision?: ProjectTrustChoice; workerConfig?: JsonObject & { persistent?: boolean }; child?: DockChildSelection; assistant?: boolean }>
   | Request<"instance.ensure", { operationId: string; key: string; cwd: string; name?: string; hostId?: string; trustChallengeId?: string; projectTrustDecision?: ProjectTrustChoice }>
   | Request<"instance.adopt", { operationId: string; sessionFile: string; name?: string; hostId?: string; trustChallengeId?: string; projectTrustDecision?: ProjectTrustChoice }>
   | Request<"instance.list", { selector: "actionable" | "all"; cursor?: InstanceListCursor; limit: number }>
@@ -420,21 +429,22 @@ export type ControlRequest =
   | Request<"interaction.respond", { operationId: string; instanceId: string; leaseToken?: string; interactionId: string; response: InteractionResponse }>
   | Request<"extension.tools_expanded.set", { operationId: string; instanceId: string; expectedRuntimeGeneration: number; expanded: boolean }>
   | Request<"extension.widget_viewport.set", { instanceId: string; leaseToken?: string; expectedRuntimeGeneration: number; width: number; height: number }>
-  | Request<"command.submit", { operationId: string; instanceId: string; message: string; images?: ImagePathDto[]; attachments?: string[]; delivery: DeliveryMode }>
+  | Request<"command.submit", SessionCommandTarget & { message: string; images?: ImagePathDto[]; attachments?: string[]; delivery: DeliveryMode }>
   | Request<"command.abort", { operationId: string; instanceId: string }>
   | Request<"queue.dequeue", { operationId: string; instanceId: string }>
   | Request<"command.abort_restore_queue", { operationId: string; instanceId: string }>
   | Request<"bash.run", { operationId: string; instanceId: string; command: string; excludeFromContext: boolean }>
   | Request<"bash.abort", { operationId: string; instanceId: string }>
   | Request<"model.list", { instanceId: string }>
-  | Request<"model.set", { operationId: string; instanceId: string; provider: string; modelId: string }>
-  | Request<"thinking.set", { operationId: string; instanceId: string; level: ThinkingLevel }>
+  | Request<"model.set", SessionCommandTarget & { provider: string; modelId: string }>
+  | Request<"persistent.set", SessionCommandTarget & { enabled: boolean }>
+  | Request<"thinking.set", SessionCommandTarget & { level: ThinkingLevel }>
   | Request<"model.visibility.get", { hostId?: string }>
   | Request<"model.visibility.set", { operationId: string; hostId?: string; hidden: ModelRef[] }>
   | Request<"model.children.get", Record<string, never>>
   | Request<"model.children.set", { operationId: string; models: ModelRef[] }>
   | Request<"tool.list", { instanceId: string }>
-  | Request<"tool.set_active", { operationId: string; instanceId: string; names: string[] }>
+  | Request<"tool.set_active", SessionCommandTarget & { names: string[] }>
   | Request<"settings.get", { instanceId: string }>
   | Request<"settings.update", { operationId: string; instanceId: string; update: SettingUpdate }>
   | Request<"resource.get", { instanceId: string }>
@@ -533,6 +543,7 @@ const CONTROL_REQUEST_DESCRIPTORS = {
   "bash.abort": { target: "instance", effect: "command", transport: "unary" },
   "model.list": { target: "instance", effect: "query", transport: "unary" },
   "model.set": { target: "instance", effect: "command", transport: "unary" },
+  "persistent.set": { target: "instance", effect: "command", transport: "unary" },
   "thinking.set": { target: "instance", effect: "command", transport: "unary" },
   "model.visibility.get": { target: "directory", effect: "query", transport: "unary" },
   "model.visibility.set": { target: "directory", effect: "command", transport: "unary" },
@@ -945,6 +956,8 @@ export type ConfigurationResult = ModelConfigurationResult | ThinkingConfigurati
 export function implementedCapabilities(): string[] { return [...IMPLEMENTED_CAPABILITIES].sort(); }
 /** Explicit request options, not hello advertisement, select additional delivery contracts. */
 export function requestOptionCapabilities(request: ControlRequest): string[] {
+  if ((request.type === "command.submit" || request.type === "model.set" || request.type === "thinking.set" || request.type === "tool.set_active")
+    && request.params.expectedRuntimeGeneration !== undefined) return [SESSION_TARGET_CAPABILITY];
   if (request.type === "instance.read" || request.type === "instance.follow") {
     return [
       ...(usesInstanceRecords(request) ? [INSTANCE_RECORDS_CAPABILITY] : []),
@@ -962,6 +975,7 @@ export function requestOptionCapabilities(request: ControlRequest): string[] {
 export function createOptionCapabilities(params: Extract<ControlRequest, { type: "instance.create" }>["params"]): Capability[] {
   return [
     ...(params.createDirectory === true ? [CREATE_DIRECTORY_CAPABILITY] : []),
+    ...(params.workerConfig?.persistent === true ? [PERSISTENT_CAPABILITY] : []),
     ...(params.child === undefined ? [] : [COLLABORATION_CAPABILITY]),
     // `false` is already what a Host without the assistant does.
     ...(params.assistant === true ? [INSTANCE_ASSISTANT_CAPABILITY] : []),
@@ -1013,6 +1027,7 @@ export function capabilityForRequest(type: ControlRequest["type"]): Capability {
   if (type === "resource.get" || type === "command.catalog") return "resources.v1";
   if (type === "model.visibility.get" || type === "model.visibility.set") return MODEL_VISIBILITY_CAPABILITY;
   if (type === "model.children.get" || type === "model.children.set") return CHILD_MODELS_CAPABILITY;
+  if (type === "persistent.set") return PERSISTENT_CAPABILITY;
   if (type.startsWith("assistant.")) return ASSISTANT_CAPABILITY;
   return "models.v1";
 }
@@ -1048,6 +1063,7 @@ function capabilityProjectsInstanceSnapshot(capability: Capability): boolean {
     || capability === CREATE_DIRECTORY_CAPABILITY
     || capability === "instance.catalog"
     || capability === "models.v1"
+    || capability === PERSISTENT_CAPABILITY
     || capability === "queue.control.v1"
     || capability === "run.abort.v1"
     || capability === ABORT_RESTORE_QUEUE_CAPABILITY
@@ -1175,6 +1191,13 @@ export function parseControlRequest(input: unknown): ControlRequest {
   const instanceId = (): string => string(params.instanceId, "params.instanceId", MAX_INSTANCE_ID_CHARS, "invalid_request");
   const operationId = (): string => string(params.operationId, "params.operationId", MAX_CONTROL_REQUEST_ID_CHARS, "invalid_request");
   const hostId = (): string | undefined => optionalString(params.hostId, "params.hostId", 128, "invalid_request");
+  const sessionTarget = (...fields: string[]): SessionCommandTarget => {
+    exact(params, ["operationId", "instanceId", "expectedRuntimeGeneration", ...fields], "invalid_request");
+    return {
+      operationId: operationId(), instanceId: instanceId(),
+      ...(params.expectedRuntimeGeneration === undefined ? {} : { expectedRuntimeGeneration: positive(params.expectedRuntimeGeneration, "params.expectedRuntimeGeneration", "invalid_request") }),
+    };
+  };
   switch (type) {
     case "host.info": exact(params, [], "invalid_request"); return { ...base, type, params: {} };
     case "machine.list": exact(params, [], "invalid_request"); return { ...base, type, params: {} };
@@ -1205,6 +1228,7 @@ export function parseControlRequest(input: unknown): ControlRequest {
       if (params.workerConfig !== undefined) {
         try { workerConfig = cloneWorkerConfig(params.workerConfig, "params.workerConfig"); }
         catch (error) { throw validation("invalid_request", error instanceof Error ? error.message : "params.workerConfig is invalid"); }
+        optionalBoolean(workerConfig.persistent, "params.workerConfig.persistent", "invalid_request");
       }
       const createDirectory = params.createDirectory !== undefined && boolean(params.createDirectory, "params.createDirectory", "invalid_request");
       const child = params.child === undefined ? undefined : parseChildSelection(params.child);
@@ -1329,7 +1353,7 @@ export function parseControlRequest(input: unknown): ControlRequest {
       } };
     }
     case "command.submit": {
-      exact(params, ["operationId", "instanceId", "message", "images", "attachments", "delivery"], "invalid_request");
+      const target = sessionTarget("message", "images", "attachments", "delivery");
       const message = boundedString(params.message, "params.message", MAX_PROMPT_CHARS, "invalid_request");
       const images = params.images === undefined ? undefined : parseImagePaths(params.images, "params.images", "invalid_request");
       const attachments = params.attachments === undefined
@@ -1337,7 +1361,7 @@ export function parseControlRequest(input: unknown): ControlRequest {
         : strings(params.attachments, "params.attachments", MAX_ATTACHMENT_IDS_PER_COMMAND, MAX_ATTACHMENT_FILE_ID_CHARS, "invalid_request");
       if (attachments !== undefined && (attachments.length === 0 || new Set(attachments).size !== attachments.length)) throw validation("invalid_request", "params.attachments must be a nonempty unique fileId array");
       if (message.trim().length === 0 && (images === undefined || images.length === 0) && attachments === undefined) throw validation("invalid_request", "command.submit requires message text, an image, or an attachment");
-      return { ...base, type, params: { operationId: operationId(), instanceId: instanceId(), message, ...(images === undefined ? {} : { images }), ...(attachments === undefined ? {} : { attachments }), delivery: enumeration(params.delivery, "params.delivery", ["auto", "prompt", "steer", "followUp"], "invalid_request") } };
+      return { ...base, type, params: { ...target, message, ...(images === undefined ? {} : { images }), ...(attachments === undefined ? {} : { attachments }), delivery: enumeration(params.delivery, "params.delivery", ["auto", "prompt", "steer", "followUp"], "invalid_request") } };
     }
     case "command.abort": exact(params, ["operationId", "instanceId"], "invalid_request"); return { ...base, type, params: { operationId: operationId(), instanceId: instanceId() } };
     case "queue.dequeue": exact(params, ["operationId", "instanceId"], "invalid_request"); return { ...base, type, params: { operationId: operationId(), instanceId: instanceId() } };
@@ -1350,14 +1374,28 @@ export function parseControlRequest(input: unknown): ControlRequest {
     }
     case "bash.abort": exact(params, ["operationId", "instanceId"], "invalid_request"); return { ...base, type, params: { operationId: operationId(), instanceId: instanceId() } };
     case "model.list": exact(params, ["instanceId"], "invalid_request"); return { ...base, type, params: { instanceId: instanceId() } };
-    case "model.set": exact(params, ["operationId", "instanceId", "provider", "modelId"], "invalid_request"); return { ...base, type, params: { operationId: operationId(), instanceId: instanceId(), provider: string(params.provider, "params.provider", MAX_MODEL_PROVIDER_CHARS, "invalid_request"), modelId: string(params.modelId, "params.modelId", MAX_MODEL_ID_CHARS, "invalid_request") } };
-    case "thinking.set": exact(params, ["operationId", "instanceId", "level"], "invalid_request"); return { ...base, type, params: { operationId: operationId(), instanceId: instanceId(), level: enumeration(params.level, "params.level", THINKING_LEVELS, "invalid_request") } };
+    case "model.set": return { ...base, type, params: {
+      ...sessionTarget("provider", "modelId"),
+      provider: string(params.provider, "params.provider", MAX_MODEL_PROVIDER_CHARS, "invalid_request"),
+      modelId: string(params.modelId, "params.modelId", MAX_MODEL_ID_CHARS, "invalid_request"),
+    } };
+    case "persistent.set": return { ...base, type, params: {
+      ...sessionTarget("enabled"), enabled: boolean(params.enabled, "params.enabled", "invalid_request"),
+    } };
+    case "thinking.set": return { ...base, type, params: {
+      ...sessionTarget("level"), level: enumeration(params.level, "params.level", THINKING_LEVELS, "invalid_request"),
+    } };
     case "model.visibility.get": exact(params, ["hostId"], "invalid_request"); return { ...base, type, params: { hostId: hostId() } };
     case "model.children.get": exact(params, [], "invalid_request"); return { ...base, type, params: {} };
     case "model.children.set": exact(params, ["operationId", "models"], "invalid_request"); return { ...base, type, params: { operationId: operationId(), models: parseChildModelRefs(params.models, "params.models", "invalid_request") } };
     case "model.visibility.set": exact(params, ["operationId", "hostId", "hidden"], "invalid_request"); return { ...base, type, params: { operationId: operationId(), hostId: hostId(), hidden: parseModelRefs(params.hidden, "params.hidden", "invalid_request") } };
     case "tool.list": exact(params, ["instanceId"], "invalid_request"); return { ...base, type, params: { instanceId: instanceId() } };
-    case "tool.set_active": { exact(params, ["operationId", "instanceId", "names"], "invalid_request"); const names = strings(params.names, "params.names", MAX_COLLECTION, MAX_ALLOWED_TOOL_NAME_CHARS, "invalid_request"); if (new Set(names).size !== names.length) throw validation("invalid_request", "params.names must be unique"); return { ...base, type, params: { operationId: operationId(), instanceId: instanceId(), names } }; }
+    case "tool.set_active": {
+      const target = sessionTarget("names");
+      const names = strings(params.names, "params.names", MAX_COLLECTION, MAX_ALLOWED_TOOL_NAME_CHARS, "invalid_request");
+      if (new Set(names).size !== names.length) throw validation("invalid_request", "params.names must be unique");
+      return { ...base, type, params: { ...target, names } };
+    }
     case "settings.get": exact(params, ["instanceId"], "invalid_request"); return { ...base, type, params: { instanceId: instanceId() } };
     case "settings.update": exact(params, ["operationId", "instanceId", "update"], "invalid_request"); return { ...base, type, params: { operationId: operationId(), instanceId: instanceId(), update: parseSettingUpdate(params.update, "params.update", "invalid_request") } };
     case "resource.get": exact(params, ["instanceId"], "invalid_request"); return { ...base, type, params: { instanceId: instanceId() } };
@@ -2126,11 +2164,22 @@ export function parsePruneResult(input: unknown): PruneResult {
     piSessionFilesDeleted: 0,
   } };
 }
+export function parsePersistentStatus(input: unknown): PersistentStatus {
+  const status = object(input, "persistent");
+  return {
+    enabled: boolean(status.enabled, "persistent.enabled"),
+    overridesThinking: boolean(status.overridesThinking, "persistent.overridesThinking"),
+    ...(status.deadline === undefined ? {} : { deadline: timestamp(status.deadline, "persistent.deadline") }),
+    ...(status.waitingUntil === undefined ? {} : { waitingUntil: timestamp(status.waitingUntil, "persistent.waitingUntil") }),
+  };
+}
+
 function modelInfoList(value: Record<string, unknown>): Pick<ModelsResult, "models" | "total" | "truncated"> {
   const models = array(value.models, "models", MAX_MODEL_LIST_ITEMS).map((item, index) => {
     const model = object(item, `models[${index}]`);
-    exact(model, ["provider", "id", "name", "reasoning", "contextWindow", "speedTiers"]);
+    exact(model, ["provider", "id", "name", "reasoning", "contextWindow", "speedTiers", "persistent"]);
     return { provider: string(model.provider, "provider", MAX_MODEL_PROVIDER_CHARS), id: string(model.id, "id", MAX_MODEL_ID_CHARS), name: string(model.name, "name", MAX_MODEL_NAME_CHARS), reasoning: boolean(model.reasoning, "reasoning"), contextWindow: model.contextWindow === undefined ? undefined : positive(model.contextWindow, "contextWindow"),
+      ...(model.persistent === undefined ? {} : { persistent: { overridesThinking: boolean(object(model.persistent, "persistent").overridesThinking, "persistent.overridesThinking") } }),
       ...(model.speedTiers === undefined ? {} : { speedTiers: array(model.speedTiers, "model speed tiers", MODEL_SPEED_TIERS.length).map(tier => enumeration(tier, "model speed tier", MODEL_SPEED_TIERS)) }) };
   });
   return { models, ...parseCollectionCompleteness(value, models.length) };
@@ -2795,10 +2844,10 @@ function parseWorkspaceListCursor(input: unknown, field: string, code = "invalid
   };
 }
 function parseExecutor(input: unknown, field: string): ExecutorIdentity {
-  const executor = object(input, field); exact(executor, ["kind", "version", "piSessionId", "sessionFile", "model", "thinkingLevel"]);
+  const executor = object(input, field); exact(executor, ["kind", "version", "piSessionId", "sessionFile", "model", "thinkingLevel", "persistent"]);
   let model: ExecutorIdentity["model"];
   if (executor.model !== undefined) { const value = object(executor.model, `${field}.model`); exact(value, ["provider", "id", "name"]); const name=optionalString(value.name, `${field}.model.name`, 256); model = { provider: string(value.provider, `${field}.model.provider`, MAX_MODEL_PROVIDER_CHARS), id: string(value.id, `${field}.model.id`, MAX_MODEL_ID_CHARS), ...(name === undefined ? {} : { name }) }; }
-  return { kind: string(executor.kind, `${field}.kind`, 128), version: optionalString(executor.version, `${field}.version`, 128), piSessionId: id(executor.piSessionId, `${field}.piSessionId`), sessionFile: optionalString(executor.sessionFile, `${field}.sessionFile`, MAX_CONTROL_CWD_CHARS), model, thinkingLevel: executor.thinkingLevel === undefined ? undefined : enumeration(executor.thinkingLevel, `${field}.thinkingLevel`, THINKING_LEVELS) };
+  return { kind: string(executor.kind, `${field}.kind`, 128), version: optionalString(executor.version, `${field}.version`, 128), piSessionId: id(executor.piSessionId, `${field}.piSessionId`), sessionFile: optionalString(executor.sessionFile, `${field}.sessionFile`, MAX_CONTROL_CWD_CHARS), model, ...(executor.persistent === undefined ? {} : { persistent: parsePersistentStatus(executor.persistent) }), thinkingLevel: executor.thinkingLevel === undefined ? undefined : enumeration(executor.thinkingLevel, `${field}.thinkingLevel`, THINKING_LEVELS) };
 }
 function imageMimeType(input: unknown, field: string, code = "invalid_response"): string {
   const mimeType = string(input, field, MAX_IMAGE_MIME_TYPE_CHARS, code);
@@ -2871,8 +2920,9 @@ function parseMetrics(input: unknown, field: string): NonNullable<InstanceSnapsh
   return result;
 }
 export function parseInstanceSnapshot(input: unknown, field = "instance"): InstanceSnapshot {
-  const value = object(input, field); exact(value, ["id", "creationOperationId", "parentId", "assistant", "hostId", "key", "name", "displayName", "cwd", "gitBranch", "lifecycle", "execution", "compacting", "lastRun", "reopenable", "runtimeGeneration", "ownerHostEpoch", "interruption", "pending", "executor", "metrics", "extensionStatus", "toolsExpanded", "activeInteraction", "activeCommandId", "lastError", "createdAt", "updatedAt", "executionChangedAt", "runStartedAt", "eventCursor"]);
+  const value = object(input, field); exact(value, ["id", "creationOperationId", "parentId", "assistant", "hostId", "key", "name", "displayName", "cwd", "gitBranch", "lifecycle", "execution", "compacting", "lastRun", "reopenable", "runtimeGeneration", "supportsSessionTarget", "ownerHostEpoch", "interruption", "pending", "executor", "metrics", "extensionStatus", "toolsExpanded", "activeInteraction", "activeCommandId", "lastError", "createdAt", "updatedAt", "executionChangedAt", "runStartedAt", "eventCursor"]);
   const snapshot: InstanceSnapshot = {
+    ...(value.supportsSessionTarget === undefined ? {} : { supportsSessionTarget: literalTrue(value.supportsSessionTarget, `${field}.supportsSessionTarget`) }),
     id: id(value.id, `${field}.id`), ...(value.parentId === undefined ? {} : { parentId: id(value.parentId, `${field}.parentId`) }), ...(value.assistant === undefined ? {} : { assistant: literalTrue(value.assistant, `${field}.assistant`) }), creationOperationId: id(value.creationOperationId, `${field}.creationOperationId`), hostId: optionalString(value.hostId, `${field}.hostId`, 128), key: optionalString(value.key, `${field}.key`, MAX_INSTANCE_KEY_CHARS), name: optionalString(value.name, `${field}.name`, MAX_INSTANCE_NAME_CHARS), displayName: instanceDisplayName(value.displayName, `${field}.displayName`), cwd: string(value.cwd, `${field}.cwd`, MAX_CONTROL_CWD_CHARS), gitBranch: value.gitBranch === undefined ? undefined : gitBranch(value.gitBranch, `${field}.gitBranch`),
     lifecycle: enumeration(value.lifecycle, `${field}.lifecycle`, ["active", "stopping", "stopped", "host_lost", "runtime_error"]), execution: enumeration(value.execution, `${field}.execution`, ["idle", "running", "failed", "unavailable"]), compacting: boolean(value.compacting, `${field}.compacting`), lastRun: enumeration(value.lastRun, `${field}.lastRun`, ["never", "succeeded", "failed", "aborted", "interrupted"]), reopenable: boolean(value.reopenable, `${field}.reopenable`), runtimeGeneration: positive(value.runtimeGeneration, `${field}.runtimeGeneration`), ownerHostEpoch: optionalString(value.ownerHostEpoch, `${field}.ownerHostEpoch`, 128), pending: parsePending(value.pending, `${field}.pending`), executor: parseExecutor(value.executor, `${field}.executor`), metrics: value.metrics === undefined ? undefined : parseMetrics(value.metrics, `${field}.metrics`), extensionStatus: {}, toolsExpanded: boolean(value.toolsExpanded, `${field}.toolsExpanded`), activeCommandId: optionalString(value.activeCommandId, `${field}.activeCommandId`, 128), lastError: optionalString(value.lastError, `${field}.lastError`, MAX_CATALOG_LAST_ERROR_CHARS), createdAt: timestamp(value.createdAt, `${field}.createdAt`), updatedAt: timestamp(value.updatedAt, `${field}.updatedAt`), executionChangedAt: timestamp(value.executionChangedAt, `${field}.executionChangedAt`), ...(value.runStartedAt === undefined ? {} : { runStartedAt: timestamp(value.runStartedAt, `${field}.runStartedAt`) }), eventCursor: parseCursor(value.eventCursor, `${field}.eventCursor`),
   };
@@ -2950,7 +3000,7 @@ function parseEventData(type: keyof EventDataMap, input: unknown, field: string)
       return { operationId: text("operationId", 128), messageId: text("messageId", 128), role: enumeration(data.role, "role", ["user"]), text: boundedString(data.text, `${field}.text`, MAX_PROMPT_CHARS), ...(data.images === undefined ? {} : { images: parseImagePaths(data.images, `${field}.images`) }), ...(data.attachments === undefined ? {} : { attachments: parseAttachmentDtos(data.attachments, `${field}.attachments`) }), delivery, queueItemId };
     }
     case "message.delta": exact(data, ["messageId", "block", "delta"]); return { messageId: text("messageId", 128), block: enumeration(data.block, "block", ["text", "thinking"]), delta: boundedString(data.delta, `${field}.delta`, MAX_TEXT_CHARS) };
-    case "message.completed": exact(data, ["messageId", "role", "content", "attachments", "stopReason", "error"]); return { messageId: text("messageId", 128), role: enumeration(data.role, "role", ["user", "assistant", "tool", "system"]), content: parseContent(data.content, `${field}.content`), ...(data.attachments === undefined ? {} : { attachments: parseAttachmentDtos(data.attachments, `${field}.attachments`) }), stopReason: optionalText("stopReason", 128), error: parseOptionalAgentErrorText(data.error, `${field}.error`) };
+    case "message.completed": exact(data, ["messageId", "role", "content", "workMessage", "attachments", "stopReason", "error"]); return { messageId: text("messageId", 128), role: enumeration(data.role, "role", ["user", "assistant", "tool", "system"]), ...(data.role === "system" && data.workMessage !== undefined ? { workMessage: parseWorkMessageInfo(data.workMessage) } : {}), content: parseContent(data.content, `${field}.content`), ...(data.attachments === undefined ? {} : { attachments: parseAttachmentDtos(data.attachments, `${field}.attachments`) }), stopReason: optionalText("stopReason", 128), error: parseOptionalAgentErrorText(data.error, `${field}.error`) };
     case "tool.started": exact(data, ["toolCallId", "toolName", "args", "omittedFields"]); return toolArgs(data, field, true);
     case "tool.args_updated": exact(data, ["toolCallId", "args", "omittedFields"]); return toolArgs(data, field, false);
     case "tool.output_updated": {
@@ -2963,7 +3013,8 @@ function parseEventData(type: keyof EventDataMap, input: unknown, field: string)
       return { toolCallId: text("toolCallId", 128), text: resultText, ...(content === undefined ? {} : { content }), ...(publishedFile === undefined ? {} : { publishedFile }), ...(presentation === undefined ? {} : { presentation }), ...(nestedCalls === undefined ? {} : { nestedCalls }) };
     }
     case "tool.completed": {
-      exact(data, ["toolCallId", "toolName", "text", "isError", "content", "publishedFile", "presentation", "nestedCalls", "omittedFields"]);
+      exact(data, ["toolCallId", "toolName", "text", "isError", "workResult", "content", "publishedFile", "presentation", "nestedCalls", "omittedFields"]);
+      const workResult = data.workResult === undefined ? undefined : enumeration(data.workResult, `${field}.workResult`, ["delivered", "unconfirmed"]);
       const toolName = text("toolName", 256);
       const isError = boolean(data.isError, "isError");
       const resultText = boundedString(data.text, `${field}.text`, MAX_TOOL_RESULT_TEXT);
@@ -2971,7 +3022,7 @@ function parseEventData(type: keyof EventDataMap, input: unknown, field: string)
       const publishedFile = data.publishedFile === undefined ? undefined : parsePublishedFileDto(data.publishedFile, `${field}.publishedFile`);
       const presentation = data.presentation === undefined ? undefined : parseToolPresentation(data.presentation, `${field}.presentation`, toolName, isError);
       const nestedCalls = data.nestedCalls === undefined ? undefined : parseNestedToolCalls(data.nestedCalls, `${field}.nestedCalls`);
-      return { toolCallId: text("toolCallId", 128), toolName, text: resultText, isError, ...(content === undefined ? {} : { content }), ...(publishedFile === undefined ? {} : { publishedFile }), ...(presentation === undefined ? {} : { presentation }), ...(nestedCalls === undefined ? {} : { nestedCalls }), omittedFields: omitted(data.omittedFields, "omittedFields") };
+      return { toolCallId: text("toolCallId", 128), toolName, text: resultText, isError, ...(workResult === undefined ? {} : { workResult }), ...(content === undefined ? {} : { content }), ...(publishedFile === undefined ? {} : { publishedFile }), ...(presentation === undefined ? {} : { presentation }), ...(nestedCalls === undefined ? {} : { nestedCalls }), omittedFields: omitted(data.omittedFields, "omittedFields") };
     }
     case "bash.started": exact(data, ["operationId", "command", "excludeFromContext"]); return { operationId: text("operationId", 128), command: boundedString(data.command, `${field}.command`, MAX_BASH_COMMAND_CHARS), excludeFromContext: boolean(data.excludeFromContext, "excludeFromContext") };
     case "bash.output": exact(data, ["operationId", "delta"]); return { operationId: text("operationId", 128), delta: boundedString(data.delta, `${field}.delta`, MAX_TEXT_CHARS) };
@@ -2991,7 +3042,8 @@ function parseEventData(type: keyof EventDataMap, input: unknown, field: string)
     case "session.info_changed": exact(data, ["name", "displayName"]); return { name: optionalText("name", MAX_INSTANCE_NAME_CHARS), displayName: instanceDisplayName(data.displayName, `${field}.displayName`) };
     case "session.metrics_changed": exact(data, ["metrics"]); return { metrics: parseMetrics(data.metrics, `${field}.metrics`) };
     case "git.branch_changed": exact(data, ["branch"]); return data.branch === undefined ? {} : { branch: gitBranch(data.branch, `${field}.branch`) };
-    case "model.changed": exact(data, ["provider", "id", "thinkingLevel", "availableThinkingLevels"]); return { provider: text("provider", MAX_MODEL_PROVIDER_CHARS), id: text("id", MAX_MODEL_ID_CHARS), thinkingLevel: enumeration(data.thinkingLevel, "thinkingLevel", THINKING_LEVELS), availableThinkingLevels: levels("availableThinkingLevels") };
+    case "model.changed": exact(data, ["provider", "id", "thinkingLevel", "availableThinkingLevels", "persistent"]); return { ...(data.persistent === undefined ? {} : { persistent: parsePersistentStatus(data.persistent) }), provider: text("provider", MAX_MODEL_PROVIDER_CHARS), id: text("id", MAX_MODEL_ID_CHARS), thinkingLevel: enumeration(data.thinkingLevel, "thinkingLevel", THINKING_LEVELS), availableThinkingLevels: levels("availableThinkingLevels") };
+    case "persistent.changed": return data.persistent === undefined ? {} : { persistent: parsePersistentStatus(data.persistent) };
     case "thinking.changed": exact(data, ["requested", "thinkingLevel", "availableThinkingLevels"]); return { requested: enumeration(data.requested, "requested", THINKING_LEVELS), thinkingLevel: enumeration(data.thinkingLevel, "thinkingLevel", THINKING_LEVELS), availableThinkingLevels: levels("availableThinkingLevels") };
     case "resources.reloaded": exact(data, ["resources", "diagnostics"]); return { resources: array(data.resources, "resources", MAX_COLLECTION).map((item, index) => parseResource(item, `resources[${index}]`)), diagnostics: array(data.diagnostics, "diagnostics", MAX_COLLECTION).map((item, index) => parseDiagnostic(item, `diagnostics[${index}]`)) };
     case "settings.changed": return parseSettingsChangedData(data);
@@ -3098,12 +3150,18 @@ function parseContent(input: unknown, field: string): ContentBlockDto[] {
     exact(block, ["type", "kind", "description"]); return { type, kind: enumeration(block.kind, "kind", ["image", "binary"]), description: string(block.description, "description", MAX_MESSAGE) };
   });
 }
+function parseWorkMessageInfo(input: unknown): WorkMessageInfo {
+  const info = workMessageInfo(input);
+  if (!info) throw validation("invalid_response", "Invalid Work message attribution");
+  return info;
+}
+
 /** Canonical persisted conversation record; Worker checkpoint/history validation shares it. */
 export function parseHistoryEntry(input: unknown, field: string): HistoryEntryDto {
   const entry = object(input, field);
   exact(entry, [
     "recordId", "entryId", "parentId", "kind", "source", "visibility", "timestamp", "content", "attachments",
-    "stopReason", "error", "toolCallId", "toolName", "isError", "customType", "display", "metadata",
+    "stopReason", "error", "toolCallId", "toolName", "isError", "customType", "workMessage", "display", "metadata",
     "metadataOmittedFields", "command", "exitCode", "cancelled", "truncated", "fullOutputPath", "excludeFromContext",
     "firstKeptEntryId", "tokensBefore", "fromEntryId", "targetEntryId", "label", "provider", "modelId",
     "thinkingLevel", "name", "systemPrompt", "usage", "contextEdit",
@@ -3129,6 +3187,7 @@ export function parseHistoryEntry(input: unknown, field: string): HistoryEntryDt
     toolName: optionalString(entry.toolName, `${field}.toolName`, 256),
     isError: optionalBoolean(entry.isError, `${field}.isError`, "invalid_response"),
     customType: optionalString(entry.customType, `${field}.customType`, 256),
+    ...(entry.kind === "custom_message" && entry.workMessage !== undefined ? { workMessage: parseWorkMessageInfo(entry.workMessage) } : {}),
     display: optionalBoolean(entry.display, `${field}.display`, "invalid_response"),
     metadata: entry.metadata === undefined ? undefined : parseJsonValue(entry.metadata, `${field}.metadata`, 0),
     metadataOmittedFields: omitted(entry.metadataOmittedFields, `${field}.metadataOmittedFields`),

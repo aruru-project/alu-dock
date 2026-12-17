@@ -385,6 +385,10 @@ export async function setModel(instanceId: string, provider: string, modelId: st
   return native<Work>('set_model', { ...context, operationEditor: null, operationId: crypto.randomUUID(), instanceId, provider, modelId })
 }
 
+export async function setPersistent(enabled: boolean, target: OperationTarget): Promise<Work> {
+  return native<Work>('set_persistent', { ...target, operationEditor: null, operationId: crypto.randomUUID(), enabled })
+}
+
 export async function setThinking(instanceId: string, level: ThinkingLevel, context: OperationTarget): Promise<Work> {
   return native<Work>('set_thinking', { ...context, operationEditor: null, operationId: crypto.randomUUID(), instanceId, level })
 }

@@ -13,6 +13,8 @@ import { DockHost } from "../../src/control/dock-host.js";
 import { DockRegistry } from "../../src/control/dock-registry.js";
 import { FileCatalogStore } from "../../src/control/durable-catalog-store.js";
 import { ChildModelsStore } from "../../src/control/child-models.js";
+import { AssistantChildrenElsewhere } from "../../src/control/assistant-children-elsewhere.js";
+import { MachineSettingsState } from "../../src/control/machine-settings-state.js";
 import { MainMachineState } from "../../src/control/machine-state.js";
 import { MainMachineController } from "../../src/control/machine-transport.js";
 import { MainMachineDockToolsAuthority, MainMachineDockToolsPort } from "../../src/control/main-machine-dock-tools.js";
@@ -42,6 +44,8 @@ interface NativeTeamOptions {
   assistant?: boolean;
   /** Use Main's global Dock tools path, as the installed Host does. */
   mainDockTools?: boolean;
+  /** Accept the test's paired SubHost over loopback. */
+  machines?: boolean;
   /** Real attachment storage, isolated under the team's temporary directory. */
   attachments?: boolean;
   /** Shorter waits for her memory passes. */
@@ -87,7 +91,17 @@ export function nativeTeamHost(root: string, options: NativeTeamOptions) {
       let authority!: MainMachineDockToolsAuthority, controller!: MainMachineController;
       const dockToolsHostPort = options.mainDockTools ? new MainMachineDockToolsPort({
         local: () => registry, authority: () => authority,
-        mainHostId: async () => (await controller.machines()).find((machine) => machine.kind === "main")!.hostId,
+      }) : undefined;
+      const client = new DockClient({ socketPath: join(root, "dock.sock") });
+      const elsewhere: AssistantChildrenElsewhere | undefined = options.machines ? new AssistantChildrenElsewhere({
+        local: (id) => registry.list().find(work => work.id === id),
+        snapshots: () => team.host!.instanceDirectory().snapshots(),
+        isResidentAssistant: (id) => registry.isResidentAssistant(id),
+        retire: (id) => controller.retireAssistantChildren(id),
+        deliver: (id, message) => registry.get(id).deliverWorkMessage(message),
+        stop: async (id) => { await client.stop(id); },
+        speedOf: (id) => registry.passedDownSpeed(id),
+        sendSpeed: (machineId, id, tier) => controller.sendParentSpeed(machineId, id, tier),
       }) : undefined;
       const registry: DockRegistry = new DockRegistry(async (input) => {
         const instance = await createPiInstance({
@@ -111,16 +125,19 @@ export function nativeTeamHost(root: string, options: NativeTeamOptions) {
         ...(attachmentService === undefined ? {} : { attachmentHostPort: attachmentService }),
         ...(assistantService === undefined ? {} : { assistantWorkspace: cwd }),
         ...(dockToolsHostPort === undefined ? {} : { dockToolsHostPort }),
+        remoteChildren: elsewhere,
       });
       team.registry = registry;
       if (options.mainDockTools) {
         controller = new MainMachineController({
           state: new MainMachineState(join(root, "machines"), "Main"),
+          ...(options.machines ? { settingsState: new MachineSettingsState(join(root, "listener")), bindAddress: "::1" } : {}),
+          remoteChildren: elsewhere,
           mainHostEpoch: registry.hostEpoch, localSnapshots: () => registry.list(),
         });
         authority = new MainMachineDockToolsAuthority({
           controller: () => controller, instances: () => team.host!.instanceDirectory(),
-          localClient: new DockClient({ socketPath: join(root, "dock.sock") }),
+          localClient: client, childrenElsewhere: elsewhere,
           deliverLocalNotification: (id, notification) => registry.get(id).deliverObservation(notification),
           isResidentAssistant: (id) => registry.isResidentAssistant(id),
         });
@@ -170,8 +187,8 @@ export async function startNativeTeam<Name extends string>(context: TestContext,
 }
 
 /** Launch this fixture's Host separately so a test can interrupt it without running shutdown. */
-export function launchHost(team: { root: string; cwd: string; environment: NodeJS.ProcessEnv }, signal: AbortSignal) {
-  const child = fork(new URL("../fixtures/native-team-host.js", import.meta.url), [team.root], {
+export function launchHost(team: { root: string; cwd: string; environment: NodeJS.ProcessEnv }, signal: AbortSignal, mode?: "remote-assistant") {
+  const child = fork(new URL("../fixtures/native-team-host.js", import.meta.url), [team.root, ...(mode ? [mode] : [])], {
     cwd: team.cwd, env: team.environment, execArgv: [], stdio: ["ignore", "ignore", "inherit", "ipc"],
   });
   const exit = once(child, "exit");

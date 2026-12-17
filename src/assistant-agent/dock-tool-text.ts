@@ -24,12 +24,15 @@ const HER_WORDS: Record<Exclude<TopLevelDockToolName, "dock_wait">, HerWords> = 
     parameters: {
       machine: "An exact name from dock_machines, to start it on that Machine, such as where the project is. Give cwd: a directory on that Machine. Omit for your own Machine.",
       // Her child Works do the work, so by default they may hand parts of it out (card #674).
-      allowedTools: "Exact Pi tool names such as read, grep, find, ls, edit, write, bash, dock_spawn. Omit for normal full tool access, which includes dock_spawn: the child Work may then start child Works of its own for parts of the task, and theirs cannot. dock_spawn also brings the tools it needs for those child Works and no others: dock_wait, dock_models, dock_list, dock_inspect, dock_interrupt and dock_stop, and dock_send to them. Leave dock_spawn out for one that should not start any, such as a reviewer. [] grants none. It can always message you and reaches no other Work. This limits tools, not what a granted shell can do.",
-      sessionFile: "Absolute path to a saved Pi session on the child Work's Machine. It starts from a copy, and the original stays unchanged. Its model and thinking level come from that session unless you set them.",
+      allowedTools: "Exact Pi tool names such as read, grep, find, ls, edit, write, bash, dock_spawn. Omit for normal full tool access, which includes dock_spawn: the child Work may then start child Works of its own for parts of the task, and theirs cannot. dock_spawn also brings the tools it needs for those child Works and no others: dock_wait, dock_models, dock_persistent, dock_list, dock_inspect, dock_interrupt and dock_stop, and dock_send to them. Leave dock_spawn out for one that should not start any, such as a reviewer. [] grants no ordinary tools. Persistent mode adds only its own clock. It can always message you and reaches no other Work. This limits tools, not what a granted shell can do.",
+      sessionFile: "Absolute path to a saved coding session on the child Work's Machine. Your private conversation cannot be copied. It starts from a copy, and the original stays unchanged. Its model and thinking level come from that session unless you set them.",
     },
   },
   dock_models: {
     description: "Show your current chat model and the models your owner listed for child Works, with their thinking levels and capabilities. Choose a model and thinking level suited to the task you hand out, following your owner's explicit choices. Your chat model is not the child's default.",
+  },
+  dock_persistent: {
+    description: "Read or change persistent mode for your own conversation or a direct child Work. Omit target for yourself; omit enabled to read. Change it only when your owner explicitly asks. Persistent mode can override ordinary thinking. No new Work inherits it.",
   },
   dock_speed: {
     description: "Read or set a Work's model request speed. Omit target for yourself; omit speed to read. Change speed only when your owner explicitly asks, never to optimize a task on your own. scope=all applies to this Work and children still following it, including future children; a child's own choice wins. speed=inherit restores following its parent (standard for an independent Work). Does not change model or thinking. Only models in Main's editable support list receive the speed parameter; the upstream service decides what it accepts.",

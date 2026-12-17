@@ -1,6 +1,6 @@
 # pi-dock engine maintenance and integration
 
-Dock maintains its Pi engine on [aruru-project/pi: dock/engine](https://github.com/aruru-project/pi/tree/dock/engine). [pi-dock 1.9.0-dock.2](https://github.com/aruru-project/pi/releases/tag/dock-v1.9.0-dock.2) is the first release with both coding and assistant sessions, based on upstream **v1.9.0**. See `package.json` and `package-lock.json` for the exact release used by this checkout. Dock requires **Node.js 24.22.1** or later: the 2026-10-21 Node.js security release fixed a Brotli decoder flaw reachable through `fetch` and stopped trusting the compromised eMudhra CAs. `package.json#engines.node` declares it once; the Linux install and the Windows launcher refuse older Node.js.
+Dock maintains its Pi engine on [aruru-project/pi: dock/engine](https://github.com/aruru-project/pi/tree/dock/engine). [pi-dock 1.9.0-dock.2](https://github.com/aruru-project/pi/releases/tag/dock-v1.9.0-dock.2) is the first release with both coding and assistant sessions, based on upstream **v1.9.0**. [pi-dock 1.9.0-dock.3](https://github.com/aruru-project/pi/releases/tag/dock-v1.9.0-dock.3) adds native Persistent, attributed Work messages and the pre-inference inbox shared with Dock. See `package.json` and `package-lock.json` for the exact release used by this checkout. Dock requires **Node.js 24.22.1** or later: the 2026-10-21 Node.js security release fixed a Brotli decoder flaw reachable through `fetch` and stopped trusting the compromised eMudhra CAs. `package.json#engines.node` declares it once; the Linux install and the Windows launcher refuse older Node.js.
 
 ## Keep upstream, our changes and artifacts separate
 
@@ -39,6 +39,12 @@ Before merging the Dock side, publish the reviewed engine with a new immutable t
 5. Before merging and before declaring the card complete, remind the user to confirm the target Node 24 environment. Environment changes, production installation, managed-service operations and real provider smoke tests require their respective authorization.
 
 Do not combine this upgrade with unrelated upstream features, plugin upgrades, credential ownership changes or session migration. Rollback restores the prior fixed engine artifacts and Dock lockfile, not a rewritten `.pi` directory.
+
+### Persistent and Work message checks
+
+Upgrade Main, all SubHosts and clients together. The old experimental extension's switch is not imported. Keep the previous binary and a backup of session files for rollback. In particular, older engines may write their default model when opening an empty session saved only by the new Persistent switch. Avoid opening that file in an older engine if its selected model matters.
+
+Run the ordinary suite as well as the SDK gate. The real Worker tests for Persistent, delivery after compaction, assistant reload, session copies and remote children use local fixtures. Check both a supported route and ordinary models; a matching model name alone is not a capability. Do not add real model requests, accounts or credentials to automated checks.
 
 ## What the SDK gate proves
 

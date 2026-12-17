@@ -28,6 +28,13 @@ export interface ModelIdentity {
   name?: string
 }
 
+export interface PersistentSupport { overridesThinking: boolean }
+export interface PersistentState extends PersistentSupport {
+  enabled: boolean
+  deadline?: string
+  waitingUntil?: string
+}
+
 export type InteractionMethod = 'select' | 'confirm' | 'input' | 'editor'
 export interface ActiveInteraction { id: string; method: InteractionMethod; expiresAt?: string }
 
@@ -51,6 +58,7 @@ export interface Work {
   lastRun: string
   reopenable: boolean
   runtimeGeneration: number
+  supportsSessionTarget?: true
   ownerHostEpoch?: string
   pending: { steering: number; followUp: number; total: number }
   executor: {
@@ -58,7 +66,9 @@ export interface Work {
     version?: string
     piSessionId: string
     model?: ModelIdentity
+    /** Ordinary preference, including while persistent mode takes precedence. */
     thinkingLevel?: string
+    persistent?: PersistentState
   }
   metrics?: {
     messages?: { user?: number; assistant?: number; toolCalls?: number; total?: number }
@@ -149,6 +159,7 @@ export interface HostCatalog {
 
 export interface HostSummary {
   supportsCreateDirectory?: boolean
+  supportsPersistent?: boolean
   state: string
   hostEpoch: string
   dockVersion: string
@@ -328,7 +339,16 @@ export interface AttachmentDto {
   localUpload?: LocalAttachmentUpload
 }
 
+export interface WorkMessage {
+  kind: 'task' | 'message' | 'progress' | 'result' | 'stopped'
+  from: { relation: 'parent' | 'child' | 'peer'; id: string; name: string }
+  stillOwed?: true
+  preview?: true
+}
+
 export interface ConversationRecord {
+  /** Whether the native reader has the complete record body. */
+  contentComplete?: boolean
   recordId: string
   entryId: string
   kind: string
@@ -352,6 +372,7 @@ export interface ConversationRecord {
   stopReason?: string
   /** Extension message record: which extension's message it is, and the facts it keeps beside its text. */
   customType?: string
+  workMessage?: WorkMessage
   metadata?: unknown
   provider?: string | null
   modelId?: string | null
@@ -517,6 +538,7 @@ export interface SessionForkResult { cancelled: boolean; selectedText?: string; 
 export type ThinkingLevel = 'off' | 'minimal' | 'low' | 'medium' | 'high' | 'xhigh' | 'max'
 
 export interface ModelInfo {
+  persistent?: PersistentSupport
   speedTiers?: ModelSpeedTier[]
   provider: string
   id: string
@@ -664,7 +686,7 @@ export interface NestedToolCalls {
 export type ConversationProcessItem = (
   | { id: string; kind: 'assistant'; groupId: string; text: string; time: string; groupTime?: string }
   | { id: string; kind: 'thinking'; groupId: string; title: string; text: string; open?: boolean; groupTime?: string }
-  | { id: string; kind: 'tool'; groupId: string; toolCallId?: string; name: string; summary: string; status: 'running' | 'done' | 'error'; detail?: string; preview?: ToolCallPreview; nestedCalls?: NestedToolCalls; detailArgs?: unknown; detailOutputText?: string; detailOmittedFields?: string[]; groupTime?: string }
+  | { id: string; kind: 'tool'; groupId: string; toolCallId?: string; name: string; summary: string; status: 'running' | 'done' | 'error' | 'unconfirmed'; detail?: string; preview?: ToolCallPreview; nestedCalls?: NestedToolCalls; detailArgs?: unknown; detailOutputText?: string; detailOmittedFields?: string[]; groupTime?: string }
   | { id: string; kind: 'image'; groupId: string; imageKey: string; mimeType: string; fileId?: string; name?: string; sizeBytes?: number; source?: ConversationImageSource; historyEntryId?: string; groupTime?: string }
   | { id: string; kind: 'notice'; groupId?: string; tone: 'info' | 'warning' | 'error'; text: string; groupTime?: string }
   /** Recorded text shown as written, such as a system prompt section or a tool definition, under what it is. */
@@ -672,7 +694,7 @@ export type ConversationProcessItem = (
 
 ) & { sourceEntryIds?: string[]; turnId?: string }
 
-export type ConversationTurnStatus = 'running' | 'completed' | 'aborted' | 'failed' | 'interrupted'
+export type ConversationTurnStatus = 'running' | 'completed' | 'aborted' | 'failed' | 'interrupted' | 'unconfirmed'
 /** One Agent run. Live turns are exact (`run.started` → `run.settled`); history turns
  * are inferred from record order, so their timestamps and status are approximate. */
 export interface ConversationTurnItem {
@@ -716,7 +738,8 @@ export type ConversationItem = (
   | ConversationProcessItem
   /** `readOnOpen`: the record's text is long and read only once the reader opens the panel; `entryId` names the record to read. */
   /** `keep`: a message from another Work, shown even when its turn is collapsed. */
-  | { id: string; kind: 'record'; title: string; panelClass: string; folded: boolean; parts: ConversationProcessItem[]; readOnOpen?: boolean; entryId?: string; keep?: boolean }
+  | { id: string; kind: 'record'; title: string; panelClass: string; folded: boolean; parts: ConversationProcessItem[]
+      readOnOpen?: boolean; entryId?: string; keep?: boolean; sender?: WorkMessage['from']; preview?: boolean }
   | ShellRunItem
 
 ) & { sourceEntryIds?: string[]; turnId?: string }

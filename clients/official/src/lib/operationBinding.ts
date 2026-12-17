@@ -28,6 +28,7 @@ export interface OperationTarget {
   instanceId: string
   expectedHostEpoch: string
   expectedRuntimeGeneration: number
+  supportsSessionTarget?: true
 }
 /** Actions that consume or replace the original editor require a durable capture. */
 export interface OperationContext extends OperationTarget {

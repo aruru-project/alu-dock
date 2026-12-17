@@ -139,13 +139,17 @@ try {
   console.log('PASS: directory creation offered only for a missing path on a supporting Main; model, target and creation intent survive trust')
 
   // A missing optional Host feature must not block the existing creation contract.
-  for (const scenario of ['host-default', 'host-override', 'legacy', 'legacy-trust', 'legacy-unknown', 'partial-unsupported', 'catalog-failure', 'catalog-empty', 'other-capability-missing', 'refresh-unsupported', 'late-unsupported', 'once', 'read-failure', 'save-trust', 'save-default-changed', 'save-failure', 'save-create-failure', 'default', 'bad-default', 'late-directory', 'late-machine', 'late-connection', 'late-close', 'save-unknown', 'save-create-unknown', 'body-back', 'body-close', 'body-connection', 'model']) {
+  for (const scenario of ['host-default', 'host-override', 'legacy', 'legacy-trust', 'legacy-unknown', 'partial-unsupported', 'catalog-failure', 'catalog-empty', 'other-capability-missing', 'refresh-unsupported', 'late-unsupported', 'once', 'read-failure', 'save-trust', 'save-default-changed', 'save-failure', 'save-create-failure', 'default', 'bad-default', 'late-directory', 'late-machine', 'late-connection', 'late-close', 'save-unknown', 'save-create-unknown', 'body-back', 'body-close', 'body-connection', 'model', 'persistent', 'persistent-default']) {
     const store = await createStore()
     const calls = [], created = []
     const props = reactive({ machines: [{ hostId: 'target', name: '目标机器', kind: 'main', available: true, platform: 'linux', homePath: '/home', workspaceRoots: ['/'] }], machinesLoading: false })
     let lateResolve, lateReject
     let currentDefault = scenario === 'default' || scenario.startsWith('host-') ? template : undefined
-    let machineModels = [fastModel, hiddenModel]
+    const canSetPersistent = scenario.startsWith('persistent')
+    store.payload.host.supportsPersistent = canSetPersistent
+    let machineModels = canSetPersistent
+      ? [{ ...fastModel, persistent: { overridesThinking: true } }, hiddenModel, fasterModel]
+      : [fastModel, hiddenModel]
     let machineHidden = [{ provider: hiddenModel.provider, id: hiddenModel.id }]
     let holdModelRead
     globalThis[stateKey] = { store, invoke: async (command, args) => {
@@ -185,7 +189,7 @@ try {
         return { selection: template }
       }
       if (command === 'create_work') {
-        if ((scenario === 'save-trust' || scenario === 'legacy-trust') && !args.trustChallengeId) throw { code: 'project_trust_required', details: { operationId: 'create-1', challengeId: 'trust-1' } }
+        if ((scenario === 'save-trust' || scenario === 'legacy-trust' || scenario === 'persistent') && !args.trustChallengeId) throw { code: 'project_trust_required', details: { operationId: 'create-1', challengeId: 'trust-1' } }
         if (scenario === 'save-create-unknown' || scenario === 'legacy-unknown') throw { code: 'effect_unknown', outcomeUnknown: true, operationId: 'create-1', message: '创建结果不确定。' }
         if (scenario === 'save-create-failure' || (scenario === 'save-default-changed' && calls.filter(call => call.command === 'create_work').length === 1)) throw { code: 'worker_start_failed', message: '文件无法读取，请检查后重试。' }
         return { id: 'created-work' }
@@ -205,6 +209,24 @@ try {
       await click('选择模型')
       assert.ok(!button('Slow'), 'a model hidden on this machine is not offered')
       await click('Fast')
+    }
+    if (canSetPersistent) {
+      const toggle = () => find(container, item => item.type === 'input' && item.props['aria-label'] === '开启持续模式')
+      assert.ok(toggle() && !toggle().checked && !toggle().props.disabled, '默认模型也能主动开启')
+      if (scenario === 'persistent') {
+        await click('选择模型'); await click('Faster')
+        assert.equal(toggle().props.disabled, true, '明确不支持的模型不能开启')
+        await click('选择模型'); await click('支持持续模式')
+      }
+      toggle().checked = true; toggle().change(); await settle()
+      await click('project'); await click('确认并创建')
+      if (scenario === 'persistent') await click('仅本次信任')
+      assert.equal(created.length, 1)
+      for (const call of calls.filter(call => call.command === 'create_work')) {
+        assert.deepEqual(call.args.workerConfig, { ...project.workerConfig, persistent: true,
+          ...(scenario === 'persistent' ? { model: { provider: 'fixture', id: 'fast' } } : {}) }, '持续模式与原选项一起创建，信任确认也保留')
+      }
+      app.unmount(); continue
     }
     if (scenario === 'once') {
       await click('选择其他目录')

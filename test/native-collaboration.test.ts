@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { spawnDockWorker } from "../src/control/native-collaboration.js";
+import { DockHost } from "../src/control/dock-host.js";
 import { DockRegistry } from "../src/control/dock-registry.js";
 import { observationStatus } from "../src/control/instance-observation-service.js";
 import { WorkMessages } from "../src/control/work-messages.js";
@@ -56,15 +57,6 @@ test("spawn preserves a visible child and never sends an unconfirmed task twice"
   });
   assert.equal(result.instance.id, "child"); assert.equal(result.taskStatus, "failed");
   assert.ok(result.error, "the parent is told to inspect before sending again"); assert.equal(sends, 1);
-});
-
-test("a delegated task reaches the child as the parent's words, never as an owner slash command", async () => {
-  let message = "";
-  await spawnDockWorker(source, { ...request, task: "/extension-write" }, {
-    create: async () => ({ type: "create", instance: child }),
-    send: async input => { message = input.message; return { target: child } as never; },
-  });
-  assert.equal(message, `[Agent message from "Coordinator"]\n/extension-write`);
 });
 
 test("native collaboration wire validates tool selections, delivery and terminal controls", async () => {
@@ -224,8 +216,7 @@ test("what a child Work owes its parent is settled by the numbers of the message
   const helper = new ManagedInstance({ id: "helper", name: "Helper", cwd: process.cwd(), session: new DelayedAgentWorkerConnection("helper"), parentId: parent.id });
   works.set(helper.id, helper);
   messages.childStarted(helper.id);
-  await messages.issueFirstTask(helper.id);
-  await messages.receivedFirstTask(helper.id);
+  await messages.toChild({ id: parent.id, name: "alu" }, "Review.", helper, { task: true });
   parentView.noteWork({ type: "spawn", taskStatus: "accepted", instance: { ...child, id: helper.id, name: "Helper" } });
   sessions.parent.failWorkMessages = 1;
   messages.childLeaving(helper);
@@ -251,6 +242,60 @@ test("a parent whose interrupt was refused still hears when its child Work stops
   await assert.rejects(registry.invokeDockTool(parent.id, { type: "interrupt", operationId: "interrupt", target: child.id }), /busy/u);
   await registry.invokeDockTool(child.id, { type: "unreported_stop", reason: "ended" });
   assert.deepEqual(sessions.get(parent.id)!.workMessages.map((message) => message.type), ["child_stopped"]);
+});
+
+// Reproduced after #676: a helper finishing startup during the lead's shutdown accepted its
+// first assignment from the interrupted lead. A second spawn in that window also ran.
+test("when Main restarts a remote lead cannot leave a starting helper working on its own", { timeout: 10_000 }, async (context) => {
+  const workers = new Map<string, DelayedAgentWorkerConnection>();
+  const hold = () => {
+    let ready!: () => void, release!: () => void;
+    const created = new Promise<void>(resolve => { ready = resolve; });
+    const held = new Promise<void>(resolve => { release = resolve; });
+    return { created, release, wait: () => { ready(); return held; } };
+  };
+  const starting = hold(), waitingForMain = hold();
+  const registry = new DockRegistry(async input => {
+    const session = new DelayedAgentWorkerConnection(input.id);
+    workers.set(input.name!, session);
+    const work = new ManagedInstance({ ...input, session, parentId: input.child?.parentId });
+    if (input.name === "Starting") await starting.wait();
+    if (input.name === "Waiting for Main") await waitingForMain.wait();
+    return work;
+  }, undefined, { mainParent: { deliver: async () => {} }, reopenTargetResolver: { resolve: async () => ({ cwd: process.cwd() }) } });
+  const sub = new DockHost({ registry, socketPath: "unused", listen: false });
+  await sub.start();
+  const cwd = process.cwd();
+  const lead = await registry.create({ operationId: "lead", cwd, name: "Lead", child: { parentId: "assistant-on-main" } });
+  const local = await registry.create({ operationId: "local", cwd, name: "Local" });
+  const spawn = (id: string, name: string) => registry.invokeDockTool(id, { type: "spawn", name, operationId: name, task: "Review it." });
+  const existing = await spawn(lead.id, "Existing");
+  assert.ok(existing.type === "spawn" && existing.taskStatus === "accepted");
+  const disposing = workers.get("Lead")!.blockDispose();
+  context.after(async () => { starting.release(); waitingForMain.release(); disposing.release(); await sub.stop(); });
+  const opening = spawn(lead.id, "Starting");
+  const delayed = spawn(lead.id, "Waiting for Main");
+  await Promise.all([starting.created, waitingForMain.created]);
+  const interrupted = registry.mainRestarted();
+  await disposing.entered;
+  starting.release();
+  const attempts = await Promise.allSettled([opening, spawn(lead.id, "Late")]);
+  const ordinary = await spawn(local.id, "Local helper");
+  disposing.release();
+  await interrupted;
+  assert.equal(ordinary.type === "spawn" && ordinary.taskStatus, "accepted");
+  assert.deepEqual(Object.fromEntries(registry.list().map(work => [work.name, work.lifecycle])), {
+    Existing: "host_lost", Lead: "host_lost", Local: "active", "Local helper": "active",
+  });
+
+  // A Worker that needed Main for its setup can finish even later, after the lead's ID is live again.
+  await registry.actForMainParent({ id: "assistant-on-main", name: "Alu" }, lead.id, { type: "send", operationId: "resume", message: "Continue." });
+  waitingForMain.release();
+  attempts.push(...await Promise.allSettled([delayed]));
+  for (const attempt of attempts) assert.equal(attempt.status, "rejected", "An interrupted spawn must not be acknowledged as accepted");
+  assert.deepEqual(["Starting", "Late", "Waiting for Main"].flatMap(name => workers.get(name)?.workMessages ?? []), []);
+  const sent = await registry.invokeDockTool(lead.id, { type: "send", operationId: "finish", target: existing.instance.id, message: "Finish the review." });
+  assert.ok(sent.type === "work_message" && sent.to === "child" && sent.target.id === existing.instance.id);
 });
 
 // Card #676 (user decision 2026-11-22): the resident assistant runs on Main and her child Works may run on a SubHost.

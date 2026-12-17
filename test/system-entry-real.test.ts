@@ -69,7 +69,7 @@ test("TUI and native Agent tools choose, read and explicitly save systems before
   const mainState = new MainMachineState(join(root, "machines"), "Fixture Main");
   await mainState.initialize();
   let authority!: MainMachineDockToolsAuthority, registry!: DockRegistry, host!: DockHost;
-  const port = new MainMachineDockToolsPort({ local: () => registry, authority: () => authority, mainHostId: async () => (await controller.machines()).find((item) => item.kind === "main")!.hostId });
+  const port = new MainMachineDockToolsPort({ local: () => registry, authority: () => authority });
   const pids: number[] = [];
   registry = new DockRegistry((input) => createPiInstance({ ...input, agentDir, sessionDir: join(root, "sessions"), workerEnvironment: env, onWorkerSpawn: (pid) => pids.push(pid) }), undefined, {
     dockToolsHostPort: port,

@@ -96,6 +96,7 @@ const label = computed(() => `${segments.value.join('，')}${props.section.error
 .alu-turn-summary.is-running .alu-turn-summary-line { color: var(--alu-accent); }
 .alu-turn-summary.is-running .alu-turn-summary-line:hover { color: var(--alu-accent); }
 .alu-turn-summary.is-failed .alu-turn-summary-line { color: var(--alu-danger); }
+.alu-turn-summary.is-unconfirmed .alu-turn-summary-line,
 .alu-turn-summary.is-aborted .alu-turn-summary-line,
 .alu-turn-summary.is-interrupted .alu-turn-summary-line { color: var(--alu-warning-text); }
 .alu-turn-summary-error {

@@ -10,10 +10,10 @@ use uuid::Uuid;
 use crate::{
     ClientError, DockClient, InstanceSnapshot, Result,
     capabilities::{
-        COMMAND_DISCOVERY as COMMAND_DISCOVERY_CAPABILITIES, MODELS as MODEL_CAPABILITIES,
+        COMMAND_DISCOVERY as COMMAND_DISCOVERY_CAPABILITIES, MODEL_SET,
+        MODELS as MODEL_CAPABILITIES, PERSISTENT,
         RESOURCE_CONTENT as RESOURCE_CONTENT_CAPABILITIES, RESOURCES as RESOURCE_CAPABILITIES,
-        SETTINGS as SETTINGS_CAPABILITIES, SNAPSHOT as SNAPSHOT_CAPABILITIES,
-        TOOLS as TOOL_CAPABILITIES,
+        SETTINGS as SETTINGS_CAPABILITIES, TOOLS as TOOL_CAPABILITIES,
     },
 };
 const MAX_COMMAND_CONTENT_PAGE_CHARS: usize = 64_000;
@@ -46,6 +46,12 @@ pub enum ModelSpeedTier {
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
+pub struct PersistentSupport {
+    pub overrides_thinking: bool,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
 pub struct ModelInfo {
     pub provider: String,
     pub id: String,
@@ -54,6 +60,8 @@ pub struct ModelInfo {
     pub context_window: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub speed_tiers: Option<Vec<ModelSpeedTier>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub persistent: Option<PersistentSupport>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -69,12 +77,6 @@ pub struct ModelsResult {
 #[derive(Clone, Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct ModelConfigurationResult {
-    instance: InstanceSnapshot,
-}
-
-#[derive(Clone, Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct ThinkingConfigurationResult {
     instance: InstanceSnapshot,
 }
 
@@ -397,6 +399,8 @@ struct CommandCompletionsParams<'a> {
 #[serde(rename_all = "camelCase")]
 struct ModelParams<'a> {
     operation_id: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    expected_runtime_generation: Option<u64>,
     instance_id: &'a str,
     provider: &'a str,
     model_id: &'a str,
@@ -406,6 +410,8 @@ struct ModelParams<'a> {
 #[serde(rename_all = "camelCase")]
 struct ThinkingParams<'a> {
     operation_id: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    expected_runtime_generation: Option<u64>,
     instance_id: &'a str,
     level: ThinkingLevel,
 }
@@ -414,6 +420,8 @@ struct ThinkingParams<'a> {
 #[serde(rename_all = "camelCase")]
 struct ToolParams<'a> {
     operation_id: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    expected_runtime_generation: Option<u64>,
     instance_id: &'a str,
     names: &'a [String],
 }
@@ -454,8 +462,18 @@ impl DockClient {
         instance_id: &str,
         prefix: Option<&str>,
     ) -> Result<CommandsResult> {
-        let result: CommandsResult = self
-            .request(
+        self.commands_with_host_epoch(instance_id, prefix)
+            .await
+            .map(|(commands, _)| commands)
+    }
+
+    pub(crate) async fn commands_with_host_epoch(
+        &self,
+        instance_id: &str,
+        prefix: Option<&str>,
+    ) -> Result<(CommandsResult, String)> {
+        let (result, epoch) = self
+            .request_with_host_epoch(
                 "command.catalog",
                 &CommandParams {
                     instance_id,
@@ -466,7 +484,7 @@ impl DockClient {
             )
             .await?;
         validate_commands(&result)?;
-        Ok(result)
+        Ok((result, epoch))
     }
 
     pub async fn command_content(
@@ -545,6 +563,7 @@ impl DockClient {
     ) -> Result<InstanceSnapshot> {
         let generated = Uuid::new_v4().to_string();
         let operation_id = operation_id.unwrap_or(&generated);
+        let mut capabilities = MODEL_SET.to_vec();
         let (result, host_epoch): (ModelConfigurationResult, _) = self
             .request_with_host_epoch(
                 "model.set",
@@ -553,12 +572,9 @@ impl DockClient {
                     instance_id,
                     provider,
                     model_id,
+                    expected_runtime_generation: self.session_generation(&mut capabilities),
                 },
-                &SNAPSHOT_CAPABILITIES
-                    .iter()
-                    .copied()
-                    .chain(["models.v1"])
-                    .collect::<Vec<_>>(),
+                &capabilities,
                 Some(operation_id),
             )
             .await?;
@@ -574,19 +590,43 @@ impl DockClient {
     ) -> Result<InstanceSnapshot> {
         let generated = Uuid::new_v4().to_string();
         let operation_id = operation_id.unwrap_or(&generated);
-        let (result, host_epoch): (ThinkingConfigurationResult, _) = self
+        let mut capabilities = MODEL_SET.to_vec();
+        let (result, host_epoch): (ModelConfigurationResult, _) = self
             .request_with_host_epoch(
                 "thinking.set",
                 &ThinkingParams {
                     operation_id,
                     instance_id,
                     level,
+                    expected_runtime_generation: self.session_generation(&mut capabilities),
                 },
-                &SNAPSHOT_CAPABILITIES
-                    .iter()
-                    .copied()
-                    .chain(["models.v1"])
-                    .collect::<Vec<_>>(),
+                &capabilities,
+                Some(operation_id),
+            )
+            .await?;
+        validate_snapshot_mutation(&result.instance, instance_id, &host_epoch, operation_id)?;
+        Ok(result.instance)
+    }
+
+    pub async fn set_persistent(
+        &self,
+        instance_id: &str,
+        enabled: bool,
+        expected_runtime_generation: u64,
+        operation_id: Option<&str>,
+    ) -> Result<InstanceSnapshot> {
+        let generated = Uuid::new_v4().to_string();
+        let operation_id = operation_id.unwrap_or(&generated);
+        let (result, host_epoch): (ModelConfigurationResult, _) = self
+            .request_with_host_epoch(
+                "persistent.set",
+                &serde_json::json!({
+                    "instanceId": instance_id,
+                    "operationId": operation_id,
+                    "enabled": enabled,
+                    "expectedRuntimeGeneration": expected_runtime_generation,
+                }),
+                PERSISTENT,
                 Some(operation_id),
             )
             .await?;
@@ -620,6 +660,7 @@ impl DockClient {
         }
         let generated = Uuid::new_v4().to_string();
         let operation_id = operation_id.unwrap_or(&generated);
+        let mut capabilities = TOOL_CAPABILITIES.to_vec();
         let (result, host_epoch): (ToolsResult, _) = self
             .request_with_host_epoch(
                 "tool.set_active",
@@ -627,8 +668,9 @@ impl DockClient {
                     operation_id,
                     instance_id,
                     names,
+                    expected_runtime_generation: self.session_generation(&mut capabilities),
                 },
-                TOOL_CAPABILITIES,
+                &capabilities,
                 Some(operation_id),
             )
             .await?;

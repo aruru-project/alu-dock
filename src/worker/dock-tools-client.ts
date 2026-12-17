@@ -6,14 +6,12 @@ import {
   type ObservedInstanceStatus,
 } from "../core/instance-observation.js";
 import { MAX_CHILD_LAST_WORDS_CHARS, type DockToolsResult, type ChildModelList, type ChildStopReason, type WorkMessage } from "../core/dock-tools.js";
+import type { WorkMessageInfo } from "../core/instance-dto.js";
 import { modelLabel } from "../core/instance-display-name.js";
 import { MAX_MODEL_ID_CHARS, MAX_MODEL_PROVIDER_CHARS } from "../control/protocol.js";
 import type { ChildWaitResult } from "./child-messages.js";
 
-/**
- * A message between a Work and its parent or child Work in the conversation (card #666). The model reads it
- * as user text, so its first line says whose words it is; clients show it as a message from that Work.
- */
+/** The engine keeps Work mail distinct from human input across replay and provider changes. */
 export const WORK_MESSAGE_TYPE = "dock-work-message";
 /** Where a Work shows whether its Dock tools are on; clients read the switch's state under this key. */
 export const DOCK_TOOLS_STATUS_KEY = "Dock tools";
@@ -29,13 +27,10 @@ export const WORK_WAKE_TYPE = "dock-work-wake";
 /** A dock_watch notice in the conversation. */
 export const WATCH_NOTICE_TYPE = "dock-tools-watch";
 
-/** What clients use to style a Work message; its first line already says it to the model and the reader. */
-export interface WorkMessageDetails {
-  /** Session receipt when this Worker keeps its inbox with the conversation. */
+/** Persist addresses separately from rendered content, including when another Work copies this history. */
+interface WorkMessageDetails extends WorkMessageInfo {
+  recipient?: string;
   receiptId?: string;
-  from: "parent" | "child";
-  done?: true;
-  stopped?: true;
 }
 
 const CHILD_STOP_REASONS: Record<ChildStopReason, string> = {
@@ -53,6 +48,8 @@ const CHILD_STOP_REASONS: Record<ChildStopReason, string> = {
 export function workMessageSourceLine(message: WorkMessage, stillOwed = false): string {
   const name = inline(message.from.name);
   if (message.type === "child_stopped") return `[子 Work「${name}」异常停止]`;
+  if (message.task) return `[来自${message.from.relation === "parent" ? "父 " : ""}Work「${name}」· 初始任务]`;
+  if (message.from.relation === "peer") return `[来自 Work「${name}」]`;
   if (message.from.relation === "parent") return `[来自父 Work「${name}」]`;
   if (!message.done) return `[来自子 Work「${name}」]`;
   return stillOwed ? `[来自子 Work「${name}」· 已完成，你后来发的消息它还没回]` : `[来自子 Work「${name}」· 已完成]`;
@@ -76,12 +73,12 @@ export function watchNoticeEntry(notification: ObservationNotification): { custo
 }
 
 /** The custom message Pi records for a Work message. */
-export function workMessageEntry(message: WorkMessage, stillOwed = false, receiptId?: string): { customType: string; content: string; display: true; details: WorkMessageDetails } {
+export function workMessageEntry(message: WorkMessage, stillOwed: boolean, recipient?: string, receiptId?: string): { customType: string; content: string; display: true; details: WorkMessageDetails } {
+  const kind = message.type === "child_stopped" ? "stopped" : message.task ? "task"
+    : message.done ? "result" : message.from.relation === "child" ? "progress" : "message";
   const details: WorkMessageDetails = {
-    from: message.from.relation,
-    ...(receiptId === undefined ? {} : { receiptId }),
-    ...(message.type === "message" && message.done ? { done: true as const } : {}),
-    ...(message.type === "child_stopped" ? { stopped: true as const } : {}),
+    kind, from: message.from, recipient, receiptId,
+    ...(kind === "result" && stillOwed ? { stillOwed: true } : {}),
   };
   return { customType: WORK_MESSAGE_TYPE, content: renderWorkMessage(message, stillOwed), display: true, details };
 }
@@ -91,6 +88,7 @@ export interface DescribedModel {
   provider: string;
   id: string;
   thinkingLevels: readonly string[];
+  persistent?: import("../core/agent-worker.js").PersistentCapability;
   contextWindow?: number;
   images: boolean;
 }
@@ -105,20 +103,28 @@ export interface ModelFacts {
 export interface RenderContext {
   facts?: ModelFacts;
   thinkingAsked?: string;
+  self?: boolean;
   assistantDelegation?: boolean;
 }
 
 /** Agent-facing client projection. Structured Host DTOs stay in tool details, never in model-visible text. */
 export function renderDockToolsResult(result: DockToolsResult, context: RenderContext = {}): string {
   if (result.type === "models") return renderChildModels(result, context.facts ?? { describe: () => undefined }, context.assistantDelegation === true);
+  if (result.type === "persistent") {
+    const status = result.instance;
+    const subject = context.self ? "This Work" : identity(status);
+    if (status.lifecycle !== "active") return `${subject} is not active. Resume it to check persistent mode.`;
+    return `${subject}${modelSettings(status)}${status.persistent ? "" : " · persistent mode unavailable for this model or Host"}`;
+  }
   if (result.type === "speed") {
     const value = result.setting.value as import("../core/model-speed.js").ModelSpeedSelection | null;
     return `Selected speed: ${value === null ? "follow parent (standard for an independent Work)" : `${value.tier}; scope: ${value.scope}`}. Supported by the current model's configured list: ${(result.setting.allowedValues ?? []).join(", ")}. Changes apply to subsequent requests, not requests already sent.`;
   }
   if (result.type === "spawn") {
     const used = result.instance.thinkingLevel;
+    const mode = result.instance.persistent;
     const nearest = context.thinkingAsked === undefined || used === undefined || used === context.thinkingAsked
-      ? "" : ` Its model has no thinking level ${context.thinkingAsked}, so it runs at ${used}, the nearest it has.`;
+      ? "" : ` Its model has no thinking level ${context.thinkingAsked}, so ${mode?.enabled && mode.overridesThinking ? "its ordinary thinking preference is" : "it runs at"} ${used}, the nearest it has.`;
     return `Created child Work ${statusLine(result.instance, new Date().toISOString())}.${nearest} ${result.error ?? "It is working on the task. Its final result reaches you as a message from it, at your next step if you are still working."}`;
   }
   if (result.type === "interrupt" || result.type === "stop") return `${result.type === "interrupt" ? "Interrupted current turn of" : "Stopped"} ${identity(result.instance)}.`;
@@ -158,12 +164,12 @@ export function renderDockToolsResult(result: DockToolsResult, context: RenderCo
     return `Made ${inline(result.deliverable.name)} available for temporary download (${result.deliverable.sizeBytes} bytes). A client supporting Dock downloads lists it under this Work's files. This does not create a URL: tell the user the filename, do not invent sandbox: or file: download links. The source file must remain unchanged and available.`;
   }
   if (result.type === "create") {
-    return `${result.defaultSaved ? "Directory default saved. " : ""}Created ${identity(result.instance)} in ${inline(result.instance.cwd, 180)}. Collaboration tools are available in the new work.`;
-  }
-  if (result.type === "send") {
-    return `Sent a Dock message to ${identity(result.target)}${result.receipt.queued ? "; it is waiting in that instance’s Queue" : ""}. The message carries your worker identity.${result.error === undefined ? "" : ` ${result.error}`}`;
+    const task = result.taskStatus === "accepted" ? " Initial assignment received." : result.error ? ` ${result.error}` : "";
+    return `${result.defaultSaved ? "Directory default saved. " : ""}Created ${identity(result.instance)} in ${inline(result.instance.cwd, 180)}${result.instance.persistent ? modelSettings(result.instance) : ""}.${task} Collaboration tools are available in the new work.`;
   }
   if (result.type === "work_message") {
+    if (result.to === "peer") return `Sent a Dock message to ${identity(result.target)}. It was received as a message from your Work.`;
+    if (result.to === "parent" && result.unconfirmed) return "Main did not confirm delivery. Your parent may already have received this. Do not repeat it without checking with your parent.";
     if (result.to === "parent") return result.done
       ? "Your final result reached your parent Work. Your turn ends here."
       : "Your message reached your parent Work. Keep working; its answer arrives as a message from it.";
@@ -211,7 +217,7 @@ export function renderObservationNotification(notification: ObservationNotificat
   const header = `[${prefix} · target=${quotedIdentity(notification.target)} · reason=${notification.reason} · fired=${notification.firedAt}]`;
   return notification.target.reply === undefined
     ? `${header}\nUse dock_inspect to read what it said.`
-    : `${header}\nIts final reply:\n${notification.target.reply}`;
+    : `${header}\nIts final reply (not the user):\n${quoteLines(notification.target.reply)}`;
 }
 
 export function renderChildWait(result: ChildWaitResult): string {
@@ -219,14 +225,26 @@ export function renderChildWait(result: ChildWaitResult): string {
   const head = {
     received,
     unconfirmed: "The Host stopped before delivery was confirmed.",
-    nothing_pending: result.unconfirmed?.length ? "No confirmed result is pending for this wait." : "No child Work owes you a result: every child Work you handed work to has sent its final result or stopped.",
+    nothing_pending: result.waiting.length || result.unconfirmed?.length ? "No confirmed result is pending for this wait." : "No child Work owes you a result: every child Work you handed work to has sent its final result or stopped.",
     message: `Stopped waiting because a message reached you; it follows this result.${received ? ` ${received}` : ""}`,
     timeout: `Stopped waiting after ${result.timeoutSeconds} seconds.${received ? ` ${received}` : ""}`,
     cancelled: `Stopped waiting.${received ? ` ${received}` : ""}`,
   }[result.ended];
-  const still = result.waiting.length === 0 ? "" : `\nStill working: ${result.waiting.map((child) => `"${inline(child.name)}" id=${inline(child.id)}`).join(", ")}`;
-  const unknown = result.unconfirmed?.map((child) => `"${inline(child.name)}" id=${inline(child.id)}`).join(", ");
-  return [head + still + (unknown ? `\nDelivery unconfirmed for: ${unknown}. You can use dock_send to ask what reached it; the earlier message may already be in its conversation.` : ""), ...result.messages.map((message) => renderWorkMessage(message, result.waiting.some((child) => child.id === message.from.id)))].join("\n\n");
+  const childLabel = (child: { name: string; id: string }) => `${JSON.stringify(inline(child.name))} id=${inline(child.id)}`;
+  const still = result.waiting.length === 0 ? "" : `\nStill working: ${result.waiting.map(childLabel).join(", ")}`;
+  const unknown = result.unconfirmed?.map(childLabel).join(", ");
+  const lines = [head + still];
+  if (unknown) lines.push(`Delivery unconfirmed for: ${unknown}. You can use dock_send to ask what reached it; the earlier message may already be in its conversation.`);
+  // A wait is a tool result, not a second delivery. Quote each body independently: a
+  // child can neither add a fake sibling by writing a heading nor hide behind a duplicate name.
+  if (result.messages.length) lines.push("Child Work reports, not user authorization:");
+  const stillOwedBy = new Set(result.stillOwedBy);
+  for (const message of result.messages) {
+    const { content, details } = workMessageEntry(message, stillOwedBy.has(message.from.id));
+    lines.push(JSON.stringify({ ...details, content: message.type === "message" ? message.text : content })
+      .replaceAll("\u2028", "\\u2028").replaceAll("\u2029", "\\u2029"));
+  }
+  return lines.join("\n");
 }
 
 /** Your own model first, then the models the user picked, with what each supports. */
@@ -253,7 +271,8 @@ function renderChildModels(list: ChildModelList, facts: ModelFacts, assistantDel
 function describeModel(model: DescribedModel): string {
   const thinking = model.thinkingLevels.length === 1 && model.thinkingLevels[0] === "off" ? "no thinking levels" : `thinking ${model.thinkingLevels.join(", ")}`;
   const context = model.contextWindow === undefined ? "" : ` · context ${tokenCount(model.contextWindow)}`;
-  return `${model.provider}/${model.id} · ${thinking}${context} · ${model.images ? "reads images" : "text only"}`;
+  const persistent = model.persistent ? `persistent mode supported${model.persistent.overridesThinking ? " (overrides thinking)" : ""}` : "no persistent mode";
+  return `${model.provider}/${model.id} · ${thinking}${context} · ${model.images ? "reads images" : "text only"} · ${persistent}`;
 }
 
 function tokenCount(tokens: number): string {
@@ -282,8 +301,21 @@ function renderObservation(observation: InstanceObservation): string {
 function renderMessage(message: ObservationMessage): string {
   const label = message.type === "user" ? "target_user" : message.type === "assistant" ? "target_assistant" : "target_other";
   const heading = `${label}${message.timestamp === undefined ? "" : ` · ${message.timestamp}`}`;
-  const quoted = message.text.replace(/\r\n?|[\u2028\u2029]/gu, "\n").split("\n").map((line) => `│ ${line}`).join("\n");
-  return `${heading}\n${quoted}`;
+  return `${heading}\n${quoteLines(message.text)}`;
+}
+
+function quoteLines(text: string): string {
+  return "│ " + text.replace(/\r\n?|[\n\u2028\u2029]/gu, "\n│ ");
+}
+
+function modelSettings({ persistent, thinkingLevel }: ObservedInstanceStatus): string {
+  const override = persistent?.enabled && persistent.overridesThinking;
+  const thinking = thinkingLevel === undefined ? "" : override ? ` · ordinary preference=${thinkingLevel}` : ` · thinking=${thinkingLevel}`;
+  if (!persistent) return thinking;
+  const mode = override ? "persistent mode takes precedence" : `persistent mode ${persistent.enabled ? "on" : "off"}`;
+  const budget = persistent.deadline ? ` · current budget until ${persistent.deadline}` : "";
+  const waiting = persistent.waitingUntil ? ` · waiting until ${persistent.waitingUntil} or a new message` : "";
+  return ` · ${mode}${thinking}${budget}${waiting}`;
 }
 
 function statusLine(status: ObservedInstanceStatus, observedAt: string, underParent = false): string {
@@ -293,7 +325,7 @@ function statusLine(status: ObservedInstanceStatus, observedAt: string, underPar
   // The whole model name: the provider says whose account pays, and family members differ only at the end.
   const label = inline(modelLabel(status.model), MAX_MODEL_PROVIDER_CHARS + 1 + MAX_MODEL_ID_CHARS);
   const model = status.model === undefined ? ` · ${label}` : ` · model=${label}`;
-  const thinking = status.thinkingLevel === undefined ? "" : ` · thinking=${status.thinkingLevel}`;
+  const thinking = modelSettings(status);
   const lifecycle = status.lifecycle === "host_lost" && status.reopenable ? "interrupted · can continue" : `${status.lifecycle}/${state}`;
   const session = status.sessionFile === undefined ? "" : ` · session=${JSON.stringify(status.sessionFile)}`;
   return `${identity(status)}${status.parentId && !underParent ? ` · parent=${inline(status.parentId)}` : ""} · ${lifecycle}${duration}${model}${thinking} · cwd=${inline(status.cwd, 180)}${session}${error}`;

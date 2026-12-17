@@ -445,6 +445,8 @@ export class AssistantExtraction {
       }
       for (const change of parsed.changes) {
         const sources = change.from.map((ref) => refs[ref - 1]!);
+        // Work reports belong on the timeline. On their own they cannot change memories of the owner.
+        if (sources.every((id) => rowById.get(id)?.kind === "work")) continue;
         if (change.do === "add") {
           // Word for word what the owner had her forget or set aside: not made again, whatever the model made of the search.
           if (!this.barred(change.text)) this.memories.insert(change.topic, change.text, change.resident, "extraction", sources);

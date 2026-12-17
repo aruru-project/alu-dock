@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { resolveHumanTarget } from "../human-target.js";
+import { isDockWorkId } from "../core/dock-tools.js";
 
 import { AgentUnavailableBeforeEffectError } from "../core/agent-worker.js";
 import type {
@@ -37,9 +37,21 @@ interface ObservationLiveConversation {
   liveEvents: DockEvent[];
 }
 
+/** The owner's current state, and a live subscription only if it is not yet terminal. */
+export interface TargetWatch {
+  snapshot: InstanceSnapshot;
+  unsubscribe?: () => void;
+}
+
+export type WatchOnOwner = (
+  instanceId: string, watchId: string, finished: (snapshot: InstanceSnapshot) => void,
+) => Promise<TargetWatch | undefined> | undefined;
+
 interface InstanceObservationQueryPort {
+  watchOnOwner?: WatchOnOwner;
   listSnapshots(): InstanceSnapshot[];
   getSnapshot(instanceId: string): InstanceSnapshot;
+  localWorkerBusy(instanceId: string): boolean;
   readLiveConversation(instanceId: string): Promise<ObservationLiveConversation | undefined>;
   /**
    * The target's saved conversation, newest page first. Entries carry previews; one whose
@@ -162,7 +174,7 @@ export class InstanceObservationService {
         runStartedAt: undefined,
       };
       completions.push(this.withSource(watch.sourceInstanceId, async () => {
-        await this.completeWatchLocked(watchId, "execution_unavailable", target, true, false);
+        await this.completeWatchLocked(watchId, "execution_unavailable", target, false);
       }));
     }
     await Promise.all(completions);
@@ -172,8 +184,7 @@ export class InstanceObservationService {
     const all = this.visibleTargets(sourceInstanceId, "read");
     const selected = includeHistory
       ? all
-      : all.filter((item) => item.lifecycle === "active" || item.lifecycle === "stopping"
-        || (item.parentId === sourceInstanceId && item.lifecycle === "host_lost" && item.reopenable));
+      : all.filter(item => currentToolTarget(sourceInstanceId, item));
     const instances = selected.slice(0, MAX_OBSERVATION_LIST_ITEMS).map(observationStatus);
     return {
       type: "list",
@@ -345,65 +356,71 @@ export class InstanceObservationService {
       throw new Error(`Dock observation is limited to ${MAX_OBSERVATION_ACTIVE_WATCHES_PER_SOURCE} active watches per source instance`);
     }
     const watchId = this.createId();
-    const receipt: ObservationWatchReceipt = {
-      watchId,
-      target: observationStatus(target),
-      registeredAt: this.now(),
-    };
-    const immediateReason = observationTerminalReason(target);
-    if (immediateReason) return { type: "watch", status: "completed", completion: await this.completion(receipt, immediateReason, receipt.target, finishedWithReply(target, immediateReason)) };
-    const unsubscribe = this.port.subscribe(target.id, (snapshot) => {
+    const finished = (snapshot: InstanceSnapshot) => {
       const reason = observationTerminalReason(snapshot);
       if (!reason) return;
       const captured = observationStatus(snapshot);
       const withReply = finishedWithReply(snapshot, reason);
-      void this.withSource(sourceInstanceId, async () => {
-        await this.completeWatchLocked(watchId, reason, captured, true, withReply);
-      });
-    });
-    if (!unsubscribe) {
-      return { type: "watch", status: "completed", completion: notification(receipt, "execution_unavailable", unavailableStatus(receipt.target, this.now()), this.now()) };
+      void this.withSource(sourceInstanceId, () => this.completeWatchLocked(watchId, reason, captured, withReply));
+    };
+    // Only the owner sees a reply preparing before run.started. Older Machines still
+    // expose their inventory subscription, the same path as a local committed snapshot.
+    const remote = this.port.watchOnOwner?.(target.id, watchId, finished);
+    const watch = remote ? await remote : this.watchTarget(target, finished);
+    const receipt = { watchId, target: observationStatus(watch?.snapshot ?? target), registeredAt: this.now() };
+    if (watch?.unsubscribe) {
+      this.watches.set(watchId, { receipt, sourceInstanceId, targetInstanceId: target.id, unsubscribe: watch.unsubscribe });
+      return { type: "watch", status: "watching", receipt };
     }
-    this.watches.set(watchId, { receipt, sourceInstanceId, targetInstanceId: target.id, unsubscribe });
-    const afterSubscribe = this.port.getSnapshot(target.id);
-    const racedReason = observationTerminalReason(afterSubscribe);
-    if (!racedReason) return { type: "watch", status: "watching", receipt };
-    const withReply = finishedWithReply(afterSubscribe, racedReason);
-    const completion = await this.completeWatchLocked(watchId, racedReason, observationStatus(afterSubscribe), false, withReply);
-    return { type: "watch", status: "completed", completion: completion ?? await this.completion(receipt, racedReason, observationStatus(afterSubscribe), withReply) };
+    const reason = watch && observationTerminalReason(watch.snapshot);
+    if (!reason) return { type: "watch", status: "completed", completion: notification(receipt, "execution_unavailable", unavailableStatus(receipt.target, this.now()), this.now()) };
+    return { type: "watch", status: "completed", completion: await this.completion(receipt, reason, receipt.target, finishedWithReply(watch.snapshot, reason)) };
+  }
+
+  /** The target half only. Source permission, uniqueness, reply selection and cancellation stay at the caller. */
+  watchTarget(target: InstanceSnapshot, finished: (snapshot: InstanceSnapshot) => void): TargetWatch | undefined {
+    if (observationTerminalReason(target, this.port)) return { snapshot: target };
+    const unsubscribe = this.port.subscribe(target.id, snapshot => {
+      if (observationTerminalReason(snapshot, this.port)) finished(snapshot);
+    });
+    if (!unsubscribe) return undefined;
+    const snapshot = this.port.getSnapshot(target.id);
+    if (!observationTerminalReason(snapshot, this.port)) return { snapshot, unsubscribe };
+    unsubscribe();
+    return { snapshot };
   }
 
   private async completeWatchLocked(
     watchId: string,
     reason: ObservationTerminalReason,
     target: ObservedInstanceStatus,
-    deliver: boolean,
     withReply: boolean,
-  ): Promise<ObservationNotification | undefined> {
+  ): Promise<void> {
     const watch = this.watches.get(watchId);
-    if (!watch) return undefined;
+    if (!watch) return;
     this.watches.delete(watchId);
     watch.unsubscribe();
     const completion = await this.completion(watch.receipt, reason, target, withReply);
-    if (deliver) await this.deliverLocked(watch.sourceInstanceId, completion);
-    return completion;
+    await this.deliverLocked(watch.sourceInstanceId, completion);
   }
 
   /** A Work that finished its turn hands its final reply along, so the watcher need not read it back. */
   private async completion(receipt: ObservationWatchReceipt, reason: ObservationTerminalReason, target: ObservedInstanceStatus, withReply: boolean): Promise<ObservationNotification> {
-    const reply = withReply ? await this.finalReply(receipt.target.id) : undefined;
+    const reply = withReply ? await this.finalReply(target) : undefined;
     return notification(receipt, reason, reply === undefined ? target : { ...target, reply }, this.now());
   }
 
-  private async finalReply(targetInstanceId: string): Promise<string | undefined> {
+  private async finalReply(target: ObservedInstanceStatus): Promise<string | undefined> {
     try {
-      // Saved messages only: text still being written belongs to a run that started since.
-      const saved = await this.port.readConversationHistory(targetInstanceId, undefined, HISTORY_SCAN_PAGE_ITEMS);
-      for (const item of [...(saved?.entries ?? [])].reverse()) {
-        const reply = (await this.readEntry(targetInstanceId, item, ["assistant"])).at(-1)?.text;
-        if (reply !== undefined) return shortenReply(reply, MAX_OBSERVATION_REPLY_CHARS);
-      }
-      return undefined;
+      const saved = await this.port.readConversationHistory(target.id, undefined, HISTORY_SCAN_PAGE_ITEMS);
+      if (!saved || saved.instance.runtimeGeneration !== target.runtimeGeneration
+        || saved.instance.executionChangedAt !== target.executionChangedAt || saved.instance.execution !== target.execution) return undefined;
+      // A turn ending in a tool result (notably dock_send) has no final text. Never search
+      // backwards for a substitute: even the parent's copied conversation can contain one.
+      const last = saved.entries.findLast(({ entry }) => isConversationMessage(entry, true));
+      if (last?.entry.source !== "assistant") return undefined;
+      const reply = (await this.readEntry(target.id, last, ["assistant"])).at(-1)?.text;
+      return reply === undefined ? undefined : shortenReply(reply, MAX_OBSERVATION_REPLY_CHARS);
     } catch {
       return undefined; // The completion still says it finished; dock_inspect can read the reply.
     }
@@ -473,28 +490,13 @@ export class InstanceObservationService {
   resolveTarget(sourceInstanceId: string, selector: string, access: "read" | "control" = "control"): InstanceSnapshot {
     if (selector === sourceInstanceId) throw new Error("An instance cannot observe itself");
     const candidates = this.visibleTargets(sourceInstanceId, access);
-    const exactId = candidates.find((item) => item.id === selector);
-    if (exactId) return this.assertNotSelf(sourceInstanceId, exactId);
-    const live = candidates.filter((item) => item.lifecycle === "active" || item.lifecycle === "stopping");
-    const exactKey = live.find((item) => item.key === selector);
-    if (exactKey) return this.assertNotSelf(sourceInstanceId, exactKey);
-    const matches = new Map<string, InstanceSnapshot>();
-    for (const item of live) {
-      if (item.id.startsWith(selector) || item.name === selector) matches.set(item.id, item);
-    }
-    if (matches.size !== 1) throw new Error(`No single live Work you can see matches ${selector}; run dock_list and use its id.`);
-    return this.assertNotSelf(sourceInstanceId, [...matches.values()][0]!);
+    return requireToolTarget(sourceInstanceId, candidates, selector);
   }
 
   private visibleTargets(sourceInstanceId: string, access: "read" | "control"): InstanceSnapshot[] {
     const source = this.port.getSnapshot(sourceInstanceId);
     const residentRead = access === "read" && source.parentId === undefined && this.port.isResidentAssistant?.(sourceInstanceId) === true;
     return this.port.listSnapshots().filter((target) => residentRead ? target.id !== source.id : dockTargetVisible(source, target));
-  }
-
-  private assertNotSelf(sourceInstanceId: string, target: InstanceSnapshot): InstanceSnapshot {
-    if (target.id === sourceInstanceId) throw new Error("An instance cannot observe itself");
-    return target;
   }
 
   private assertSourceAuthorized(sourceInstanceId: string): void {
@@ -549,6 +551,7 @@ export function observationStatus(snapshot: InstanceSnapshot): ObservedInstanceS
     } : {}),
     ...(snapshot.lastError === undefined ? {} : { lastError: truncateText(snapshot.lastError, MAX_OBSERVED_ERROR_CHARS).text }),
     ...(snapshot.executor.model === undefined ? {} : { model: { provider: snapshot.executor.model.provider, id: snapshot.executor.model.id } }),
+    ...(snapshot.executor.persistent === undefined ? {} : { persistent: snapshot.executor.persistent }),
     ...(snapshot.executor.thinkingLevel === undefined ? {} : { thinkingLevel: snapshot.executor.thinkingLevel }),
   };
 }
@@ -557,12 +560,15 @@ function unavailableStatus(status: ObservedInstanceStatus, timestamp: string): O
   return { ...status, lifecycle: "stopped", execution: "unavailable", compacting: false, executionChangedAt: timestamp, runStartedAt: undefined };
 }
 
-function observationTerminalReason(snapshot: InstanceSnapshot): ObservationTerminalReason | undefined {
+function observationTerminalReason(snapshot: InstanceSnapshot, owner?: InstanceObservationQueryPort): ObservationTerminalReason | undefined {
   if (snapshot.lifecycle === "stopped") return "stopped";
   if (snapshot.lifecycle === "host_lost") return "host_lost";
   if (snapshot.lifecycle === "runtime_error") return "runtime_error";
-  if (snapshot.execution === "failed") return "execution_failed";
   if (snapshot.execution === "unavailable") return "execution_unavailable";
+  // Private mail does not enter the user Queue. A Worker can already be preparing a
+  // reply while its last committed execution is still idle (or a previous failure).
+  if (snapshot.execution === "running" || (snapshot.lifecycle === "active" && owner?.localWorkerBusy(snapshot.id))) return undefined;
+  if (snapshot.execution === "failed") return "execution_failed";
   // Queued input starts another run, so the Work is not done while any is waiting.
   if (snapshot.execution === "idle" && !snapshot.compacting && snapshot.pending.total === 0) return "idle";
   return undefined;
@@ -790,21 +796,56 @@ function cloneCursorState(state: ObservationCursorState): ObservationCursorState
  * Native children communicate through their parent and see only their own child Works, which only a lead
  * has (card #674); top-level peers stay unrestricted.
  */
-export function dockTargetVisible(source: InstanceSnapshot, target: InstanceSnapshot): boolean {
+function dockTargetVisible(source: InstanceSnapshot, target: InstanceSnapshot): boolean {
   if (source.id === target.id) return false;
   if (source.parentId !== undefined) return target.parentId === source.id;
   return target.parentId === undefined || target.parentId === source.id;
 }
 
-/**
- * The Work `target` names when it is none the source may control, but one under the source's own child Work,
- * which alone controls it (card #674): what to tell the source instead of "not found".
- */
-export function controlledByOwnChild(source: InstanceSnapshot, snapshots: readonly InstanceSnapshot[], target: string): string | undefined {
-  if (resolveHumanTarget(snapshots.filter((item) => dockTargetVisible(source, item)), target).kind !== "not_found") return undefined;
-  const own = new Map(snapshots.filter((item) => item.parentId === source.id).map((item) => [item.id, item]));
-  const below = resolveHumanTarget(snapshots.filter((item) => item.parentId !== undefined && own.has(item.parentId)), target);
-  if (below.kind !== "resolved") return undefined;
-  const owner = JSON.stringify(own.get(below.instance.parentId!)!.displayName);
-  return `${JSON.stringify(below.instance.displayName)} is a child Work of your child Work ${owner}, and only ${owner} controls it. Stop ${owner} to stop it together with its child Works, or send ${owner} a message to change its work.`;
+/** Only the current list supplies aliases, including an interrupted child that
+ * its parent can continue. Other history entries require their exact IDs. */
+function currentToolTarget(sourceId: string, item: InstanceSnapshot): boolean {
+  return item.lifecycle === "active" || item.lifecycle === "stopping"
+    || (item.parentId === sourceId && item.lifecycle === "host_lost" && item.reopenable);
+}
+
+/** Inspection, controls and local child messages use the same address order. */
+export function matchToolTarget(
+  sourceId: string, candidates: readonly InstanceSnapshot[], selector: string,
+  mainId?: (id: string) => string | undefined,
+): { exact: InstanceSnapshot } | { aliases: InstanceSnapshot[] } {
+  const exact = candidates.find(item => item.id === selector || mainId?.(item.id) === selector);
+  if (exact) return { exact };
+  if (isDockWorkId(selector) || !selector.trim()) return { aliases: [] };
+  const current = candidates.filter(item => currentToolTarget(sourceId, item));
+  const keyed = current.find(item => item.key === selector);
+  if (keyed) return { exact: keyed };
+  return { aliases: current.filter(item => item.name === selector || item.id.startsWith(selector) || mainId?.(item.id)?.startsWith(selector)) };
+}
+
+function requireMatch(matches: ReturnType<typeof matchToolTarget>, selector: string): InstanceSnapshot {
+  if ("exact" in matches) return matches.exact;
+  if (matches.aliases.length === 1) return matches.aliases[0]!;
+  throw new Error(`No single Work matches ${JSON.stringify(selector)}. Use the full Work ID from dock_list.`);
+}
+
+export function requireToolTarget(sourceId: string, candidates: readonly InstanceSnapshot[], selector: string): InstanceSnapshot {
+  return requireMatch(matchToolTarget(sourceId, candidates, selector), selector);
+}
+
+/** Both Main and a standalone Host control only peers and direct children.
+ * A helper one level below is its parent's to control (card #674). */
+export function controlTarget(source: InstanceSnapshot, snapshots: readonly InstanceSnapshot[], target: string): InstanceSnapshot {
+  const visible = snapshots.filter(item => dockTargetVisible(source, item));
+  const matches = matchToolTarget(source.id, visible, target);
+  if ("aliases" in matches && !matches.aliases.length) {
+    const own = new Map(visible.filter(item => item.parentId === source.id).map(item => [item.id, item]));
+    const below = matchToolTarget(source.id, snapshots.filter(item => item.parentId && own.has(item.parentId)), target);
+    const helper = "exact" in below ? below.exact : below.aliases.length === 1 ? below.aliases[0] : undefined;
+    if (helper?.parentId) {
+      const owner = JSON.stringify(own.get(helper.parentId)!.displayName);
+      throw new Error(`${JSON.stringify(helper.displayName)} is a child Work of your child Work ${owner}, and only ${owner} controls it. Stop ${owner} to stop it together with its child Works, or send ${owner} a message to change its work.`);
+    }
+  }
+  return requireMatch(matches, target);
 }

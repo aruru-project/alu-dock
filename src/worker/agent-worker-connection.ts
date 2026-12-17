@@ -8,12 +8,12 @@ import type { AgentCleanupResult, AgentCommandPreflightResult, AgentEvent, Agent
 import type { WorkerIncidentRecorder } from "../core/worker-incident.js";
 import { parseAssistantRequest, type AssistantHostPort } from "../core/assistant.js";
 import { answerModelQuestion, type ModelHostPort } from "../model-service/service-process.js";
-import { AgentMutationEffectUnknownError, AgentQueryTimeoutError, AgentStartupTimeoutError, AgentUnavailableBeforeEffectError, survivesSessionReplacement } from "../core/agent-worker.js";
+import { AgentMutationEffectUnknownError, AgentQueryTimeoutError, AgentStartupTimeoutError, AgentUnavailableBeforeEffectError, keepsConversationInbox } from "../core/agent-worker.js";
 import { piWorkerLaunch, type PiWorkerInitOptions } from "../pi/pi-worker-launch.js";
 import { WorkerProcess, type WorkerProcessTimeouts } from "./worker-process.js";
 import { captureWorkspaceShellEnvironment } from "../platform/workspace-shell-environment.js";
 import {
-  ORDINARY_REVERSE_WORKER_CAPABILITIES, OrderedWorkerSender, WorkerFrameReceiver, decodeWorkerError, encodeWorkerError, validateAgentWorkerResult,
+  ORDINARY_REVERSE_WORKER_CAPABILITIES, OrderedWorkerSender, WorkerFrameReceiver, decodeWorkerError, encodeWorkerError, workerCallScope, validateAgentWorkerResult,
   type DockCapability, type ReverseWorkerCapability, type UiCapability, type WorkerEnvelope, type WorkerIdentity,
 } from "./worker-protocol.js";
 
@@ -27,7 +27,7 @@ interface PendingCall {
   preflight?: (result: AgentCommandPreflightResult) => void;
   accepted: boolean;
   generation: number;
-  survivesSessionReplacement: boolean;
+  scope: ReturnType<typeof workerCallScope>;
 }
 
 export interface CreateAgentWorkerConnectionOptions {
@@ -204,7 +204,7 @@ export class AgentWorkerConnection implements AgentWorkerConnectionPort {
         }
       }, timeoutMs);
       this.pending.set(callId, { label, resolve, reject, timer, preflight, accepted: false, generation: this.expectedGeneration,
-        survivesSessionReplacement: envelope.kind === "agent_request" && survivesSessionReplacement(envelope.request) });
+        scope: workerCallScope(envelope) });
       void this.sender.sendEnvelope({ ...envelope, callId } as WorkerEnvelope).catch((error) => {
         // A genuine send failure is still a transport failure, even if this query already timed out.
         if (query || this.pending.has(callId)) this.failTransport(error);
@@ -248,7 +248,7 @@ export class AgentWorkerConnection implements AgentWorkerConnectionPort {
         const previous = this.expectedGeneration;
         this.expectedGeneration += 1;
         this.sender.updateRuntimeGeneration(this.expectedGeneration);
-        this.cancelGenerationCalls(previous);
+        this.cancelGenerationCalls(previous, keepsConversationInbox(envelope.event.reason, this.stateValue, envelope.state));
       }
       const replaced = envelope.event.type === "dock_session_replaced";
       this.applyState(envelope.state, !replaced);
@@ -432,10 +432,22 @@ export class AgentWorkerConnection implements AgentWorkerConnectionPort {
     }
     this.pending.clear(); for (const controller of this.uiAbort.values()) controller.abort(); this.uiAbort.clear();
   }
-  private cancelGenerationCalls(generation: number): void {
+  private cancelGenerationCalls(generation: number, sameInbox: boolean): void {
     for (const [callId, pending] of this.pending) {
-      if (pending.generation !== generation || pending.survivesSessionReplacement || isReplacementRequest(pending.label)) continue;
+      if (pending.generation !== generation || pending.scope === "work" || isReplacementRequest(pending.label)) continue;
+      // The original delivery can still be on the wire. Keep its one acknowledgement,
+      // but a subsequent switch to a different conversation must still retire it.
+      if (sameInbox && pending.scope === "conversation") {
+        pending.generation = this.expectedGeneration;
+        continue;
+      }
       this.pending.delete(callId); if (pending.timer) clearTimeout(pending.timer);
+      // A one-way notice for the old inbox is now withdrawn, not a broken
+      // connection. Do not queue it for a later conversation or detach the sink.
+      if (pending.label === "agent.observation_delivery") {
+        pending.resolve(null);
+        continue;
+      }
       pending.reject(pending.accepted
         ? new AgentMutationEffectUnknownError(`Runtime generation changed after accepting ${pending.label}`)
         : new AgentUnavailableBeforeEffectError("Runtime generation was replaced"));
@@ -443,7 +455,16 @@ export class AgentWorkerConnection implements AgentWorkerConnectionPort {
     for (const controller of this.uiAbort.values()) controller.abort();
     this.uiAbort.clear();
   }
-  private publishLoss(error: unknown): void { if (this.lossPublished) return; this.lossPublished = true; const event: AgentEvent = { type: "dock_runtime_lost", operationId: "runtime-worker", kind: "create", error: error instanceof Error ? error.message : String(error), recoverySessionFile: this.stateValue?.durableSessionFile ?? this.stateValue?.sessionFile }; for (const listener of this.listeners) { try { listener(event); } catch {} } }
+  private publishLoss(error: unknown): void {
+    if (this.lossPublished) return;
+    this.lossPublished = true;
+    const event: AgentEvent = {
+      type: "dock_runtime_lost", operationId: "runtime-worker", kind: "create",
+      error: error instanceof Error ? error.message : String(error),
+      recoverySessionFile: this.stateValue?.durableSessionFile,
+    };
+    for (const listener of this.listeners) { try { listener(event); } catch {} }
+  }
 }
 
 function isReplacementRequest(label: string): boolean { return label === "session.new" || label === "session.switch" || label === "session.fork" || label === "session.clone" || label === "session.reload"; }

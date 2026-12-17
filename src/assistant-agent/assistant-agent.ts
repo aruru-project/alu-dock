@@ -4,7 +4,7 @@ import { join, resolve } from "node:path";
 import type { AgentMessage, AgentTool } from "@earendil-works/pi-agent-core";
 import { clampThinkingLevel, getSupportedThinkingLevels, type Api, type ImageContent, type Model, type TextContent } from "@earendil-works/pi-ai";
 import {
-  AssistantSession, HandoffError, SessionManager, SettingsManager,
+  ASSISTANT_STATUS_NOTE, AssistantSession, HandoffError, SessionManager, SettingsManager,
   type AssistantSessionEvent, type ModelRuntime, type SessionEntry,
 } from "@earendil-works/pi-coding-agent";
 
@@ -12,6 +12,7 @@ import {
   AgentCompactionKnownFailureError,
   AgentInvalidDeliveryModeError,
   AgentQueueRejectedBeforeEffectError,
+  AgentReloadBusyError,
   THINKING_LEVELS,
   type AgentCleanupResult,
   type AgentCommandPreflightResult,
@@ -30,7 +31,7 @@ import { ASSISTANT_CLIENT_IDENTITY } from "../core/assistant-identity.js";
 import { MAX_TEXT_CHARS } from "../core/instance-dto.js";
 import { MAX_MESSAGE } from "../control/protocol.js";
 import { compareCommandDtos, compareToolDtos, type CommandDto, type DiagnosticDto, type ResourceDto } from "../core/config-projection.js";
-import { isDockMessageText, type WorkMessage } from "../core/dock-tools.js";
+import type { WorkMessage } from "../core/dock-tools.js";
 import type { ObservationNotification } from "../core/instance-observation.js";
 import { projectJsonObject } from "../core/json-value.js";
 import { localMinute, shortLocalTime } from "../core/local-time.js";
@@ -53,13 +54,15 @@ import {
   resolveAttachmentImages,
 } from "../pi/pi-conversation.js";
 import { dispatchPiModel, projectPiModelState, type PiModelChoice } from "../pi/pi-model-commands.js";
+import { describePiModel } from "../pi/pi-model-list.js";
+import { PERSISTENT_COMMAND, runPersistentCommand, setPersistent } from "../pi/persistent.js";
 import { resolvePiStartingModel } from "../pi/pi-starting-model.js";
 import { TransientFileRegistry } from "../pi/transient-file-registry.js";
 import { dockAttachmentTools } from "../worker/dock-attachment-tools.js";
 import type { DockToolRuntime } from "../worker/dock-tool-definitions.js";
 import { WorkMessageReceipts } from "../pi/work-message-receipts.js";
 import type { WorkRecovery } from "../core/work-progress.js";
-import { DOCK_TOOLS_COMMAND, DOCK_TOOLS_STATUS_KEY, isDockToolsAction, watchNoticeEntry, workMessageEntry, type DescribedModel } from "../worker/dock-tools-client.js";
+import { DOCK_TOOLS_COMMAND, DOCK_TOOLS_STATUS_KEY, isDockToolsAction, watchNoticeEntry, workMessageEntry } from "../worker/dock-tools-client.js";
 import type { WorkerAgent, WorkerHost } from "../worker/worker-shell.js";
 import { herDockTools } from "./dock-tool-text.js";
 import { memoryTools } from "./memory-tools.js";
@@ -92,7 +95,7 @@ const REMIND_SCHEMA = {
   additionalProperties: false,
 };
 
-/** One message the owner (or another Work, through her input) sent while she was replying. */
+/** A draft the owner sent while she was replying. */
 interface QueuedInput {
   operationId: string;
   delivery: "steer" | "followUp";
@@ -104,12 +107,15 @@ const BUILTIN_COMMANDS: readonly CommandDto[] = [{
   name: DOCK_TOOLS_COMMAND, source: { kind: "built-in" }, description: "开启、关闭或查看助手的 Dock tools（派 Work、联系别的 Work）",
   argumentHint: "on|off|status", argumentCompletions: false,
 }, {
+  ...PERSISTENT_COMMAND, source: { kind: "built-in" }, argumentCompletions: false,
+}, {
   name: "retry-handoff", source: { kind: "built-in" }, description: "立即重试滚动整理（对话整理失败后用）", argumentCompletions: false,
 }];
 function fitDiagnostic(item: DiagnosticDto): DiagnosticDto {
   return item.message.length <= MAX_MESSAGE ? item : { ...item, message: `${item.message.slice(0, MAX_MESSAGE - 1)}…` };
 }
 
+const MODEL_UNAVAILABLE = "上次使用的模型暂时不可用，对话和记忆都还在。请在模型列表里重新选择，或恢复原模型后再 Reload。";
 const NO_OTHER_SESSION = "常驻助手的对话是一条连续的线，不另开会话、不切换或分叉。你可以直接继续说；要载入刚改过的人设和记忆，请用 Reload，重启也会保留这段对话。";
 
 /** The resident keeps one conversation and loads only the assistant's enabled extensions. */
@@ -133,7 +139,7 @@ export async function createAssistantAgent(
   if (init.initialName !== undefined && session.getSessionName() !== init.initialName) session.appendSessionInfo(init.initialName);
   const attachmentContextKey = await loadAttachmentContextKey(agentDir);
   const her = new AssistantAgent(cwd, host, { call: assistant }, models, settings, session, attachmentContextKey, builtins, modelSpeed, init.workRecovery);
-  await her.chooseStartingModel(init.workerConfig?.model, init.sessionFile === undefined);
+  await her.chooseStartingModel(init.workerConfig?.model, init.sessionFile === undefined, init.workerConfig?.persistent === true);
   await her.loadExtensions("startup");
   her.refreshSkills();
   return her;
@@ -160,6 +166,8 @@ class AssistantAgent implements WorkerAgent {
   private readonly reminders: Reminders;
   private readonly savedState = new Map<string, string>();
   private manualCompacting = false;
+  /** The messages themselves are already in the conversation. Only their wake-up waits. */
+  private reloading?: { wokenBy?: string };
   /** What clients are shown of her conversation: from the hand-over record before the latest one on. */
   private readonly shown: RecentConversation;
   /** The last entry already counted in `metricsValue`. */
@@ -217,7 +225,7 @@ class AssistantAgent implements WorkerAgent {
       tools: [
         ...(host.attachments === undefined ? [] : dockAttachmentTools(host.attachments) as AgentTool[]),
         ...memoryTools({
-          port, session, recorder: this.recorder, models, attachmentContextKey,
+          port, recorder: this.recorder, models,
           confirm: async (title, message) => await host.call("ui.confirm", { title, message }, this.engine.signal) === true,
         }),
         this.reminderTool(),
@@ -231,7 +239,10 @@ class AssistantAgent implements WorkerAgent {
       refreshOpening: () => this.opening.refresh(),
       status: reason => this.noteStatus(reason),
       sync: () => this.recorder.sync(),
-      forgotten: () => port.call({ op: "forgotten", sessionId: session.getSessionId() }),
+      forgotten: async () => {
+        const { revision, entryIds } = await port.call({ op: "forgotten", sessionId: session.getSessionId() });
+        return { revision, entryIds: this.desk.forgetQuotes(session, entryIds) };
+      },
       forgottenSince: since => this.forgottenSince(since),
       handoff: {
         settings: async () => (await port.call({ op: "settings_get" })).handoff,
@@ -241,6 +252,7 @@ class AssistantAgent implements WorkerAgent {
       },
       onEvent: event => this.observe(event),
     });
+    this.engine.persistent.onChange = () => this.publish({ type: "dock_model_state_changed" });
   }
 
   get persistedName(): string | undefined { return this.session.getSessionName(); }
@@ -293,6 +305,7 @@ class AssistantAgent implements WorkerAgent {
       ...(sessionFile === undefined ? {} : { sessionFile }),
       ...(durable ? { durableSessionFile: sessionFile } : {}),
       isStreaming: this.engine.isStreaming,
+      ...(this.reloading?.wokenBy && this.model && !this.disposed ? { hasPendingMail: true } : {}),
       isCompacting: this.manualCompacting,
       modelState: this.modelState(),
       metrics: this.metrics(),
@@ -306,6 +319,7 @@ class AssistantAgent implements WorkerAgent {
       case "command.abort": await this.abort(); return null;
       case "command.abort_restore_queue": { const cleared = this.clearQueue(); await this.abort(); return cleared; }
       case "queue.dequeue": return this.clearQueue();
+      case "persistent.set": setPersistent(this.engine.persistent, request.params.enabled); return null;
       case "model.list": case "model.set": case "thinking.set": {
         // Models and sign-ins changed on Main since the last look count from this one.
         if (request.type === "model.list") await this.models.refresh({ allowNetwork: false }).catch(() => {});
@@ -370,15 +384,40 @@ class AssistantAgent implements WorkerAgent {
    * anew before her next reply: how what the owner just changed reaches a conversation that never
    * starts over.
    */
-  private async reload(operationId: string): Promise<{ cancelled: boolean }> {
-    if (this.engine.isStreaming) {
-      this.tell("她正在回复，等这一轮结束再 Reload。");
-      return { cancelled: true };
+  private async reload(operationId: string): Promise<{ cancelled: false }> {
+    if (this.engine.isStreaming || this.manualCompacting || this.reloading) throw new AgentReloadBusyError();
+    this.reloading = {};
+    let ready = false;
+    try {
+      await this.reloadResources(operationId);
+      ready = true;
+      return { cancelled: false };
+    } finally {
+      const { wokenBy } = this.reloading;
+      this.reloading = undefined;
+      if (wokenBy && !this.disposed) {
+        // Only start a reply after the new tools and the replacement event. Passing the
+        // mail again would duplicate the entries recorded while Reload was in progress.
+        if (ready && this.model) void this.engine.prompt([], wokenBy);
+        else {
+          void this.recorder.sync();
+          if (!ready) this.publish({ type: "dock_extension_error", error: "重新加载未完成，收到的消息已保留。请重新加载后继续对话。" });
+        }
+      }
     }
-    // Nothing of hers is on its way to Main when the Host starts counting from the reloaded conversation.
+  }
+
+  private async reloadResources(operationId: string): Promise<void> {
+    // Finish earlier writes before Main starts counting from the reloaded conversation.
     await this.recorder.sync();
-    await this.engine.reload();
     await this.models.refresh({ allowNetwork: false });
+    const previous = this.model;
+    const selected = previous ?? this.conversationChoice().model;
+    this.model = selected ? this.availableModel(selected) : undefined;
+    if (this.model) this.thinkingLevel = clampThinkingLevel(this.model, this.thinkingLevel);
+    await this.engine.modelSelected(previous);
+    // Reload can rewrite a handoff. Check access before that request, too.
+    await this.engine.reload();
     await this.loadExtensions("reload");
     this.refreshSkills();
     const sessionFile = this.session.getSessionFile();
@@ -389,7 +428,7 @@ class AssistantAgent implements WorkerAgent {
       ...(name === undefined ? {} : { name }),
     });
     this.showStatus();
-    return { cancelled: false };
+    if (previous && !this.model) this.tell(MODEL_UNAVAILABLE, "warning", operationId);
   }
 
   /** Her owner's switch for collaboration. Reading files and attachments stays available. */
@@ -444,7 +483,7 @@ class AssistantAgent implements WorkerAgent {
       case "resolve_session_target": throw this.notHers(NO_OTHER_SESSION);
       // What she and her owner said stays with her; a Work she hands something to gets it in the task.
       case "branch_for_child": throw new Error("The assistant's conversation is not copied to other Works. Put what the Work needs into its task.");
-      case "child_receipts_checked": this.desk.childReceiptsChecked(control.id, control.handed); return null;
+      case "child_receipts_checked": this.desk.childReceiptsChecked(control.id, control.handed, control.retired); return null;
       case "work_message": this.workSaid(control.message); return null;
       case "observation_delivery": this.watchFired(control.notification); return null;
       case "dispose": return this.dispose();
@@ -486,7 +525,9 @@ class AssistantAgent implements WorkerAgent {
       }
       preflight({ success: true, inputKind: "extension_command", delivery: "prompt", custody: "runtime" });
       if (builtin?.name === DOCK_TOOLS_COMMAND) await this.switchDockTools(input![2]?.trim() || "status", operationId);
-      else if (builtin?.name === "retry-handoff") this.tell(await this.engine.retryHandoff(), "info", operationId);
+      else if (builtin?.name === PERSISTENT_COMMAND.name) {
+        runPersistentCommand("assistant", this.engine.persistent, this.thinkingLevel, input![2] ?? "", (text, level) => this.tell(text, level, operationId));
+      } else if (builtin?.name === "retry-handoff") this.tell(await this.engine.retryHandoff(), "info", operationId);
       else await this.extensions.executeCommand(command!.name, command!.args, operationId);
       return null;
     }
@@ -538,21 +579,27 @@ class AssistantAgent implements WorkerAgent {
       return null;
     }
     this.runOperationId = operationId;
-    await this.engine.prompt([userMessage], isDockMessageText(message) ? "别的 Work 发来的消息" : "主人的消息");
+    await this.engine.prompt([userMessage], "主人的消息");
     return null;
   }
 
   // ---- What reaches her from Works and from her own reminders ---------------------------------
 
-  /** A message from a child Work, or Dock's notice that one stopped without its result. */
+  /** Mail enters the conversation as data. It never runs a command or joins the owner's drafts. */
   private workSaid(message: WorkMessage): void {
+    if (message.type === "message" && message.delivery === "steer" && !this.engine.isStreaming) {
+      throw new AgentInvalidDeliveryModeError("steer", false);
+    }
     this.workReceipts.receive(message);
-    this.desk.heard(message);
+    const receiptId = this.workReceipts.id(message);
+    this.desk.heard(message, receiptId);
     const name = `「${firstLine(message.from.name, 60)}」`;
     const wokenBy = message.type === "child_stopped" ? `子 Work${name}没交结果就停下了`
-      : message.from.relation === "parent" ? `父 Work${name}的消息`
-        : `子 Work${name}${message.done ? "交来的结果" : "的消息"}`;
-    this.arrive(workMessageEntry(message, this.desk.owes(message.from.id), this.workReceipts.id(message)), wokenBy);
+      : message.from.relation === "peer" ? `别的 Work${name}发来的消息`
+        : message.from.relation === "parent" ? `父 Work${name}的消息`
+          : `子 Work${name}${message.done ? "交来的结果" : "的消息"}`;
+    const entry = workMessageEntry(message, this.desk.owes(message.from.id), this.workReceipts.workId, receiptId);
+    this.arrive(entry, wokenBy, message.type === "message" && message.delivery === "followUp" ? "followUp" : "steer");
   }
 
   private watchFired(notification: ObservationNotification): void {
@@ -570,9 +617,17 @@ class AssistantAgent implements WorkerAgent {
    * Something that is not her owner speaking reached her. While she replies it joins the reply at
    * its next step; while she is idle it starts a reply. Without a model it waits in the conversation.
    */
-  private arrive(entry: { customType: string; content: string; display: boolean; details?: unknown }, wokenBy: string): void {
+  private arrive(entry: { customType: string; content: string; display: boolean; details?: unknown }, wokenBy: string, delivery?: "steer" | "followUp"): void {
     const message = customMessage(entry.customType, entry.content, entry.display, entry.details);
-    this.engine.arrive(message, wokenBy);
+    if (this.reloading) {
+      // The first message event must already tell a watcher that the reply is pending.
+      const previous = this.reloading.wokenBy;
+      this.reloading.wokenBy ??= wokenBy;
+      try { this.engine.recordUnanswered(message); }
+      catch (error) { this.reloading.wokenBy = previous; throw error; }
+      return;
+    }
+    this.engine.arrive(message, wokenBy, delivery);
   }
 
   // ---- Her tools beyond memory ------------------------------------------------------------------
@@ -605,18 +660,12 @@ class AssistantAgent implements WorkerAgent {
 
   /** The Dock tools of a top-level Work, asked through her desk so her status knows what she handed out. */
   private dockTools(): AgentTool[] {
-    const describe = (model: Model<Api>): DescribedModel => ({
-      provider: model.provider, id: model.id,
-      thinkingLevels: getSupportedThinkingLevels(model),
-      ...(model.contextWindow > 0 ? { contextWindow: model.contextWindow } : {}),
-      images: model.input.includes("image"),
-    });
     const runtime: DockToolRuntime = {
       invoke: (request) => this.desk.invoke(request),
       thinkingLevel: () => this.thinkingLevel,
       modelFacts: () => ({
-        ...(this.model === undefined ? {} : { current: describe(this.model) }),
-        describe: (ref) => { const model = this.models.getModel(ref.provider, ref.id); return model ? describe(model) : undefined; },
+        ...(this.model === undefined ? {} : { current: describePiModel(this.model) }),
+        describe: (ref) => { const model = this.models.getModel(ref.provider, ref.id); return model ? describePiModel(model) : undefined; },
       }),
     };
     return herDockTools()
@@ -710,15 +759,17 @@ class AssistantAgent implements WorkerAgent {
    * what the Works she handed things to are doing. It is saved with the conversation, hidden from
    * clients, and stays where it was written so the model's cached prefix does not change.
    */
-  private async noteStatus(wokenBy: string): Promise<string> {
+  private async noteStatus(wokenBy: string) {
     const lost = this.desk.takeLost();
-    return [
-      renderStatus({
-        now: new Date(), wokenBy, dockTools: this.host.dockToolsEnabled(), works: this.host.dockToolsEnabled() ? await this.desk.list() : [], selfId: this.host.identity.instanceId,
-        notes: this.desk.notes, followed: this.desk.following, reminders: this.reminders.list(),
-      }),
+    const status = renderStatus({
+      now: new Date(), wokenBy, dockTools: this.host.dockToolsEnabled(), works: this.host.dockToolsEnabled() ? await this.desk.list() : [], selfId: this.host.identity.instanceId,
+      notes: this.desk.notes, followed: this.desk.following, reminders: this.reminders.list(),
+    });
+    const content = [
+      status.content,
       ...(lost.length === 0 ? [] : [`这个 Work 重新打开过，下面这些你派出去的子 Work 已经不在了，它们没交的结果不会再来：${lost.map((name) => `「${name}」`).join("、")}。有事叫醒你时再跟主人说，需要的话重新派。`]),
     ].join("\n");
+    return status.details ? { content, details: status.details } : content;
   }
 
   private observe(event: AssistantSessionEvent): void {
@@ -771,30 +822,45 @@ class AssistantAgent implements WorkerAgent {
 
   // ---- Model ----------------------------------------------------------------------------------
 
-  /** The model a conversation already chose, else the one chosen when the Work was created, else Pi's default. */
-  async chooseStartingModel(chosen: unknown, fresh: boolean): Promise<void> {
-    const recorded = this.session.buildSessionContext();
-    const starting = await resolvePiStartingModel(chosen, this.models, this.session);
+  private conversationChoice() {
+    const { model, thinkingLevel } = this.session.buildSessionContext();
     // An old request can finish after model.set. Its provider is history, not a newer choice.
-    const selected = this.session.getBranch().findLast((entry) => entry.type === "model_change") ?? recorded.model;
-    const fromSession = selected === null ? undefined : this.models.getModel(selected.provider, selected.modelId);
-    const provider = this.settings.getDefaultProvider(), modelId = this.settings.getDefaultModel();
-    const fromSettings = provider === undefined || modelId === undefined ? undefined : this.models.getModel(provider, modelId);
-    this.model = starting ?? fromSession ?? fromSettings ?? (await this.models.getAvailable())[0];
+    const selected = this.session.getBranch().findLast(entry => entry.type === "model_change") ?? model;
+    return { thinkingLevel, model: selected && { provider: selected.provider, id: selected.modelId } };
+  }
+
+  /** Creation and Reload refresh this list, including which accounts are signed in. */
+  private availableModel(selected: Pick<Model<Api>, "provider" | "id">) {
+    return this.models.getAvailableSnapshot().find(model => model.provider === selected.provider && model.id === selected.id);
+  }
+
+  async chooseStartingModel(chosen: unknown, fresh: boolean, persistent: boolean): Promise<void> {
+    const recorded = this.conversationChoice();
+    if (recorded.model) {
+      // A resident can open without a model. Never send her conversation to a different
+      // account just because the one she used is missing from today's list.
+      this.model = this.availableModel(recorded.model);
+    } else {
+      const provider = this.settings.getDefaultProvider(), modelId = this.settings.getDefaultModel();
+      const fromSettings = provider === undefined || modelId === undefined ? undefined : this.models.getModel(provider, modelId);
+      this.model = await resolvePiStartingModel(chosen, this.models) ?? fromSettings ?? (await this.models.getAvailable())[0];
+    }
     const level = (THINKING_LEVELS as readonly string[]).includes(recorded.thinkingLevel) && !fresh
       ? recorded.thinkingLevel as ThinkingLevel
       : this.settings.getDefaultThinkingLevel() as ThinkingLevel | undefined ?? "off";
     this.thinkingLevel = this.model === undefined ? level : clampThinkingLevel(this.model, level) as ThinkingLevel;
-    if (this.model === undefined) this.diagnostics.push("助手还没有可用的模型。请在这个 Work 的模型列表里选一个。");
+    if (this.model === undefined) this.diagnostics.push(recorded.model ? MODEL_UNAVAILABLE : "助手还没有可用的模型。请在这个 Work 的模型列表里选一个。");
     else if (fresh) {
       // A new conversation records what it starts with, so opening it again keeps the choice.
       this.session.appendModelChange(this.model.provider, this.model.id);
       this.session.appendThinkingLevelChange(this.thinkingLevel);
     }
+    await this.engine.modelSelected();
+    if (fresh) setPersistent(this.engine.persistent, persistent);
   }
 
   private modelState(): AgentModelState {
-    return projectPiModelState(this.model, this.thinkingLevel, this.model === undefined ? ["off"] : getSupportedThinkingLevels(this.model));
+    return projectPiModelState(this.model, this.thinkingLevel, this.model === undefined ? ["off"] : getSupportedThinkingLevels(this.model), this.engine.persistent.status);
   }
 
   /** Record her choice for the next request, without changing the request in flight or Pi's defaults. */
@@ -804,8 +870,8 @@ class AssistantAgent implements WorkerAgent {
       this.model = choice.model;
       this.thinkingLevel = clampThinkingLevel(this.model, this.thinkingLevel);
       this.session.appendModelChange(this.model.provider, this.model.id);
+      await this.engine.modelSelected(previous);
       void this.engine.handoff.refresh();
-      await this.engine.extensions.modelSelected(this.model, previous);
     } else {
       this.thinkingLevel = this.model === undefined ? choice.level : clampThinkingLevel(this.model, choice.level);
       this.session.appendThinkingLevelChange(this.thinkingLevel);
@@ -868,7 +934,11 @@ class RecentConversation implements PiConversationSource {
   getLeafId(): string | null { return this.session.getLeafId(); }
   getLeafEntry(): SessionEntry | undefined { return this.session.getLeafEntry(); }
   getBranch(): SessionEntry[] {
-    const branch = this.session.getBranch();
+    // Private snapshots repeat the first line of a report, even after it is forgotten.
+    // They are neither conversation records nor sources of text for conversation.content.
+    const branch = this.session.getBranch().filter(entry =>
+      !(entry.type === "custom" && entry.customType === WORKS_STATE_TYPE)
+      && !(entry.type === "custom_message" && entry.customType === ASSISTANT_STATUS_NOTE));
     let records = 0;
     for (let index = branch.length - 1; index >= 0; index -= 1) {
       if (branch[index]!.type === "compaction" && ++records === 2) return branch.slice(index);

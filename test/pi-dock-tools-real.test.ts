@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { spawn, type ChildProcess } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { chmod, copyFile, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { createServer as createHttpServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { createServer as createNetServer, type Socket } from "node:net";
 import { tmpdir } from "node:os";
@@ -12,7 +12,7 @@ import { AssistantChildrenElsewhere } from "../src/control/assistant-children-el
 import { DockClient } from "../src/control/dock-client.js";
 import { DockHost } from "../src/control/dock-host.js";
 import { DockRegistry } from "../src/control/dock-registry.js";
-import { MainMachineDockToolsAuthority } from "../src/control/main-machine-dock-tools.js";
+import { MainMachineDockToolsAuthority, MainMachineDockToolsPort } from "../src/control/main-machine-dock-tools.js";
 import { MachineSettingsState } from "../src/control/machine-settings-state.js";
 import { machineStateRoot, MainMachineState, writeMachineJoinFile } from "../src/control/machine-state.js";
 import { MainMachineController } from "../src/control/machine-transport.js";
@@ -22,8 +22,8 @@ import { DOCK_TOOL_NAMES } from "../src/pi/dock-tools-extension.js";
 import { createPiInstance } from "../src/pi/create-pi-instance.js";
 import { DelayedAgentWorkerConnection } from "./support/delayed-agent-worker.js";
 import { isolatedProcessEnvironment } from "./support/isolated-process-environment.js";
-import { exited } from "./support/native-team.js";
-import { PlanGoalProvider } from "./support/plan-goal-provider.js";
+import { exited, launchHost, startNativeTeam } from "./support/native-team.js";
+import { PlanGoalProvider, waitFor as eventually } from "./support/plan-goal-provider.js";
 
 async function waitFor(predicate: () => boolean | Promise<boolean>, message: string): Promise<void> {
   for (let attempt = 0; attempt < 400; attempt += 1) {
@@ -324,14 +324,24 @@ test("real Pi Workers discover, delegate and exchange findings through SubHost a
   assert.ok(sawNote && sawStop && inspected, "The routed parent must receive its child Work's message and stop notice, and read the whole reply");
   const followup = await reviewerProvider.request(3);
   assert.ok(JSON.stringify(followup.body.messages).includes("[来自父 Work「Remote work」]\\nROUTED_FOLLOWUP"));
+  assert.ok(JSON.stringify(followup.body.messages).includes(remote.id));
+  // A Client following the child must be able to open its sender using that same Main ID.
+  const live = (await client.read(reviewer.id)).page.events.flatMap(event =>
+    event.type === "message.completed" && event.data.workMessage ? [event.data.workMessage.from.id] : []);
+  const saved = (await client.conversationHistory(reviewer.id)).entries.flatMap(({ entry }) =>
+    entry.workMessage ? [entry.workMessage.from.id] : []);
+  assert.deepEqual(live, [remote.id, remote.id]);
+  assert.deepEqual(saved, live);
   followup.tools({ id: "routed-done", name: "dock_send", arguments: { message: "ROUTED_DONE", done: true } });
+  let answeredResult = false;
   await waitFor(async () => {
     while (coordinatorProvider.requests.length > next) {
       const request = coordinatorProvider.requests[next++]!;
-      request.text(JSON.stringify(request.body.messages).includes("[来自子 Work「Routed reviewer」· 已完成]\\nROUTED_DONE") ? "ROUTED_RESULT_SEEN" : "Received completion.");
+      answeredResult ||= JSON.stringify(request.body.messages).includes("[来自子 Work「Routed reviewer」· 已完成]\\nROUTED_DONE");
+      request.text(answeredResult ? "ROUTED_RESULT_SEEN" : "Received completion.");
     }
-    return (await client.status(remote.id)).execution === "idle"
-      && coordinatorProvider.requests.some((request) => JSON.stringify(request.body.messages).includes("ROUTED_DONE"));
+    // A result can open another turn while an older idle snapshot is on its way.
+    return answeredResult && (await client.status(remote.id)).execution === "idle";
   }, "Routed coordinator did not settle with its child Work's final result");
   assert.equal(reviewerProvider.requests.length, 4, "The final result ended the routed child Work's turn");
 
@@ -403,12 +413,21 @@ test("the resident assistant's child Work runs on a SubHost, reports to her thro
   let controller!: MainMachineController;
   let mainHost!: DockHost;
   const client = new DockClient({ socketPath, timeoutMs: 3_000, longMutationTimeoutMs: 20_000 });
+  let lostReceipt = false;
   const elsewhere: AssistantChildrenElsewhere = new AssistantChildrenElsewhere({
     local: (instanceId) => mainRegistry.list().find((item) => item.id === instanceId),
     snapshots: () => mainHost.instanceDirectory().snapshots(),
     isResidentAssistant: (instanceId) => instanceId === assistant.id,
-    machineAvailable: async (machineId) => (await controller.machines()).some((machine) => machine.hostId === machineId && machine.available),
-    deliver: (parentId, message) => mainRegistry.get(parentId).deliverWorkMessage(message),
+    retire: (id) => controller.retireAssistantChildren(id),
+    deliver: async (parentId, message) => {
+      await mainRegistry.get(parentId).deliverWorkMessage(message);
+      if (message.type !== "message" || !message.done || lostReceipt) return;
+      // Losing this receipt used to tell the child to send the same result a second time.
+      await listenerSettings.writeMainConnections({ enabled: false, port });
+      await eventually(async () => !(await controller.machines()).some(m => m.kind === "subhost" && m.available), "Connection did not close");
+      lostReceipt = true;
+      await listenerSettings.writeMainConnections({ enabled: true, port });
+    },
     stop: async (instanceId) => { await client.stop(instanceId, randomUUID()); },
     speedOf: (parentId) => mainRegistry.passedDownSpeed(parentId),
     sendSpeed: (machineId, parentId, tier) => controller.sendParentSpeed(machineId, parentId, tier),
@@ -416,7 +435,10 @@ test("the resident assistant's child Work runs on a SubHost, reports to her thro
   const mainRegistry: DockRegistry = new DockRegistry(async (input) => {
     const session = new DelayedAgentWorkerConnection(`main-worker-${input.id}`);
     mainSessions.set(input.id, session);
-    return new ManagedInstance({ id: input.id, creationOperationId: input.creationOperationId, hostEpoch: input.hostEpoch, cwd: input.cwd, name: input.name, key: input.key, session });
+    return new ManagedInstance({
+      id: input.id, creationOperationId: input.creationOperationId, hostEpoch: input.hostEpoch, cwd: input.cwd,
+      name: input.name, key: input.key, parentId: input.child?.parentId, session,
+    });
   }, undefined, { remoteChildren: elsewhere });
   // The resident assistant's own Worker is not needed here: Main's authority knows her by this ID.
   const assistant = await mainRegistry.create({ operationId: "assistant-stand-in", cwd: workspace, name: "Alu" });
@@ -474,6 +496,21 @@ test("the resident assistant's child Work runs on a SubHost, reports to her thro
   assert.ok(first.toolNames.includes("dock_spawn"), "she does no work herself, so it may hand parts out on its Machine");
   assert.match(JSON.stringify(first.body.messages), /Remote lead: lead the remote work/u);
 
+  // A local child used to win any same-name lookup, even when its *name* was another
+  // child's full Main ID. This decides who gets a setting, a private message or a Stop.
+  const asAssistant = new MainMachineDockToolsPort({
+    local: () => mainRegistry, authority: () => dockTools,
+  });
+  const localChild = (name: string) => client.create(workspace, name, randomUUID(), undefined, undefined, undefined, { parentId: assistant.id });
+  const duplicate = await localChild("Remote lead");
+  const alias = await localChild(lead.id);
+  await assert.rejects(asAssistant.invokeDockTool(assistant.id, { type: "stop", operationId: "ambiguous", target: "Remote lead" }));
+  assert.equal((await client.status(duplicate.id)).lifecycle, "active");
+  const selected = await asAssistant.invokeDockTool(assistant.id, { type: "persistent", operationId: "exact", target: lead.id });
+  assert.ok(selected.type === "persistent" && selected.instance.id === lead.id);
+  await client.stop(duplicate.id);
+  await client.stop(alias.id);
+
   // What it tells her reaches her under the ID her dock_spawn result gave her.
   first.tools({ id: "lead-note", name: "dock_send", arguments: { message: "LEAD_NOTE", done: false } });
   await waitFor(() => her.workMessages.length > 0, "The child Work's message did not reach her on Main");
@@ -498,6 +535,13 @@ test("the resident assistant's child Work runs on a SubHost, reports to her thro
   await waitFor(() => her.workMessages.some((message) => message.type === "message" && message.done === true), "Her child Work's final result did not reach her");
   assert.deepEqual(her.workMessages.at(-1), { type: "message", from: { relation: "child", id: lead.id, name: "Remote lead" }, text: "LEAD_DONE", done: true, settlesThrough: 1 });
 
+  await eventually(async () => lostReceipt && (await controller.machines()).some(m => m.kind === "subhost" && m.available), "Machine did not reconnect");
+  await waitFor(async () => (await client.status(lead.id)).execution === "idle", "The child was asked to repeat its final report");
+  assert.equal(leadProvider.requests.length, 4);
+  assert.equal(her.workMessages.filter(m => m.type === "message" && m.done).length, 1);
+  const receipt = (await client.history(lead.id)).entries.find(entry => entry.toolCallId === "lead-done");
+  assert.equal((receipt?.metadata as { done?: boolean })?.done, true);
+
   // She stops it: nothing is owed any more, and its Worker exits on its Machine.
   const leadPid = workerOf(assistant.id);
   assert.equal(typeof leadPid, "number");
@@ -512,13 +556,171 @@ test("the resident assistant's child Work runs on a SubHost, reports to her thro
   // When she stops, her child Work on the other Machine stops with her.
   const again = await spawnThere(assistant.id, "second-lead", "Second lead");
   assert.ok(again.type === "spawn" && again.taskStatus === "accepted");
-  await leadProvider.request(4);
+  const secondLead = await leadProvider.request(4);
   const secondPid = workerOf(assistant.id);
   assert.ok(secondPid !== undefined && secondPid !== leadPid);
+
+  // A helper is born on the other Machine, without a round trip to Main.
+  // Its address in the report used to change as soon as it left the list.
+  const parentId = again.instance.id;
+  secondLead.tools({ id: "delegate", name: "dock_spawn", arguments: { name: "Helper", task: "Check it.", allowedTools: [] } });
+  const both = await Promise.all([leadProvider.request(5), leadProvider.request(6)]);
+  const helper = both.find(request => !request.toolNames.includes("dock_spawn"))!;
+  const parent = both.find(request => request !== helper)!;
+  const findHelper = async () => (await client.list()).find(work => work.parentId === parentId);
+  await eventually(async () => !!await findHelper(), "The helper did not appear on Main");
+  const original = (await findHelper())!.id;
+  assert.ok(JSON.stringify(helper.body.messages?.at(-1)).includes(parentId));
+  assert.ok(JSON.stringify(parent.body.messages?.at(-1)).includes(original));
+  helper.tools({ id: "checked", name: "dock_send", arguments: { message: "HELPER_REPORT", done: true } });
+  await eventually(async () => (await client.status(original)).execution === "idle", "The helper did not finish");
+  parent.text("Waiting for the check.");
+  const answered = await leadProvider.request(7);
+  assert.ok(JSON.stringify(answered.body.messages?.at(-1)).includes(original));
+  const savedSender = async () => (await client.conversationHistory(parentId)).entries
+    .find(item => item.entry.workMessage?.from.relation === "child")?.entry.workMessage?.from.id;
+  assert.equal(await savedSender(), original);
+
+  // Keep a specific dock_wait open while the address changes.
+  answered.tools({ id: "more", name: "dock_send", arguments: { target: original, message: "Check again." } });
+  const active = await Promise.all([leadProvider.request(8), leadProvider.request(9)]);
+  const working = active.find(request => !request.toolNames.includes("dock_spawn"))!;
+  active.find(request => request !== working)!.tools({ id: "wait", name: "dock_wait", arguments: { target: original, timeoutSeconds: 10 } });
+  await eventually(async () => (await client.read(parentId)).page.events.some(event =>
+    event.type === "tool.started" && event.data.toolName === "dock_wait"), "Lead did not wait for the helper");
+
+  // An offline Stop only retires Main's address. The same remote Worker can
+  // appear again, but never under the address on yesterday's report.
+  await listenerSettings.writeMainConnections({ enabled: false, port });
+  await eventually(async () => !(await controller.machines()).some(m => m.kind === "subhost" && m.available), "Machine stayed online");
+  await client.stop(original);
+  await listenerSettings.writeMainConnections({ enabled: true, port });
+  await eventually(async () => (await controller.machines()).some(m => m.kind === "subhost" && m.available), "Machine did not return");
+  const returned = await findHelper();
+  assert.ok(returned && returned.id !== original);
+  // Main publishes its list before the SubHost has applied the new addresses.
+  // A routed read reaches the owner after that handover. Reports sent earlier
+  // between two local Workers legitimately retain the previous sender.
+  assert.equal((await client.read(returned.id)).instance.parentId, parentId);
+  working.tools({ id: "checked-again", name: "dock_send", arguments: { message: "SECOND_REPORT", done: true } });
+  const waited = (await leadProvider.request(10)).body.messages?.at(-1);
+  assert.equal(waited?.role, "tool");
+  assert.match(JSON.stringify(waited), /SECOND_REPORT/u);
+  assert.ok(JSON.stringify(waited).includes(returned.id), JSON.stringify(waited));
+  await client.stop(returned.id);
+  assert.equal(await savedSender(), original);
   await mainRegistry.stop(assistant.id, "assistant-stop");
   await waitFor(() => exited(secondPid), "Her child Work on the SubHost outlived her");
   await waitFor(async () => !(await client.list()).some((work) => work.id === again.instance.id), "Her stopped child Work stayed in Main's list");
   assert.equal((await client.status(remote.id)).lifecycle, "active", "the SubHost's own Work is not hers");
+});
+
+// The two Hosts run in separate processes: killing one leaves the other's real Worker alive.
+test("the assistant keeps her remote reviewer through Reload and a lost connection, and resumes it by message after either Host crashes", { timeout: 90_000 }, async (context) => {
+  const team = await startNativeTeam(context, ["coordinator", "reviewer"], { prefix: "remote-review-" });
+  const { coordinator, reviewer } = team.providers;
+  const { root } = team;
+  const home = join(root, "sub");
+  const agentDir = join(home, "agent"), sessionDir = join(home, "sessions"), cwd = join(home, "workspace");
+  for (const path of [home, agentDir, sessionDir, cwd]) await mkdir(path);
+  for (const file of ["models.json", "settings.json"]) await copyFile(join(team.agentDir, file), join(agentDir, file));
+  const port = await reservePort();
+  const state = new MainMachineState(join(root, "machines"));
+  const settings = new MachineSettingsState(join(root, "listener"));
+  const listen = (enabled: boolean) => settings.writeMainConnections({ enabled, port });
+  await listen(true);
+  const joinPath = join(root, "join.json");
+  await writeMachineJoinFile(joinPath, await state.createJoin());
+  const main = () => launchHost(team, context.signal, "remote-assistant");
+  let host = main();
+  let sub: ChildProcess | undefined;
+  const startSub = async () => {
+    sub = spawn(process.execPath, [
+      new URL("./fixtures/subhost-machine.js", import.meta.url).pathname,
+      join(home, "catalog.json"), cwd, "::1", String(port), joinPath, "remote-recovery", agentDir, sessionDir, home,
+    ], { stdio: ["ignore", "pipe", "inherit"], env: isolatedProcessEnvironment(home, { PI_CODING_AGENT_DIR: agentDir }) });
+    let output = "";
+    sub.stdout!.on("data", (chunk: Buffer) => { output += chunk.toString("utf8"); });
+    await waitForFixtureReady(() => output);
+  };
+  const connected = async (available: boolean) => eventually(async () =>
+    (await host.client.machines()).machines.some(m => m.kind === "subhost" && m.available === available), "Unexpected SubHost availability");
+  try {
+    await host.ready;
+    await startSub();
+    const assistant = (await host.client.list()).find(work => work.assistant)!;
+    const settle = async (index: number) => {
+      (await coordinator.request(index)).text("Waiting.");
+      await eventually(async () => (await host.client.status(assistant.id)).execution === "idle", "The assistant did not finish her turn");
+    };
+    await host.client.prompt(assistant.id, "Start the review.");
+    (await coordinator.request(0)).tools({ id: "spawn", name: "dock_spawn", arguments: {
+      name: "Reviewer", task: "Investigate the missing bracket.", machine: "Fixture SubHost", cwd,
+      model: { provider: "reviewer", id: "fixture" }, allowedTools: ["read"],
+    } });
+    await settle(1);
+    const first = await reviewer.request(0);
+    const child = (await host.client.list()).find(work => work.parentId === assistant.id)!;
+    await host.client.reloadSession(assistant.id);
+    first.tools({ id: "note", name: "dock_send", arguments: { message: "CHECKED_LINE_42", done: false } });
+    const interrupted = await reviewer.request(1);
+    assert.ok(JSON.stringify((await coordinator.request(2)).body.messages).includes("CHECKED_LINE_42"));
+    await settle(2);
+
+    // The same Main coming back online is not a crash: the existing review is still in progress.
+    await listen(false);
+    await connected(false);
+    await listen(true);
+    await connected(true);
+    assert.equal((await host.client.status(child.id)).execution, "running");
+    assert.equal(interrupted.closed, false);
+    const original = (await host.client.status(child.id)).executor.sessionFile;
+    assert.ok(original);
+    await host.crash();
+    host = main();
+    await host.ready;
+    await connected(true);
+    await eventually(() => interrupted.closed, "The old reviewer kept running after Main restarted");
+    const continued = async (index: number, nextRequest: number) => {
+      await eventually(async () => (await host.client.list()).some(work => work.id === child.id && work.parentId === assistant.id
+        && work.lifecycle === "host_lost" && work.reopenable), "Her original reviewer is not listed as interrupted and continuable");
+      assert.equal(reviewer.requests.length, nextRequest, "Recovery itself must not run the review");
+      await host.client.prompt(assistant.id, "Continue the review.");
+      (await coordinator.request(index)).tools({ id: "resume-" + index, name: "dock_send", arguments: {
+        target: child.id, message: "FINISH_REVIEW_" + index,
+      } });
+      await settle(index + 1);
+      const resumed = await reviewer.request(nextRequest);
+      const messages = JSON.stringify(resumed.body.messages);
+      assert.ok(messages.includes("CHECKED_LINE_42") && messages.includes("FINISH_REVIEW_" + index));
+      assert.deepEqual(resumed.toolNames.sort(), ["dock_send", "read"]);
+      assert.equal((await host.client.status(child.id)).executor.sessionFile, original);
+      return resumed;
+    };
+    const again = await continued(3, 2);
+    sub!.kill("SIGKILL");
+    await eventually(() => again.closed, "The old reviewer did not leave with its SubHost");
+    await startSub();
+    const final = await continued(5, 3);
+    final.tools({ id: "result", name: "dock_send", arguments: { message: "RESTORE_THE_BRACKET", done: true } });
+    const delivered = await coordinator.request(7);
+    assert.ok(JSON.stringify(delivered.body.messages).includes("[来自子 Work「Reviewer」· 已完成]\\nRESTORE_THE_BRACKET"));
+    await settle(7);
+
+    // Even when the SubHost misses the clean shutdown, this child is retired on reconnect.
+    await listen(false);
+    await connected(false);
+    await host.stop();
+    host = main();
+    await host.ready;
+    assert.equal((await host.client.list()).some(work => work.id === child.id), false);
+    await listen(true);
+    await connected(true);
+    await eventually(async () => !(await host.client.list("all")).some(work => work.name === "Reviewer"), "Her collected reviewer returned");
+  } finally {
+    if (sub) await stopChild(sub);
+    await host.stop();
+  }
 });
 
 class DockListLoopbackProvider {

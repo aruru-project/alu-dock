@@ -1,8 +1,9 @@
+import type { WorkMessageSender } from "./dock-tools.js";
 import type { DiagnosticDto, ResourceDto, SettingValueMap } from "./config-projection.js";
 import type { JsonObject, JsonValue } from "./json-value.js";
 import type { AttachmentDto } from "./instance-attachments.js";
 export type { AttachmentDto } from "./instance-attachments.js";
-import type { AgentSessionMetrics, ThinkingLevel } from "./agent-worker.js";
+import type { AgentSessionMetrics, PersistentStatus, ThinkingLevel } from "./agent-worker.js";
 import type { BuiltInToolPresentation } from "./tool-result-presentation.js";
 import type { NestedToolCallsDto } from "./nested-tool-calls.js";
 import type { PublishedFileDto } from "./published-file.js";
@@ -19,7 +20,9 @@ export interface ExecutorIdentity {
   piSessionId: string;
   sessionFile?: string;
   model?: { provider: string; id: string; name?: string };
+  /** Ordinary preference, even while persistent mode takes precedence. */
   thinkingLevel?: ThinkingLevel;
+  persistent?: PersistentStatus;
 }
 
 export interface ImagePathDto { path: string; mimeType: string }
@@ -51,6 +54,7 @@ export const MAX_SEMANTIC_HISTORY_PAGE_BYTES = 512 * 1_024;
 export const MAX_CONVERSATION_CONTENT_PAGE_BYTES = 512 * 1_024;
 export const MAX_PENDING_QUEUE_ITEMS = 64;
 export const MAX_PENDING_QUEUE_TEXT_CHARS = 256_000;
+export const MAX_INSTANCE_ID_CHARS = 128;
 export const MAX_INPUT_IMAGES = 10;
 export const MAX_IMAGE_PATH_CHARS = 16_384;
 export const MAX_IMAGE_MIME_TYPE_CHARS = 256;
@@ -115,6 +119,20 @@ export interface RecordUsageDto {
   note?: string;
 }
 
+/** A final report to the parent, including one sent from inside another tool.
+ * Separate from whether that tool succeeded or failed. */
+export type WorkResultDelivery = "delivered" | "unconfirmed";
+
+/** Authorship of one delivery. The text alone is never an identity or an authorization. */
+export interface WorkMessageInfo {
+  kind: "task" | "message" | "progress" | "result" | "stopped";
+  from: WorkMessageSender;
+  /** A final report answered an earlier assignment; a newer one is still outstanding. */
+  stillOwed?: true;
+  /** A bounded display frame. The full record is available through conversation.content. */
+  preview?: true;
+}
+
 /** One authoritative persisted conversation/session record produced by the Worker adapter. */
 export interface ConversationRecordDto {
   recordId: string;
@@ -133,6 +151,7 @@ export interface ConversationRecordDto {
   toolName?: string;
   isError?: boolean;
   customType?: string;
+  workMessage?: WorkMessageInfo;
   display?: boolean;
   metadata?: JsonValue;
   metadataOmittedFields?: string[];
@@ -285,12 +304,12 @@ export interface EventDataMap {
   "message.queued": PendingMessageDto;
   "message.submitted": { operationId: string; messageId: string; role: "user"; text: string; images?: ImagePathDto[]; attachments?: AttachmentDto[]; delivery: "prompt" | "steer" | "followUp"; queueItemId?: string };
   "message.delta": { messageId: string; block: "text" | "thinking"; delta: string };
-  "message.completed": { messageId: string; role: "user" | "assistant" | "tool" | "system"; content: ContentBlockDto[]; attachments?: AttachmentDto[]; stopReason?: string; error?: string };
+  "message.completed": { messageId: string; role: "user" | "assistant" | "tool" | "system"; content: ContentBlockDto[]; workMessage?: WorkMessageInfo; attachments?: AttachmentDto[]; stopReason?: string; error?: string };
   "tool.started": { toolCallId: string; toolName: string; args: JsonObject; omittedFields?: string[] };
   "tool.args_updated": { toolCallId: string; args: JsonObject; omittedFields?: string[] };
   /** `nestedCalls`, when present, is the whole current list of calls this tool has made. */
   "tool.output_updated": { toolCallId: string; text: string; content?: ContentBlockDto[]; publishedFile?: PublishedFileDto; presentation?: BuiltInToolPresentation; nestedCalls?: NestedToolCallsDto };
-  "tool.completed": { toolCallId: string; toolName: string; text: string; isError: boolean; content?: ContentBlockDto[]; publishedFile?: PublishedFileDto; presentation?: BuiltInToolPresentation; nestedCalls?: NestedToolCallsDto; omittedFields?: string[] };
+  "tool.completed": { toolCallId: string; toolName: string; text: string; isError: boolean; workResult?: WorkResultDelivery; content?: ContentBlockDto[]; publishedFile?: PublishedFileDto; presentation?: BuiltInToolPresentation; nestedCalls?: NestedToolCallsDto; omittedFields?: string[] };
   /** A user shell command (Pi `!` / `!!`) started in the Work's directory; operationId is the execution identity. */
   "bash.started": { operationId: string; command: string; excludeFromContext: boolean };
   "bash.output": { operationId: string; delta: string };
@@ -305,7 +324,8 @@ export interface EventDataMap {
   "session.info_changed": { name?: string; displayName: string };
   "session.metrics_changed": { metrics: SessionMetricsDto };
   "git.branch_changed": { branch?: string };
-  "model.changed": { provider: string; id: string; thinkingLevel: ThinkingLevel; availableThinkingLevels: ThinkingLevel[] };
+  "model.changed": { provider: string; id: string; thinkingLevel: ThinkingLevel; availableThinkingLevels: ThinkingLevel[]; persistent?: PersistentStatus };
+  "persistent.changed": { persistent?: PersistentStatus };
   "thinking.changed": { requested: ThinkingLevel; thinkingLevel: ThinkingLevel; availableThinkingLevels: ThinkingLevel[] };
   "resources.reloaded": { resources: ResourceDto[]; diagnostics: DiagnosticDto[] };
   "settings.changed": SettingsChangedData;
@@ -374,6 +394,8 @@ export interface InstanceSnapshot {
   lastRun: LastRunResult;
   reopenable: boolean;
   runtimeGeneration: number;
+  /** This Work's owner accepts a session target, including when routed through Main. */
+  supportsSessionTarget?: true;
   ownerHostEpoch?: string;
   interruption?: { reason: "host_crash" | "host_shutdown" | "replacement_failed"; at: string };
   pending: PendingDto;

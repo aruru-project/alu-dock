@@ -4,7 +4,7 @@ import { randomUUID } from "node:crypto";
 import { controlRequestDescriptor } from "../control/protocol.js";
 import { parsePiWorkerInit, type PiWorkerInitOptions } from "../pi/pi-worker-launch.js";
 import { WorkerUiLifecycleCancelledError } from "../pi/worker-extension-ui.js";
-import { survivesSessionReplacement } from "../core/agent-worker.js";
+import { keepsConversationInbox } from "../core/agent-worker.js";
 import type {
   AgentCommandPreflightResult, AgentEvent, AgentInvokeContext, AgentRequest, AgentWorkerControl, AgentWorkerState,
 } from "../core/agent-worker.js";
@@ -15,6 +15,7 @@ import {
   ORDINARY_REVERSE_WORKER_CAPABILITIES,
   OrderedWorkerSender,
   forwardWorkerEvent,
+  workerCallScope,
   WorkerFrameReceiver,
   decodeWorkerError,
   encodeWorkerError,
@@ -75,6 +76,7 @@ export async function runAgentWorker(create: (init: PiWorkerInitOptions, host: W
   const identity = parseWorkerIdentity(parseEnvJson("ALU_DOCK_WORKER_IDENTITY"));
   const init = parsePiWorkerInit(parseEnvJson("ALU_DOCK_WORKER_INIT"));
   let generation = identity.runtimeGeneration;
+  let conversationGeneration = generation;
   let hostGenerationSeen = generation;
   const sender = new OrderedWorkerSender(identity, (message, callback) => process.send!(message, undefined, undefined, callback));
   const receiver = new WorkerFrameReceiver((received) => sameWorker(received, identity)
@@ -120,12 +122,14 @@ export async function runAgentWorker(create: (init: PiWorkerInitOptions, host: W
       const envelope = receiver.accept(raw);
       if (envelope) {
         const frameGeneration = receiver.lastIdentity?.runtimeGeneration ?? generation;
-        if (frameGeneration < generation && !(envelope.kind === "agent_request" && survivesSessionReplacement(envelope.request))) {
+        const scope = workerCallScope(envelope);
+        const sameInbox = scope === "conversation" && frameGeneration >= conversationGeneration;
+        if (frameGeneration < generation && !sameInbox && scope !== "work") {
           if (envelope.kind === "call") void sender.sendEnvelope({ kind: "response", callId: envelope.callId, ok: false, error: encodeWorkerError(new Error("Stale worker generation call")) });
           return;
         }
         if (frameGeneration === generation) hostGenerationSeen = generation;
-        void handleHostEnvelope(envelope).catch(() => shutdown(1));
+        void handleHostEnvelope(envelope, frameGeneration, scope).catch(() => shutdown(1));
       }
     } catch {
       void shutdown(1);
@@ -180,11 +184,18 @@ export async function runAgentWorker(create: (init: PiWorkerInitOptions, host: W
     throw error;
   }
   const running = agent;
+  let lastState = running.state();
+  const captureState = () => (lastState = running.state());
   running.subscribe((event) => {
-    const envelope: WorkerEnvelope = { kind: "event", event, state: running.state() };
+    // A failed replacement already detached the Agent. Reading its state would throw
+    // and lose the very event that tells the Host this Work needs reopening.
+    const previous = lastState;
+    const state = event.type === "dock_runtime_error" ? previous : captureState();
+    const envelope: WorkerEnvelope = { kind: "event", event, state };
     forwardWorkerEvent(sender, envelope, () => process.exit(1));
     if (event.type === "dock_session_replaced") {
       generation += 1;
+      if (!keepsConversationInbox(event.reason, previous, state)) conversationGeneration = generation;
       sender.updateRuntimeGeneration(generation);
       for (const pending of hostCalls.values()) pending.reject(new WorkerUiLifecycleCancelledError());
       hostCalls.clear();
@@ -193,7 +204,7 @@ export async function runAgentWorker(create: (init: PiWorkerInitOptions, host: W
 
   await sender.sendEnvelope({
     kind: "ready",
-    state: running.state(),
+    state: lastState,
     diagnostics: running.diagnostics.map((item) => boundedError(item)),
     ...(running.modelFallbackMessage === undefined ? {} : { modelFallbackMessage: running.modelFallbackMessage }),
     ...(running.persistedName === undefined ? {} : { persistedName: running.persistedName }),
@@ -201,7 +212,7 @@ export async function runAgentWorker(create: (init: PiWorkerInitOptions, host: W
     pid: process.pid,
   });
 
-  async function handleHostEnvelope(envelope: WorkerEnvelope): Promise<void> {
+  async function handleHostEnvelope(envelope: WorkerEnvelope, frameGeneration: number, scope: ReturnType<typeof workerCallScope>): Promise<void> {
     if (envelope.kind === "response") {
       const pending = hostCalls.get(envelope.callId);
       if (!pending) return;
@@ -218,10 +229,12 @@ export async function runAgentWorker(create: (init: PiWorkerInitOptions, host: W
       if (envelope.kind === "agent_request" && envelope.request.params.instanceId !== identity.instanceId) {
         throw new Error("Worker Agent request instance identity mismatch");
       }
+      const disposed = envelope.kind === "agent_control" && envelope.control.type === "dispose";
       const accepted = envelope.kind === "agent_request" ? isAcceptedRequest(envelope.request.type)
-        : envelope.kind === "agent_control"
-          && (envelope.control.type === "dispose" || envelope.control.type === "observation_delivery" || envelope.control.type === "work_message");
+        : disposed || scope === "conversation";
       if (accepted) await sender.sendEnvelope({ kind: "accepted", callId: envelope.callId });
+      // The asynchronous acceptance itself may have spanned a switch, not just a reload.
+      if (scope === "conversation" && frameGeneration < conversationGeneration) return;
       let result: unknown;
       if (envelope.kind === "agent_request") {
         result = await agent!.dispatch(
@@ -236,12 +249,16 @@ export async function runAgentWorker(create: (init: PiWorkerInitOptions, host: W
         if (!hostCall) throw new Error(`Host cannot invoke Worker capability ${envelope.capability}`);
         result = hostCall.call(agent, envelope.capability as UiCapability, envelope.args as Record<string, unknown>);
       }
-      const disposed = envelope.kind === "agent_control" && envelope.control.type === "dispose";
-      const workParameter = envelope.kind === "agent_request" && survivesSessionReplacement(envelope.request);
-      await sender.sendEnvelope({ kind: "response", callId: envelope.callId, ok: true, result, ...(disposed || workParameter ? {} : { state: agent!.state() }) }, envelope.kind === "agent_request" && envelope.request.type === "conversation.image" ? "conversation.image" : undefined);
+      // A notice can reach the inbox between detaching the old binding and
+      // publishing its successor. There is no session to snapshot in that gap.
+      const notice = envelope.kind === "agent_control" && envelope.control.type === "observation_delivery";
+      const state = disposed || scope === "work" ? undefined : notice ? tryState(agent!) : captureState();
+      await sender.sendEnvelope({ kind: "response", callId: envelope.callId, ok: true, result, ...(state ? { state } : {}) },
+        envelope.kind === "agent_request" && envelope.request.type === "conversation.image" ? "conversation.image" : undefined);
       if (disposed) setTimeout(() => process.exit(0), 0);
     } catch (error) {
       const state = tryState(agent!);
+      if (state) lastState = state;
       await sender.sendEnvelope({ kind: "response", callId: envelope.callId, ok: false, error: encodeWorkerError(error), ...(state === undefined ? {} : { state }) }).catch(() => {});
     }
   }

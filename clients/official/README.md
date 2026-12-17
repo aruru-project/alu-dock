@@ -12,6 +12,8 @@
 
 - 在多个 Alu Dock 和 Work 之间切换，继续已有对话并查看运行状态
 - 发送文字、图片和附件，管理 Queue、Session、模型、Thinking 与 Tools
+- 对支持[持续模式](../../docs/agent_maps/official-client.md#持续模式与会话切换)的模型，可在新建工作时开启，也可在聊天顶栏切换、查看等待时间和本轮预算
+- 在对话里查看[其他 Work 的来信](../../docs/agent_maps/official-client.md#work-来信与交付结果)、打开仍在列表中的来源 Work，核对结果是否送达
 - Desktop 通过本机 Unix socket 或 Windows Named Pipe 直接连接同一 Host
 - Android 与远程 Desktop 通过配对后的 mTLS 连接 Host
 
@@ -150,7 +152,7 @@ corepack pnpm build   # Vue 类型检查与前端产物
 npm run test:client-protocol
 ```
 
-该门只支持 Linux：它隔离启动 production CLI Host，让 Rust core 通过 public local connection 显式选择 Main，只读列出静态 saved session，不采用或恢复 Session。Android/WebView、mTLS、Windows lifecycle 和真机体验需要分别验证。
+这组检查仅支持 Linux，覆盖已保存会话分页、助手资料与记忆读写、创建缺失目录、文件传输及经 Main/SubHost 转发的大记录。运行环境和验证边界见[根目录 QA](../../docs/qa.md#protocol-与-host)。客户端配对、Android/WebView、Windows 生命周期和真机体验需分别验证。
 
 协议调试工具仍可从 Rust workspace 运行：
 

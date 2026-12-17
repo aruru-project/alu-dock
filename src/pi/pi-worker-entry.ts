@@ -3,7 +3,6 @@ import { join, resolve } from "node:path";
 import { ModelRuntime } from "@earendil-works/pi-coding-agent";
 
 import type { AgentWorkerState } from "../core/agent-worker.js";
-import type { ConversationFrame } from "../core/instance-dto.js";
 import { mainModelOwner } from "../model-service/owner.js";
 import { ModelSpeedRuntime } from "../worker/model-speed-runtime.js";
 import type { UiCapability } from "../worker/worker-protocol.js";
@@ -61,6 +60,7 @@ async function createPiWorkerAgent(init: PiWorkerInitOptions, host: WorkerHost):
   const dockToolsBridge: DockToolsBridge = new DockToolsBridge(host.dockToolsEnabled(), {
     configure: async (action) => ({ enabled: action === "status" ? dockToolsBridge.enabled : await host.configureDockTools(action === "on") }),
     invoke: host.invokeDockTool,
+    wake: () => runtime.currentSession().persistent.wake(),
   }, init.child, receipts);
   const recoveredChildReceipts = reopened && init.workRecovery ? dockToolsBridge.restore(init.workRecovery) : undefined;
   runtime = await createPiAgentAdapter({
@@ -84,25 +84,18 @@ async function createPiWorkerAgent(init: PiWorkerInitOptions, host: WorkerHost):
   return {
     dispatch: (request, context, preflight) => {
       const dispatch = (): Promise<unknown> => runtime.dispatch(request, context, preflight);
-      return request.type === "command.submit" && runtime.classifyInput(request.params.message) === "extension_command"
-        ? ui.withCommandNotificationOrigin(request.params.operationId, dispatch)
-        : dispatch();
-    },
-    control: async (control) => {
-      if (control.type === "observation_delivery") { dockToolsBridge.deliver(control.notification); return null; }
-      if (control.type === "child_receipts_checked") { dockToolsBridge.children.checked(control.id, control.handed); return null; }
-      if (control.type === "work_message") { dockToolsBridge.receive(control.message); return null; }
-      return runtime.control(control);
-    },
-    hostCall: (capability, args) => dispatchHostUi(ui, capability, args),
-    subscribe: (listener) => runtime.subscribe((event) => {
-      if (event.type === "dock_conversation_frame" && init.taskOperationId) {
-        const frame = event.frame as ConversationFrame;
-        if (frame.type === "message.submitted" && frame.data.operationId === init.taskOperationId) dockToolsBridge.receivedTask();
+      if (request.type !== "command.submit") return dispatch();
+      if (runtime.classifyInput(request.params.message) === "extension_command") {
+        return ui.withCommandNotificationOrigin(request.params.operationId, dispatch);
       }
-      listener(event);
-    }),
-    state: () => captureState(runtime),
+      if (runtime.isStreaming || context?.type === "defer_to_host") return dispatch();
+      const release = dockToolsBridge.holdDelivery();
+      return runtime.dispatch(request, context, result => { preflight(result); release(); }).finally(release);
+    },
+    control: (control) => runtime.control(control),
+    hostCall: (capability, args) => dispatchHostUi(ui, capability, args),
+    subscribe: (listener) => runtime.subscribe(listener),
+    state: () => captureState(runtime, dockToolsBridge),
     dispose: () => runtime.dispose(),
     diagnostics: runtime.diagnostics,
     recoveredChildReceipts,
@@ -120,7 +113,7 @@ function dispatchHostUi(ui: WorkerExtensionUiEndpoint, capability: UiCapability,
   }
 }
 
-function captureState(runtime: PiAgentAdapter): AgentWorkerState {
+function captureState(runtime: PiAgentAdapter, bridge: DockToolsBridge): AgentWorkerState {
   const sessionFile = runtime.sessionFile;
   return {
     sessionId: runtime.sessionId,
@@ -128,6 +121,7 @@ function captureState(runtime: PiAgentAdapter): AgentWorkerState {
     ...(sessionFile !== undefined && isDurableSessionFile(sessionFile) ? { durableSessionFile: sessionFile } : {}),
     isStreaming: runtime.isStreaming,
     ...(runtime.isPreparing ? { isPreparing: true } : {}),
+    ...(bridge.hasPendingMail ? { hasPendingMail: true } : {}),
     isCompacting: runtime.isCompacting,
     ...(runtime.getGitBranch() === undefined ? {} : { gitBranch: runtime.getGitBranch() }),
     modelState: runtime.getModelState(),

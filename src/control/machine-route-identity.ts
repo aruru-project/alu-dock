@@ -1,5 +1,21 @@
+import { createHash } from "node:crypto";
 import type { InstanceSnapshot } from "../core/managed-instance.js";
 import type { ControlRequest } from "./protocol.js";
+
+/**
+ * A remote lead can open and hear back from a helper before its next inventory,
+ * even offline. Main gives that lead its own unique namespace at assignment.
+ * Both sides use the same first address (UUIDv8), so the original sender is
+ * recorded in the conversation itself, not reconstructed from a live list.
+ * Only Main's published routes authorize access; retired IDs stay retired.
+ */
+export function helperAddress(lead: string, nativeId: string, creation: string): string {
+  const digest = createHash("sha256").update(JSON.stringify(["dock-helper", lead, nativeId, creation])).digest();
+  digest[6] = (digest[6]! & 0x0f) | 0x80;
+  digest[8] = (digest[8]! & 0x3f) | 0x80;
+  const id = digest.toString("hex", 0, 16);
+  return `${id.slice(0, 8)}-${id.slice(8, 12)}-${id.slice(12, 16)}-${id.slice(16, 20)}-${id.slice(20)}`;
+}
 
 export interface MachineRouteIdentity {
   hostId: string;
@@ -76,6 +92,13 @@ function mapResult(source: Record<string, unknown>, route: MachineRouteIdentity)
   if (isSnapshot(result.instance)) result.instance = mapSnapshot(result.instance, route);
   if (Array.isArray(result.instances)) result.instances = result.instances.map((item) => isSnapshot(item) ? mapSnapshot(item, route) : item);
   if (isRecord(result.page)) result.page = mapPage(result.page, route);
+  if (Array.isArray(result.recentHistory)) for (const entry of result.recentHistory) mapHistorySender(entry, route);
+  if (Array.isArray(result.entries)) {
+    for (const item of result.entries) {
+      // session.history has plain entries; conversation.history wraps its preview.
+      mapHistorySender(isRecord(item) && typeof item.contentRef === "string" ? item.entry : item, route);
+    }
+  }
   if (isRecord(result.receipt)) {
     if (result.receipt.instanceId === route.nativeInstanceId) result.receipt.instanceId = route.mainInstanceId;
     if (result.receipt.forgottenId === route.nativeInstanceId) result.receipt.forgottenId = route.mainInstanceId;
@@ -96,7 +119,8 @@ function mapFrameRoot(frame: Record<string, unknown>, route: MachineRouteIdentit
   if (frame.instanceId === route.nativeInstanceId) frame.instanceId = route.mainInstanceId;
   if (isSnapshot(frame.instance)) frame.instance = mapSnapshot(frame.instance, route);
   if (isRecord(frame.event) && isEvent(frame.event)) frame.event = mapEvent(frame.event, route);
-  // Stream metadata such as deliverable, entry, error details, presentation and bytes is opaque.
+  if (frame.kind === "instance_history") mapHistorySender(frame.entry, route);
+  // Stream metadata such as deliverable, error details, presentation and bytes is opaque.
 }
 
 function mapSnapshot(source: InstanceSnapshot, route: MachineRouteIdentity): InstanceSnapshot {
@@ -114,8 +138,25 @@ function mapSnapshot(source: InstanceSnapshot, route: MachineRouteIdentity): Ins
 function mapEvent(source: Record<string, unknown>, route: MachineRouteIdentity): Record<string, unknown> {
   const event = structuredClone(source);
   if (event.instanceId === route.nativeInstanceId) event.instanceId = route.mainInstanceId;
-  // DockEvent.data is Agent/extension/user-owned JSON and is intentionally untouched.
+  if (event.type === "message.completed" && isRecord(event.data) && event.data.role === "system") {
+    mapSender(event.data.workMessage, route);
+  }
   return event;
+}
+
+function mapHistorySender(entry: unknown, route: MachineRouteIdentity): void {
+  if (isRecord(entry) && entry.source === "extension" && entry.kind === "custom_message") mapSender(entry.workMessage, route);
+}
+
+/** Only Dock's structured relationship address. A local lead may have assigned its own
+ * helpers without going through Main. Peer addresses are already global. Never walk text,
+ * tool arguments or arbitrary extension details looking for a matching string. */
+function mapSender(message: unknown, route: MachineRouteIdentity): void {
+  if (!isRecord(message) || !isRecord(message.from)) return;
+  const { from } = message;
+  if ((from.relation === "parent" || from.relation === "child") && typeof from.id === "string") {
+    from.id = parentIdForMain(from.id, route.parentIds);
+  }
 }
 
 function mapCursor<T extends { hostEpoch: string; instanceId: string }>(source: T, route: MachineRouteIdentity): T {

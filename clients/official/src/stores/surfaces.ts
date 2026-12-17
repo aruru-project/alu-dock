@@ -363,6 +363,8 @@ export const useSurfacesStore = defineStore('surfaces', () => {
   }
 
   function controlDialogTitle(section: ControlSection) {
+    if (section === 'speed' && app.selectedWork?.executor.persistent) return '模型选项'
+    if (section === 'thinking' && app.selectedWork?.executor.persistent) return '思考档位'
     if (isResidentAssistant(app.selectedWork)) {
       if (section === 'compact-session') return '立即整理对话'
       if (section === 'reload-session') return '刷新助手（Reload）'

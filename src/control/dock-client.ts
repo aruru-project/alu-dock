@@ -28,7 +28,6 @@ import type { DeliveryMode, DockEvent, EventCursor, ImagePathDto, InstanceSnapsh
 import { MAX_ATTACHMENT_BYTES, MAX_ATTACHMENT_CHUNK_BYTES, type AttachmentUploadResult } from "../core/instance-attachments.js";
 import type { ThinkingLevel } from "../core/agent-worker.js";
 import type { CommandReferenceDto, SettingUpdate } from "../core/config-projection.js";
-import type { JsonObject } from "../core/json-value.js";
 import type { DockChildSelection } from "../core/dock-tools.js";
 import type { ProjectTrustChoice } from "./project-trust.js";
 import { DOCK_VERSION } from "../version.js";
@@ -38,7 +37,7 @@ import {
   ATTACHMENTS_CAPABILITY,
   MACHINES_CAPABILITY,
   WORKER_CONFIG_CAPABILITY,
-  createOptionCapabilities,
+  requestOptionCapabilities,
   CONTROL_PROTOCOL_VERSION,
   MAX_INSTANCE_LIST_ITEMS,
   GIT_BRANCH_CAPABILITY,
@@ -46,6 +45,7 @@ import {
   TOOLS_EXPANDED_CAPABILITY,
   EXTENSION_WIDGET_CAPABILITY,
   PERSISTENT_INTERACTIONS_CAPABILITY,
+  PERSISTENT_CAPABILITY,
   SHARED_INTERACTIONS_CAPABILITY,
   INSTANCE_READ_CAPABILITY,
   EVENTS_FOLLOW_CAPABILITY,
@@ -396,11 +396,13 @@ export class DockClient {
     });
   }
 
-  async create(cwd:string,name?:string,operationId=this.createRequestId(),trust?:{challengeId:string;decision:ProjectTrustChoice},hostId?:string,workerConfig?:JsonObject,child?:DockChildSelection,assistant?:boolean,createDirectory?:boolean):Promise<InstanceSnapshot>{
+  async create(cwd:string,name?:string,operationId=this.createRequestId(),trust?:{challengeId:string;decision:ProjectTrustChoice},hostId?:string,workerConfig?:Params<"instance.create">["workerConfig"],child?:DockChildSelection,assistant?:boolean,createDirectory?:boolean):Promise<InstanceSnapshot>{
+    if (workerConfig?.persistent === false) {
+      const { persistent: _, ...rest } = workerConfig;
+      workerConfig = Object.keys(rest).length ? rest : undefined;
+    }
     const params = {operationId,cwd,name,hostId,trustChallengeId:trust?.challengeId,projectTrustDecision:trust?.decision,workerConfig,child,assistant,...(createDirectory ? {createDirectory} : {})};
-    const capabilities = createOptionCapabilities(params);
-    if (workerConfig !== undefined) capabilities.push(WORKER_CONFIG_CAPABILITY);
-    return (await this.request("instance.create",params,capabilities.length===0?"instance.catalog":capabilities,parseCreateResult)).instance;
+    return (await this.request("instance.create", params, workerConfig === undefined ? "instance.catalog" : WORKER_CONFIG_CAPABILITY, parseCreateResult)).instance;
   }
   ensure(key:string,cwd:string,name?:string,operationId=this.createRequestId(),trust?:{challengeId:string;decision:ProjectTrustChoice},hostId?:string):Promise<EnsureResult>{return this.request("instance.ensure",{operationId,key,cwd,name,hostId,trustChallengeId:trust?.challengeId,projectTrustDecision:trust?.decision},INSTANCE_KEYS_CAPABILITY,parseEnsureResult);}
   async getByKey(key:string):Promise<InstanceSnapshot|undefined>{const result:KeyLookupResult=await this.request("instance.get_by_key",{key},INSTANCE_KEYS_CAPABILITY,parseKeyLookupResult);return result.instance??undefined;}
@@ -440,7 +442,10 @@ export class DockClient {
   read(instanceId:string,since?:EventCursor,replay:"event_log"|"conversation_bootstrap"="event_log",context?:InstanceDeliveryContext):Promise<InstanceReadResult>{
     if(context && context.delivery!=="legacy")return this.withInstanceDelivery(context,()=>this.openInstanceRecords({kind:"request",version:2,requestId:this.createRequestId(),type:"instance.read",params:{instanceId,since,replay,delivery:"records",...sharedInteractionsParam(context)}},context).then(stream=>stream.initial as InstanceReadResult),()=>this.read(instanceId,since,replay));
     return this.request("instance.read",{instanceId,since,replay},[INSTANCE_READ_CAPABILITY,IMAGE_INPUT_CAPABILITY,PERSISTENT_INTERACTIONS_CAPABILITY],parseInstanceReadResult);}
-  prompt(instanceId:string,message:string,delivery:DeliveryMode="auto",operationId=this.createRequestId(),images?:ImagePathDto[],attachments?:string[]):Promise<PromptResult>{return this.request("command.submit",{operationId,instanceId,message,...(images===undefined?{}:{images}),...(attachments===undefined?{}:{attachments}),delivery},["session.core",...(images===undefined?[]:[IMAGE_INPUT_CAPABILITY]),...(attachments===undefined?[]:[ATTACHMENTS_CAPABILITY])],parsePromptResult);}
+  prompt(instanceId: string, message: string, delivery: DeliveryMode = "auto", operationId = this.createRequestId(), images?: ImagePathDto[], attachments?: string[], expectedRuntimeGeneration?: number): Promise<PromptResult> {
+    return this.request("command.submit", { operationId, instanceId, message, images, attachments, delivery, expectedRuntimeGeneration },
+      ["session.core", ...(images === undefined ? [] : [IMAGE_INPUT_CAPABILITY]), ...(attachments === undefined ? [] : [ATTACHMENTS_CAPABILITY])], parsePromptResult);
+  }
   /** Without a lease token (shared questions) the first answer from any client wins. */
   respondInteraction(instanceId:string,leaseToken:string|undefined,interactionId:string,response:InteractionResponse,operationId=this.createRequestId()):Promise<InteractionRespondResult>{if("value" in response){const limit=response.method==="select"?MAX_TEXT_CHARS:MAX_PROMPT_CHARS;if(response.value.length>limit)return Promise.reject(new ControlClientError("invalid_request",`Interaction ${response.method} response exceeds ${limit} characters`,operationId));}return this.request("interaction.respond",{operationId,instanceId,...(leaseToken===undefined?{}:{leaseToken}),interactionId,response},["extension_ui.v1",PERSISTENT_INTERACTIONS_CAPABILITY,...(leaseToken===undefined?[SHARED_INTERACTIONS_CAPABILITY]:[])],parseInteractionRespondResult);}
   setToolsExpanded(instanceId:string,expectedRuntimeGeneration:number,expanded:boolean,operationId=this.createRequestId()):Promise<{instance:InstanceSnapshot}>{return this.request("extension.tools_expanded.set",{operationId,instanceId,expectedRuntimeGeneration,expanded},TOOLS_EXPANDED_CAPABILITY,parseStatusResult);}
@@ -454,10 +459,19 @@ export class DockClient {
   /** Stop every shell command this Work is running; it does not touch the Agent reply or the Queue. */
   abortBash(instanceId:string,operationId=this.createRequestId()):Promise<BashAbortResult>{return this.request("bash.abort",{operationId,instanceId},BASH_CAPABILITY,parseBashAbortResult);}
   models(instanceId:string):Promise<ModelsResult>{return this.request("model.list",{instanceId},["models.v1","projection.completeness.v1"],parseModelsResult);}
-  setModel(instanceId:string,provider:string,modelId:string,operationId=this.createRequestId()):Promise<ModelConfigurationResult>{return this.request("model.set",{operationId,instanceId,provider,modelId},"models.v1",parseModelConfigurationResult);}
-  setThinking(instanceId:string,level:ThinkingLevel,operationId=this.createRequestId()):Promise<ThinkingConfigurationResult>{return this.request("thinking.set",{operationId,instanceId,level},"models.v1",parseThinkingConfigurationResult);}
+  setModel(instanceId: string, provider: string, modelId: string, operationId = this.createRequestId(), expectedRuntimeGeneration?: number): Promise<ModelConfigurationResult> {
+    return this.request("model.set", { operationId, instanceId, provider, modelId, expectedRuntimeGeneration }, "models.v1", parseModelConfigurationResult);
+  }
+  setPersistent(instanceId: string, enabled: boolean, operationId = this.createRequestId(), expectedRuntimeGeneration?: number): Promise<{ instance: InstanceSnapshot }> {
+    return this.request("persistent.set", { operationId, instanceId, enabled, expectedRuntimeGeneration }, PERSISTENT_CAPABILITY, parseStatusResult);
+  }
+  setThinking(instanceId: string, level: ThinkingLevel, operationId = this.createRequestId(), expectedRuntimeGeneration?: number): Promise<ThinkingConfigurationResult> {
+    return this.request("thinking.set", { operationId, instanceId, level, expectedRuntimeGeneration }, "models.v1", parseThinkingConfigurationResult);
+  }
   tools(instanceId:string):Promise<ToolsResult>{return this.request("tool.list",{instanceId},["tools.v1","projection.completeness.v1"],parseToolsResult);}
-  setActiveTools(instanceId:string,names:string[],operationId=this.createRequestId()):Promise<ToolsResult>{return this.request("tool.set_active",{operationId,instanceId,names},["tools.v1","projection.completeness.v1"],parseToolsResult);}
+  setActiveTools(instanceId: string, names: string[], operationId = this.createRequestId(), expectedRuntimeGeneration?: number): Promise<ToolsResult> {
+    return this.request("tool.set_active", { operationId, instanceId, names, expectedRuntimeGeneration }, ["tools.v1", "projection.completeness.v1"], parseToolsResult);
+  }
   settings(instanceId:string):Promise<SettingsResult>{return this.request("settings.get",{instanceId},"settings.v1",parseSettingsResult);}
   updateSetting(instanceId:string,update:SettingUpdate,operationId=this.createRequestId()):Promise<SettingUpdateResult>{return this.request("settings.update",{operationId,instanceId,update},"settings.v1",parseSettingUpdateResult);}
   resourceContent(instanceId:string,contentRef:string,offset?:number,revision?:string):Promise<ResourceContentResult>{return this.request("resource.content",{instanceId,contentRef,offset,revision},RESOURCE_CONTENT_CAPABILITY,parseResourceContentResult);}
@@ -887,9 +901,12 @@ export class DockClient {
   private hello(requestId:string,capabilities:string[]):ClientHello{return {kind:"hello",requestId,versions:[2],client:{name:"alu-dock-client",version:DOCK_VERSION,clientId:this.clientId},requiredCapabilities:capabilities};}
   private request<TType extends ControlRequest["type"],T>(type:TType,params:Params<TType>,capability:Capability|readonly Capability[],parse:Parser<T>,onHello?:(ack:HelloAck)=>void,requestTimeoutMs=this.timeoutFor(type)):Promise<T>{
     const helloId=this.createRequestId();
-    const requestCapabilities=[...new Set((Array.isArray(capability)?capability:[capability]).flatMap((item)=>requiredCapabilities(item)))];
     const requestId=this.createRequestId();
     const request={kind:"request",version:2,requestId,type,params} as Extract<ControlRequest,{type:TType}>;
+    const requestCapabilities = [...new Set([
+      ...(Array.isArray(capability) ? capability : [capability]).flatMap(item => requiredCapabilities(item)),
+      ...requestOptionCapabilities(request),
+    ])];
     const operationId = "operationId" in params && typeof params.operationId === "string" ? params.operationId : undefined;
     return new Promise<T>((resolveRequest,rejectRequest)=>{
       const socket=this.openSocket();

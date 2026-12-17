@@ -1,9 +1,9 @@
 #![cfg(unix)]
 
 use aludock_client_core::{
-    AttachmentState, AttachmentUploadScope, ClientError, ConnectionRouter, DockClient,
-    IdentityStore, LocalDockEndpoint, NativeAttachment, RestoredImageScope, SessionContent,
-    SettingKey, SettingUpdate, SettingValue,
+    AttachmentState, AttachmentUploadScope, ClientError, ConnectionRouter, DeliveryMode,
+    DockClient, IdentityStore, LocalDockEndpoint, NativeAttachment, RestoredImageScope,
+    SessionContent, SettingKey, SettingUpdate, SettingValue, ThinkingLevel,
 };
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -11,7 +11,7 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 // #319: the client used a copied setting table and directory preflights to
 // overrule the Host. This peer supplies authoritative results, not a second Host.
 #[tokio::test]
-async fn host_settings_and_command_results_are_usable_without_a_catalog_preflight() {
+async fn settings_and_ordinary_commands_work_directly_but_persistent_needs_a_handler() {
     let directory = std::env::temp_dir().join(format!(
         "ca-{}",
         &uuid::Uuid::new_v4().simple().to_string()[..12]
@@ -27,7 +27,7 @@ async fn host_settings_and_command_results_are_usable_without_a_catalog_prefligh
         let instance = json!({
             "id":"work", "creationOperationId":"create", "displayName":"Work", "cwd":"/isolated",
             "lifecycle":"active", "execution":"running", "compacting":false, "lastRun":"never",
-            "reopenable":false, "runtimeGeneration":7, "ownerHostEpoch":"epoch",
+            "reopenable":false, "runtimeGeneration":7, "ownerHostEpoch":"epoch", "supportsSessionTarget":true,
             "pending":{"steering":1,"followUp":0,"total":1}, "executor":{"kind":"pi","piSessionId":"session"},
             "toolsExpanded":false, "createdAt":"now", "updatedAt":"now", "executionChangedAt":"now",
             "eventCursor":{"hostEpoch":"epoch","instanceId":"work","runtimeGeneration":7,"sequence":20}
@@ -57,9 +57,38 @@ async fn host_settings_and_command_results_are_usable_without_a_catalog_prefligh
                 "settings.update",
                 json!({"setting":setting,"instance":instance,"reloadRequired":true,"hostRestartRequired":false}),
             ),
+            ("model.set", json!({"instance":instance})),
+            ("thinking.set", json!({"instance":instance})),
+            (
+                "tool.set_active",
+                json!({"tools":[],"instance":instance,"total":0,"truncated":false}),
+            ),
             (
                 "command.submit",
                 json!({"receipt":{"accepted":true,"operationId":"command","instanceId":"work","kind":"prompt","delivery":"prompt","queued":false,"acceptedAt":"now"},"instance":instance}),
+            ),
+            // Another window replaced the session while /persistent was being checked.
+            (
+                "command.catalog",
+                json!({"commands":[{"name":"persistent","source":{"kind":"built-in"},"argumentCompletions":false}],"total":1,"truncated":false}),
+            ),
+            (
+                "command.submit",
+                json!({"failure":"stale_runtime_generation"}),
+            ),
+            // With no handler on 23b34fd, /persistent on went to the model.
+            // A prompt template is not an executable command; an old extension is.
+            (
+                "command.catalog",
+                json!({"commands":[{"name":"persistent","source":{"kind":"prompt"},"argumentCompletions":false}],"total":1,"truncated":false}),
+            ),
+            (
+                "command.catalog",
+                json!({"commands":[{"name":"persistent","source":{"kind":"extension"},"argumentCompletions":false}],"total":2,"truncated":true}),
+            ),
+            (
+                "command.submit",
+                json!({"receipt":{"accepted":true,"operationId":"mode","instanceId":"work","kind":"extension_command","delivery":"prompt","queued":false,"acceptedAt":"now"},"instance":instance}),
             ),
             (
                 "queue.dequeue",
@@ -147,7 +176,7 @@ async fn host_settings_and_command_results_are_usable_without_a_catalog_prefligh
             let mut line = String::new();
             let ack = json!({"kind":"hello_ack","version":2,"requestId":hello["requestId"],"catalogSchemaVersion":1,
                 "host":{"hostEpoch":"epoch"},"limits":{"maxLineBytes":65536},
-                "capabilities":["core.v2","extension_ui.tools-expanded.v1","git.branch-footer.v1","instance.keys.v1","instance.display-name.v1","attachments.v1","settings.v1","session.core","command.images.path.v1","queue.control.v1","run.abort.v1","run.abort-restore-queue.v1"]});
+                "capabilities":["core.v2","extension_ui.tools-expanded.v1","git.branch-footer.v1","instance.keys.v1","instance.display-name.v1","attachments.v1","settings.v1","session.core","models.v1","tools.v1","session.target.v1","resources.v1","projection.completeness.v1","command.images.path.v1","queue.control.v1","run.abort.v1","run.abort-restore-queue.v1"]});
             socket
                 .get_mut()
                 .write_all(format!("{ack}\n").as_bytes())
@@ -157,6 +186,25 @@ async fn host_settings_and_command_results_are_usable_without_a_catalog_prefligh
             socket.read_line(&mut line).await.unwrap();
             let request: Value = serde_json::from_str(&line).unwrap();
             assert_eq!(request["type"], method);
+            let targeted = matches!(method, "model.set" | "thinking.set" | "tool.set_active")
+                || request["params"]["operationId"] == "old-session";
+            assert_eq!(
+                hello["requiredCapabilities"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|c| c == "session.target.v1"),
+                targeted,
+                "{method}"
+            );
+            if targeted {
+                assert_eq!(
+                    request["params"]["expectedRuntimeGeneration"], 7,
+                    "{method}"
+                );
+            } else if method == "command.submit" {
+                assert!(request["params"].get("expectedRuntimeGeneration").is_none());
+            }
             if method == "attachment.upload" {
                 let ready = json!({"kind":"attachment_upload_ready","version":2,"requestId":request["requestId"],"hostEpoch":"epoch","maxChunkBytes":524288});
                 socket
@@ -187,15 +235,27 @@ async fn host_settings_and_command_results_are_usable_without_a_catalog_prefligh
             if result["failure"] == "unknown" {
                 continue;
             }
-            if result["failure"] == "rejected" {
+            if matches!(
+                result["failure"].as_str(),
+                Some("rejected" | "stale_runtime_generation")
+            ) {
                 let rejected = json!({"kind":"response","version":2,"requestId":request["requestId"],"hostEpoch":"epoch","ok":false,
-                    "error":{"code":"rejected","message":"not accepted","retryable":false}});
+                    "error":{"code":result["failure"],"message":"not accepted","retryable":false}});
                 socket
                     .get_mut()
                     .write_all(format!("{rejected}\n").as_bytes())
                     .await
                     .unwrap();
                 continue;
+            }
+            if method == "command.catalog" {
+                assert_eq!(
+                    request["params"],
+                    json!({"instanceId":"work","prefix":"persistent"})
+                );
+            }
+            if method == "command.submit" && request["params"]["operationId"] == "mode" {
+                assert_eq!(request["params"]["message"], "/persistent on  two\nlines");
             }
             if method == "command.submit" && request["params"]["operationId"] == "command" {
                 assert_eq!(request["params"]["message"], "/example argument");
@@ -286,14 +346,57 @@ async fn host_settings_and_command_results_are_usable_without_a_catalog_prefligh
         .unwrap();
     assert_eq!(updated.setting.value, SettingValue::Enum("auto".into()));
     assert!(updated.reload_required);
+    // The UI needs the owner Work's support, not the Main's advertised capabilities.
+    assert_eq!(
+        serde_json::to_value(&updated.instance).unwrap()["supportsSessionTarget"],
+        true
+    );
+    let targeted = client.with_session_target(
+        "epoch",
+        updated.instance.runtime_generation,
+        updated.instance.supports_session_target,
+    );
+    targeted
+        .set_model("work", "fixture", "local", None)
+        .await
+        .unwrap();
+    targeted
+        .set_thinking("work", ThinkingLevel::Medium, None)
+        .await
+        .unwrap();
+    targeted.set_active_tools("work", &[], None).await.unwrap();
     assert!(
-        client
+        targeted
             .run_catalog_command("work", "example", " argument ", "command")
             .await
             .unwrap()
             .receipt
             .accepted
     );
+    assert!(matches!(
+        targeted.run_catalog_command("work", "persistent", "on", "old-session").await,
+        Err(ClientError::Host { code, .. }) if code == "stale_runtime_generation"
+    ));
+    assert!(matches!(
+        client
+            .submit_message("work", "/persistent on", DeliveryMode::Auto, None)
+            .await,
+        Err(ClientError::Action {
+            code: "persistent_command_unavailable",
+            ..
+        })
+    ));
+    let mode = client
+        .with_session_target("epoch", 7, false)
+        .submit_message(
+            "work",
+            "/persistent\ton  two\nlines",
+            DeliveryMode::Auto,
+            Some("mode"),
+        )
+        .await
+        .unwrap();
+    assert_eq!(mode.receipt.kind, "extension_command");
     let images = content.restored_images();
     let scope = RestoredImageScope {
         host_epoch: "epoch".into(),

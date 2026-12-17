@@ -23,7 +23,7 @@ export function humanControlErrorText(error: ControlClientError): string {
     case "invalid_tree_target":
       return "That point is no longer in this session. Reopen the tree and choose another point.";
     case "stale_runtime_generation":
-      return "This work was reloaded after this window opened. Try the command again.";
+      return "The conversation changed. Check the current session before trying again.";
     case "admission_pending":
       return "The previous command is still being accepted. Give it a moment, then try again.";
     case "instance_busy":
@@ -40,6 +40,8 @@ export function humanControlErrorText(error: ControlClientError): string {
       return "The result of that earlier command is no longer available. Check the conversation before trying again.";
     case "runtime_unavailable":
       return "The agent is unavailable. Wait a moment; if it does not recover, leave Work and run `aludock` to resume it.";
+    case "persistent_unsupported":
+      return "This model does not support persistent mode. Choose another model or turn persistent mode off.";
     case "model_not_found":
       return "That model is not available. Run /model and choose one from the list.";
     case "unknown_tool":

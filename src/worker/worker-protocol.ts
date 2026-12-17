@@ -6,10 +6,13 @@ import {
   AgentInvalidSettingValueError,
   AgentInvalidTreeTargetError,
   AgentModelNotFoundError,
+  AgentPersistentUnsupportedError,
   AgentQueueEffectUnknownError,
   AgentQueueRejectedBeforeEffectError,
+  AgentReloadBusyError,
   AgentSettingsWriteError,
   AgentUnknownToolError,
+  survivesSessionReplacement,
 } from "../core/agent-worker.js";
 import type { RecoveredChildReceipt } from "../core/work-progress.js";
 import { MAX_PUBLISHED_FILE_REF_CHARS, PublishedFileUnavailableError } from "../core/published-file.js";
@@ -36,6 +39,7 @@ import {
   parseCompactionPromptTemplatesResult,
   parseConversationFrame,
   parseModelListBody,
+  parsePersistentStatus,
   parseResourcesResult,
   parseSessionsResult,
   parseSettingDto,
@@ -48,6 +52,7 @@ import {
   MAX_IMAGE_MIME_TYPE_CHARS,
   MAX_IMAGE_PATH_CHARS,
   MAX_INPUT_IMAGES,
+  MAX_INSTANCE_ID_CHARS,
   MAX_CONVERSATION_CONTENT_PAGE_BYTES,
   MAX_SEMANTIC_HISTORY_PAGE_BYTES,
   MAX_SEMANTIC_HISTORY_PAGE_ITEMS,
@@ -103,8 +108,8 @@ export interface WorkerFrame {
 
 export interface WorkerErrorDto {
   code:
-    | "compaction_known_failure" | "queue_rejected" | "queue_effect_unknown"
-    | "unknown_tool" | "model_not_found" | "invalid_setting" | "settings_write"
+    | "compaction_known_failure" | "reload_busy" | "queue_rejected" | "queue_effect_unknown"
+    | "unknown_tool" | "model_not_found" | "persistent_unsupported" | "invalid_setting" | "settings_write"
     | "conversation_cursor" | "file_unavailable" | "resource_unavailable" | "invalid_tree_target" | "invalid_delivery" | "runtime_error";
   name: string;
   message: string;
@@ -122,6 +127,19 @@ export type WorkerEnvelope =
   | { kind: "event"; event: Record<string, unknown>; state: AgentWorkerState }
   | ({ kind: "preflight"; callId: string } & AgentCommandPreflightResult)
   | { kind: "fatal"; error: WorkerErrorDto };
+
+/** Both ends use the same boundary even if only one has seen the replacement.
+ * Mail and completed watches follow the conversation across runtime changes.
+ * Only Work-wide commands and child bookkeeping can cross that second boundary. */
+export function workerCallScope(envelope: WorkerEnvelope): "work" | "conversation" | "generation" {
+  if (envelope.kind === "agent_request" && survivesSessionReplacement(envelope.request)) return "work";
+  if (envelope.kind === "agent_control") {
+    const { control } = envelope;
+    if (control.type === "work_message" || control.type === "observation_delivery") return "conversation";
+    if (control.type === "child_address_changed" || (control.type === "child_receipts_checked" && control.retired === true)) return "work";
+  }
+  return "generation";
+}
 
 export type IpcSend = (message: WorkerFrame, callback: (error: Error | null) => void) => boolean;
 
@@ -365,7 +383,7 @@ function validateWorkerAgentEvent(event: Record<string, unknown>): void {
     "session_info_changed", "thinking_level_changed", "auto_retry_start", "auto_retry_end",
     "summarization_retry_scheduled", "summarization_retry_attempt_start", "summarization_retry_finished",
     "dock_session_replaced", "dock_runtime_error", "dock_runtime_lost",
-    "dock_extension_error", "dock_git_branch_changed", "dock_conversation_frame", "dock_queue_consumed", "settings.changed",
+    "dock_model_state_changed", "dock_extension_error", "dock_git_branch_changed", "dock_conversation_frame", "dock_queue_consumed", "settings.changed",
   ] as const, "Worker runtime event type");
   switch (type) {
     case "settings.changed": {
@@ -377,7 +395,7 @@ function validateWorkerAgentEvent(event: Record<string, unknown>): void {
     }
     case "agent_start":
       exactKeys(event, ["type", "operationId"], "Worker agent-start event"); optionalString(event.operationId, 128); return;
-    case "turn_start": case "summarization_retry_finished":
+    case "dock_model_state_changed": case "turn_start": case "summarization_retry_finished":
       exactKeys(event, ["type"], `Worker ${type} event`); return;
     case "agent_settled":
       exactKeys(event, ["type", "stopReason", "error", "operationId"], "Worker agent-settled event");
@@ -594,6 +612,7 @@ export function validateUiCapabilityResult(capability: UiCapability, result: unk
 
 export function encodeWorkerError(error: unknown): WorkerErrorDto {
   const base = { name: error instanceof Error ? error.name : "Error", message: boundedErrorMessage(error) };
+  if (error instanceof AgentReloadBusyError) return { ...base, code: "reload_busy" };
   if (error instanceof AgentCompactionKnownFailureError) return { ...base, code: "compaction_known_failure", details: { reason: error.reason } };
   if (error instanceof AgentConversationCursorError) return { ...base, code: "conversation_cursor" };
   if (error instanceof PublishedFileUnavailableError) return { ...base, code: "file_unavailable" };
@@ -603,6 +622,7 @@ export function encodeWorkerError(error: unknown): WorkerErrorDto {
   if (error instanceof AgentQueueRejectedBeforeEffectError) return { ...base, code: "queue_rejected" };
   if (error instanceof AgentQueueEffectUnknownError) return { ...base, code: "queue_effect_unknown" };
   if (error instanceof AgentUnknownToolError) return { ...base, code: "unknown_tool", details: { toolName: error.toolName } };
+  if (error instanceof AgentPersistentUnsupportedError) return { ...base, code: "persistent_unsupported" };
   if (error instanceof AgentModelNotFoundError) return { ...base, code: "model_not_found", details: { provider: error.provider, modelId: error.modelId } };
   if (error instanceof AgentInvalidSettingValueError) return { ...base, code: "invalid_setting", details: { setting: error.setting } };
   if (error instanceof AgentSettingsWriteError) return { ...base, code: "settings_write", details: { setting: error.setting, phase: error.phase, mutationApplied: error.mutationApplied, errors: error.errors } };
@@ -611,6 +631,7 @@ export function encodeWorkerError(error: unknown): WorkerErrorDto {
 
 export function decodeWorkerError(error: WorkerErrorDto): Error {
   switch (error.code) {
+    case "reload_busy": return new AgentReloadBusyError();
     case "compaction_known_failure": return new AgentCompactionKnownFailureError(oneOfValue(error.details?.reason, ["nothing_to_compact", "already_compacted", "cancelled", "failed"], "failed"), error.message);
     case "conversation_cursor": return new AgentConversationCursorError(error.message);
     case "file_unavailable": return new PublishedFileUnavailableError(error.message);
@@ -623,6 +644,7 @@ export function decodeWorkerError(error: WorkerErrorDto): Error {
     case "queue_rejected": return new AgentQueueRejectedBeforeEffectError(new Error(error.message));
     case "queue_effect_unknown": return new AgentQueueEffectUnknownError(new Error(error.message));
     case "unknown_tool": return new AgentUnknownToolError(typeof error.details?.toolName === "string" ? error.details.toolName : "unknown");
+    case "persistent_unsupported": return new AgentPersistentUnsupportedError();
     case "model_not_found": return new AgentModelNotFoundError(
       typeof error.details?.provider === "string" ? error.details.provider : "unknown",
       typeof error.details?.modelId === "string" ? error.details.modelId : "unknown",
@@ -641,14 +663,14 @@ export function decodeWorkerError(error: WorkerErrorDto): Error {
 function parseWorkerError(raw: unknown): WorkerErrorDto {
   const value = record(raw, "Worker error");
   exactKeys(value, ["code", "name", "message", "details"], "Worker error");
-  const code = oneOf(value.code, ["compaction_known_failure", "queue_rejected", "queue_effect_unknown", "unknown_tool", "model_not_found", "invalid_setting", "settings_write", "conversation_cursor", "file_unavailable", "resource_unavailable", "invalid_tree_target", "invalid_delivery", "runtime_error"] as const, "Worker error code");
+  const code = oneOf(value.code, ["compaction_known_failure", "reload_busy", "queue_rejected", "queue_effect_unknown", "unknown_tool", "model_not_found", "persistent_unsupported", "invalid_setting", "settings_write", "conversation_cursor", "file_unavailable", "resource_unavailable", "invalid_tree_target", "invalid_delivery", "runtime_error"] as const, "Worker error code");
   const details = value.details === undefined ? undefined : record(value.details, "Worker error details");
   validateWorkerErrorDetails(code, details);
   return { code, name: boundedString(value.name, 128, "Worker error name"), message: boundedString(value.message, 2_048, "Worker error message", true), ...(details === undefined ? {} : { details }) };
 }
 
 function validateWorkerErrorDetails(code: WorkerErrorDto["code"], details: Record<string, unknown> | undefined): void {
-  if (code === "runtime_error" || code === "conversation_cursor" || code === "file_unavailable" || code === "resource_unavailable" || code === "invalid_tree_target" || code === "queue_rejected" || code === "queue_effect_unknown") {
+  if (code === "runtime_error" || code === "reload_busy" || code === "persistent_unsupported" || code === "conversation_cursor" || code === "file_unavailable" || code === "resource_unavailable" || code === "invalid_tree_target" || code === "queue_rejected" || code === "queue_effect_unknown") {
     if (details !== undefined && Object.keys(details).length > 0) throw new Error(`${code} details are invalid`);
     return;
   }
@@ -678,11 +700,14 @@ function validateWorkerErrorDetails(code: WorkerErrorDto["code"], details: Recor
 
 function parseAgentWorkerState(raw: unknown): AgentWorkerState {
   const value = record(raw, "Worker Agent state");
-  exactKeys(value, ["sessionId", "sessionFile", "durableSessionFile", "isStreaming", "isPreparing", "isCompacting", "gitBranch", "modelState", "metrics", "extensionCommands"], "Worker Agent state");
+  exactKeys(value, ["sessionId", "sessionFile", "durableSessionFile", "isStreaming", "isPreparing", "hasPendingMail", "isCompacting", "gitBranch", "modelState", "metrics", "extensionCommands"], "Worker Agent state");
   boundedString(value.sessionId, 128, "Agent session ID"); optionalString(value.sessionFile, 16_384); optionalString(value.durableSessionFile, 16_384); optionalString(value.gitBranch, 256);
   if (typeof value.isStreaming !== "boolean" || typeof value.isCompacting !== "boolean" || (value.isPreparing !== undefined && typeof value.isPreparing !== "boolean")) throw new Error("Worker Agent lifecycle state is invalid");
+  optionalBoolean(value.hasPendingMail, "Pending Work mail");
   if (!Array.isArray(value.extensionCommands)) throw new Error("Worker Agent projection state is invalid");
   validateJsonValue(value.modelState); validateJsonValue(value.metrics);
+  const model = record(value.modelState, "Worker model state");
+  if (model.persistent !== undefined) model.persistent = parsePersistentStatus(model.persistent);
   stringArray(value.extensionCommands, 2_000, 256, "Worker extension commands");
   return value as unknown as AgentWorkerState;
 }
@@ -721,7 +746,7 @@ function parseAgentInvokeContext(raw: unknown): AgentInvokeContext {
 
 function parseAgentWorkerControl(raw: unknown): AgentWorkerControl {
   const value = record(raw, "Worker Agent control");
-  const type = oneOf(value.type, ["activate", "resolve_session_target", "resolve_file_source", "wait_for_idle", "observation_delivery", "work_message", "child_receipts_checked", "branch_for_child", "dispose"], "Worker Agent control type");
+  const type = oneOf(value.type, ["activate", "resolve_session_target", "resolve_file_source", "wait_for_idle", "observation_delivery", "work_message", "child_address_changed", "child_receipts_checked", "branch_for_child", "dispose"], "Worker Agent control type");
   if (type === "resolve_file_source") {
     exactKeys(value, ["type", "kind", "ref"], "Worker source resolution");
     const kind = oneOf(value.kind, ["published", "resource"], "Worker file source kind");
@@ -730,9 +755,16 @@ function parseAgentWorkerControl(raw: unknown): AgentWorkerControl {
   if (type === "resolve_session_target") { exactKeys(value, ["type", "sessionFile"], "Worker Agent control"); return { type, sessionFile: boundedString(value.sessionFile, 16_384, "Session file") }; }
   if (type === "observation_delivery") { exactKeys(value, ["type", "notification"], "Worker Agent control"); return { type, notification: parseObservationNotification(value.notification) }; }
   if (type === "work_message") { exactKeys(value, ["type", "message"], "Worker Agent control"); return { type, message: parseWorkMessage(value.message) }; }
+  if (type === "child_address_changed") {
+    exactKeys(value, ["type", "previousId", "id"], "New child address");
+    return { type, previousId: boundedString(value.previousId, MAX_INSTANCE_ID_CHARS, "Previous child ID"), id: boundedString(value.id, MAX_INSTANCE_ID_CHARS, "Child ID") };
+  }
   if (type === "child_receipts_checked") {
-    exactKeys(value, ["type", "id", "handed"], "Checked child receipts");
-    return { type, id: boundedString(value.id, 128, "Child ID"), handed: optionalNonNegativeInteger(value.handed, "Received number") };
+    exactKeys(value, ["type", "id", "handed", "retired"], "Checked child receipts");
+    const id = boundedString(value.id, MAX_INSTANCE_ID_CHARS, "Child ID");
+    if (value.retired === true && value.handed === undefined) return { type, id, retired: true };
+    if (value.retired !== undefined) throw new Error("Invalid child retirement receipt");
+    return { type, id, handed: optionalNonNegativeInteger(value.handed, "Received number") };
   }
   if (type === "branch_for_child") { exactKeys(value, ["type", "cwd"], "Worker Agent control"); return { type, cwd: privateSourcePath(value.cwd) }; }
   exactKeys(value, ["type"], "Worker Agent control"); return { type };

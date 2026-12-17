@@ -1,6 +1,6 @@
-import { childTaskOperation } from "../core/dock-tools.js";
+import type { WorkDelivery, WorkDeliveryReceipt } from "../core/dock-tools.js";
+import type { WatchOnOwner } from "./instance-observation-service.js";
 import type { AttachmentService } from "./attachment-service.js";
-import type { ImagePathDto } from "../core/instance-dto.js";
 import type { InstanceSnapshot } from "../core/managed-instance.js";
 import type { MachineDto } from "../core/machine-dto.js";
 import { InstanceNotFoundError, type DockRegistry } from "./dock-registry.js";
@@ -33,6 +33,8 @@ export interface RemoteProtocolEndpoint {
 /** Persistent remote-location backend used only by the global InstanceManager profile. */
 export interface RemoteInstanceDirectory {
   resolveInstance(instanceId: string): Promise<RemoteProtocolEndpoint | undefined>;
+  deliverWork(input: WorkDelivery): Promise<WorkDeliveryReceipt>;
+  watchOnOwner?: WatchOnOwner;
   resolveHost(hostId: string): Promise<RemoteProtocolEndpoint | undefined>;
   currentSnapshot(instanceId: string): InstanceSnapshot | undefined;
   currentSnapshots(): InstanceSnapshot[];
@@ -49,14 +51,7 @@ export interface RemoteInstanceDirectory {
 
 export type CreateInstanceMutation = Omit<Extract<ControlRequest, { type: "instance.create" }>["params"], "hostId">;
 
-export interface SubmitCommandMutation {
-  operationId: string;
-  instanceId: string;
-  message: string;
-  images?: ImagePathDto[];
-  attachments?: string[];
-  delivery: "auto" | "prompt" | "steer" | "followUp";
-}
+export type SubmitCommandMutation = Extract<ControlRequest, { type: "command.submit" }>["params"];
 
 /**
  * The sole Host application authority for Instance identity and location.
@@ -87,6 +82,11 @@ export class InstanceManager {
       return this.remote?.currentSnapshot(instanceId);
     }
   }
+
+  /** Only the owning Host can see a Worker preparing a reply ahead of its published state. */
+  localWorkerBusy(instanceId: string): boolean { return this.registry.localWorkerBusy(instanceId); }
+
+  readonly watchOnOwner: WatchOnOwner = (id, watchId, finished) => this.remote?.watchOnOwner?.(id, watchId, finished);
 
   subscribeSnapshot(instanceId: string, listener: (snapshot: InstanceSnapshot) => void): (() => void) | undefined {
     const remoteSubscription = this.remote?.subscribeSnapshot(instanceId, listener);
@@ -172,6 +172,12 @@ export class InstanceManager {
     });
   }
 
+  /** Private Host delivery. A client command can never enter this path, even with the same operation ID. */
+  deliverWork(input: WorkDelivery): Promise<WorkDeliveryReceipt> {
+    if (this.remote?.currentSnapshot(input.instanceId)) return this.remote.deliverWork(input);
+    return this.registry.deliverWork(input);
+  }
+
   submit(input: SubmitCommandMutation) {
     return this.operationLedger.run(input.operationId, "command.submit", input, async () => {
       const instance = this.registry.get(input.instanceId);
@@ -181,8 +187,7 @@ export class InstanceManager {
       if (input.attachments !== undefined && attachments === undefined) {
         throw new ProtocolValidationError("capability_missing", "Attachment storage is unavailable");
       }
-      if (instance.parentId && input.operationId === childTaskOperation(instance.creationOperationId)) await this.registry.issueFirstTask(instance.id);
-      const receipt = await instance.submit(input.message, input.delivery, input.operationId, input.images, attachments);
+      const receipt = await instance.submit(input.message, input.delivery, input.operationId, input.images, attachments, input.expectedRuntimeGeneration);
       return { receipt, instance: instance.snapshot() };
     });
   }

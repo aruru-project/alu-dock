@@ -15,6 +15,7 @@ import {
   type BuiltInToolPresentation,
   type ToolResultNotice,
 } from "../core/tool-result-presentation.js";
+import { workResultFromDetails } from "../core/work-message.js";
 import { settledNestedToolCalls, type NestedToolCallsDto } from "../core/nested-tool-calls.js";
 import { systemPromptChangeText, usageRecordText } from "../core/runtime-record-text.js";
 import type { DockEvent, HistoryEntryDto, InstanceSnapshot } from "../core/managed-instance.js";
@@ -23,10 +24,12 @@ import type { AttachmentDto } from "../core/instance-attachments.js";
 import { MAX_TEXT_CHARS } from "../core/instance-dto.js";
 import { renderWorkAlu } from "./alu-mascot.js";
 import { knownCompactionFeedback } from "./compaction-feedback.js";
+import { thinkingSummary } from "./persistent.js";
 import type { RunActivityState } from "./run-activity.js";
 import { markdownTheme, paint } from "./theme.js";
+import { isWorkMessage, workMessageTitle } from "./work-messages.js";
 
-type EntryKind = "user" | "assistant" | "thinking" | "tool" | "system" | "status" | "warning" | "error";
+type EntryKind = "user" | "work" | "assistant" | "thinking" | "tool" | "system" | "status" | "warning" | "error";
 type ToolState = "running" | "done" | "failed";
 
 interface ConversationEntry {
@@ -34,10 +37,12 @@ interface ConversationEntry {
   kind: EntryKind;
   text: string;
   complete: boolean;
+  workMessage?: HistoryEntryDto["workMessage"];
   diffText?: string;
   toolCallId?: string;
   toolName?: string;
   toolState?: ToolState;
+  deliveryUnconfirmed?: boolean;
   toolSummary?: string;
   toolErrorSummary?: string;
   toolArgs?: string;
@@ -183,8 +188,11 @@ export class DockConversation implements Component {
       }
 
       case "message.completed": {
-        const role = stringData(event, "role");
-        if (role !== "assistant") break;
+        if (event.data.role === "system" && event.data.workMessage) {
+          this.add("work", contentText(event.data.content, "text") ?? "").workMessage = event.data.workMessage;
+          break;
+        }
+        if (event.data.role !== "assistant") break;
         const text = contentText(event.data.content, "text");
         const thinking = contentText(event.data.content, "thinking");
         let changed = false;
@@ -280,6 +288,7 @@ export class DockConversation implements Component {
         tool.nestedCalls = event.data.nestedCalls ?? tool.nestedCalls;
         tool.omitted = [...new Set([...tool.omitted, ...(event.data.omittedFields ?? [])])];
         const isError = event.data.isError === true;
+        tool.entry.deliveryUnconfirmed = event.data.workResult === "unconfirmed";
         tool.entry.complete = true;
         this.updateTool(tool, isError ? "failed" : "done");
         this.tools.delete(callId);
@@ -333,15 +342,13 @@ export class DockConversation implements Component {
       }
 
       case "model.changed": {
-        const provider = stringData(event, "provider") ?? "unknown";
-        const id = stringData(event, "id") ?? "unknown";
-        const thinking = stringData(event, "thinkingLevel");
-        this.add("system", `Model changed to ${provider}/${id}${thinking ? ` · thinking ${thinking}` : ""}.`);
+        const { provider, id } = event.data;
+        this.add("system", `Model changed to ${provider}/${id} · ${thinkingSummary(event.data)}.`);
         break;
       }
 
       case "thinking.changed":
-        this.add("system", `Thinking level: ${stringData(event, "thinkingLevel") ?? "unknown"}.`);
+        this.add("system", `Thinking preference: ${stringData(event, "thinkingLevel") ?? "unknown"}.`);
         break;
 
       case "run.retry_started":
@@ -542,7 +549,7 @@ export class DockConversation implements Component {
     const lines: string[] = [];
     for (const entry of this.entries) {
       if (this.hideThinking && entry.kind === "thinking") continue;
-      const fullWidthSurface = entry.kind === "user" || entry.toolCallId !== undefined || entry.summaryKind === "compaction";
+      const fullWidthSurface = entry.kind === "user" || entry.kind === "work" || entry.toolCallId !== undefined || entry.summaryKind === "compaction";
       const entryWidth = fullWidthSurface ? width : contentWidth;
       const entryIndent = fullWidthSurface ? "" : indent;
       const rendered = this.renderEntry(entry, entryWidth);
@@ -610,6 +617,8 @@ export class DockConversation implements Component {
       lines = renderToolSurface(content, width, entry.toolState);
     } else if (entry.summaryKind === "compaction") {
       lines = renderCompactionSummary(entry.text, width, expanded);
+    } else if (entry.kind === "work") {
+      lines = renderWorkMessage(entry, width);
     } else if (entry.kind === "user") {
       lines = entry.text.length > 0 ? renderUserSurface(entry.text, width, this.outputPadding) : [];
     } else if (entry.kind === "assistant" || entry.kind === "thinking") {
@@ -666,14 +675,17 @@ export class DockConversation implements Component {
         const metadataText = source.kind === "model_change"
           ? `Model changed to ${source.provider ?? "unknown"}/${source.modelId ?? "unknown"}`
           : source.kind === "thinking_level_change"
-            ? `Thinking level changed to ${source.thinkingLevel ?? "unknown"}`
+            ? `Thinking preference changed to ${source.thinkingLevel ?? "unknown"}`
             : source.kind === "session_info" && source.name
               ? `Session named ${source.name}`
               : runtimeRecordText(source, records);
         if (metadataText) addProjected(source, "system", metadataText);
         continue;
       }
-      if (source.kind === "message" && source.source === "user") {
+      if (isWorkMessage(source)) {
+        // Older sessions have only the type and the original text. Never infer a sender from that text.
+        addProjected(source, "work", text ?? "").workMessage = source.workMessage;
+      } else if (source.kind === "message" && source.source === "user") {
         const projected = userMessageText(text ?? "", source.content.filter((block) => block.type === "image"), source.attachments ?? []);
         if (projected.length > 0) addProjected(source, "user", projected);
       } else if (source.kind === "message" && source.source === "assistant") {
@@ -719,6 +731,7 @@ export class DockConversation implements Component {
           tool.presentation = block.presentation?.kind === toolBaseName(block.toolName) ? block.presentation : undefined;
           tool.nestedCalls = block.nestedCalls;
           tool.omitted = [...new Set([...tool.omitted, ...(block.omittedFields ?? [])])];
+          tool.entry.deliveryUnconfirmed = workResultFromDetails(source.metadata, block.isError) === "unconfirmed";
           projectToolState(tool, block.isError ? "failed" : "done");
           projectedTools.delete(block.toolCallId);
         }
@@ -819,7 +832,7 @@ export class DockConversation implements Component {
 }
 
 function toolEntryText(tool: ToolProjection, state: ToolState): string {
-  const parts = [`${tool.name} ${state}`];
+  const parts = [`${tool.name} ${tool.entry.deliveryUnconfirmed ? "delivery unconfirmed" : state}`];
   if (tool.args) parts.push(`args\n${tool.args}`);
   if (tool.omitted.length > 0) parts.push(`omitted: ${tool.omitted.join(", ")}`);
   if (tool.nestedCalls) parts.push(`calls\n${nestedCallLines(tool.nestedCalls, true).map((line) => line.text).join("\n")}`);
@@ -898,15 +911,23 @@ export class DockWorkMetadata implements Component {
     const modelId = safeTerminalLine(snapshot.executor.model?.id ?? "no model");
     const model = provider.length > 0 ? `${provider}/${modelId}` : modelId;
     const thinking = safeTerminalLine(snapshot.executor.thinkingLevel ?? "off");
-    const right = boundedWidth <= 60
-      ? `${paint.primary(modelId)}${paint.faint(" · ")}${paint.thinking(thinking)}`
-      : `${paint.primary(model)}${paint.faint(" · ")}${paint.thinking(`think ${thinking}`)}`;
+    const mode = snapshot.executor.persistent;
+    const compact = boundedWidth <= 60;
+    const modelLabel = paint.primary(compact ? modelId : model);
+    const label = mode?.enabled && mode.overridesThinking
+      ? snapshot.executor.kind === "pi-sdk" ? "compact" : "regular"
+      : compact ? "" : "think";
+    const effort = paint.thinking(label ? `${label} ${thinking}` : thinking);
+    const separator = paint.faint(" · ");
+    const modeAndLevel = mode?.enabled ? [paint.bold(paint.accent("Persistent")), effort].join(separator) : undefined;
+    const right = modeAndLevel ? [modeAndLevel, modelLabel].join(separator) : [modelLabel, effort].join(separator);
     return [fitOpposedLine(
       boundedWidth,
       paint.bold(paint.primary(name)),
       cwd,
       right,
       branch,
+      modeAndLevel,
     )];
   }
 }
@@ -938,6 +959,20 @@ export class DockStatusLine implements Component {
   }
 }
 
+function renderWorkMessage({ workMessage, text }: ConversationEntry, width: number): string[] {
+  const title = `Agent · ${safeTerminalLine(workMessageTitle(workMessage))}`;
+  const accent = workMessage?.kind === "stopped" ? paint.warning : paint.accent;
+  const bodyWidth = Math.max(1, width - 4);
+  const lines = [
+    ...wrapPlainText(title, bodyWidth).map(line => accent(paint.bold(line))),
+    ...text.split("\n").flatMap(line => wrapTextWithAnsi(expandHorizontalTabs(line || " "), bodyWidth)),
+  ];
+  if (workMessage?.preview) {
+    lines.push(...wrapPlainText("Preview · /work-messages opens the full message", bodyWidth).map(paint.muted));
+  }
+  return lines.map((line, index) => truncateToWidth(` ${accent(index ? "│" : "◆")} ${line}`, width));
+}
+
 function renderUserSurface(text: string, width: number, outputPadding: number): readonly string[] {
   const boundedWidth = Math.max(1, width);
   if (boundedWidth <= outputPadding * 2) return wrapPlainText(text, boundedWidth).map(paint.userSurface);
@@ -966,7 +1001,7 @@ function runtimeRecordText(source: HistoryEntryDto, records: ReadonlyMap<string,
 
 /** How a model-context edit names the record it changed. */
 export function contextEditTarget(target: HistoryEntryDto | undefined): string {
-  if (target?.kind === "custom_message") return "an extension message";
+  if (target?.kind === "custom_message") return target.customType === "dock-work-message" ? "a Work message" : "an extension message";
   if (target?.kind !== "message") return "an earlier record";
   if (target.source === "assistant") {
     return target.error !== undefined || target.stopReason === "error" ? "a failed reply" : target.stopReason === "aborted" ? "a stopped reply" : "a reply";
@@ -994,8 +1029,9 @@ function renderCompactionSummary(text: string, width: number, expanded: boolean)
 
 function renderToolHeader(entry: ConversationEntry, width: number): string {
   const state = entry.toolState ?? (entry.complete ? "done" : "running");
-  const icon = state === "failed" ? "×" : state === "done" ? "✓" : "◆";
-  const segments = [toolStatePainter(state)(`${icon} ${entry.toolName ?? "tool"}`)];
+  const icon = state === "failed" ? "×" : entry.deliveryUnconfirmed ? "?" : state === "done" ? "✓" : "◆";
+  const name = `${icon} ${entry.toolName ?? "tool"}`;
+  const segments = [entry.deliveryUnconfirmed ? paint.warning(`${name} · delivery unconfirmed`) : toolStatePainter(state)(name)];
   if (entry.toolSummary) segments.push(paint.primary(entry.toolSummary));
   if (entry.toolErrorSummary) segments.push(paint.error(entry.toolErrorSummary));
   return truncateToWidth(segments.join(paint.faint(" · ")), Math.max(1, width - 2));
@@ -1078,7 +1114,9 @@ function nestedCallLines(nested: NestedToolCallsDto, expanded: boolean): NestedC
     let args = call.argumentsJson ?? "(arguments too large to keep)";
     if (!expanded && args.length > COLLAPSED_NESTED_CALL_ARGS) args = `${args.slice(0, COLLAPSED_NESTED_CALL_ARGS - 1)}…`;
     const duration = call.durationMs === undefined ? "" : call.durationMs < 1_000 ? `${call.durationMs}ms` : `${(call.durationMs / 1_000).toFixed(1)}s`;
-    const [icon, tone, status] = call.status === "ok" ? ["✓", "success", ""] as const
+    // A successful call to dock_send is not a delivery receipt.
+    const [icon, tone, status] = call.status === "ok" && call.toolName === "dock_send" ? ["·", "muted", ""] as const
+      : call.status === "ok" ? ["✓", "success", ""] as const
       : call.status === "error" ? ["×", "error", ""] as const
         : call.status === "running" ? ["…", "running", ""] as const
           : ["⊘", "muted", "not finished"] as const;
@@ -1301,21 +1339,27 @@ function toolStatePainter(state: ToolState | undefined): (text: string) => strin
   return paint.running;
 }
 
-function fitOpposedLine(width: number, name: string, cwd: string, right: string, branch?: string): string {
+function fitOpposedLine(width: number, name: string, cwd: string, right: string, branch?: string, modeAndLevel?: string): string {
   const boundedWidth = Math.max(1, width);
   if (boundedWidth <= 4) return truncateToWidth(name, boundedWidth);
   const innerWidth = boundedWidth - 2;
   const gap = 3;
-  const rightWidth = Math.min(visibleWidth(right), Math.max(10, Math.floor(innerWidth * 0.48)));
-  const leftWidth = Math.max(1, innerWidth - gap - rightWidth);
   const separator = paint.faint(" · ");
+  const rightWidth = Math.max(10, Math.floor(innerWidth * 0.48));
+  // At phone-sized SSH widths, keep "Persistent · compact high" together.
+  // Give space back to the Work name instead of showing a fragment of the model.
+  const fittedRight = modeAndLevel && visibleWidth(modeAndLevel + separator) > rightWidth
+    ? truncateToWidth(modeAndLevel, Math.max(1, innerWidth - gap - 4))
+    : truncateToWidth(right, rightWidth);
+  const leftWidth = Math.max(1, innerWidth - gap - visibleWidth(fittedRight));
   const leftContentWidth = Math.max(1, leftWidth - visibleWidth(separator));
   const minimumNameWidth = Math.min(12, Math.max(4, Math.floor(leftContentWidth * 0.4)));
   const workspaceWidth = visibleWidth(cwd) + (branch === undefined ? 0 : visibleWidth(branch) + 3);
   const cwdWidth = Math.min(workspaceWidth, Math.max(1, leftContentWidth - minimumNameWidth));
   const nameWidth = Math.max(1, leftContentWidth - cwdWidth);
-  const fittedLeft = `${truncateToWidth(name, nameWidth)}${separator}${fitWorkspaceContext(cwd, branch, cwdWidth)}`;
-  const fittedRight = truncateToWidth(right, rightWidth);
+  const fittedLeft = cwdWidth <= 3 && workspaceWidth > cwdWidth
+    ? truncateToWidth(name, leftWidth)
+    : `${truncateToWidth(name, nameWidth)}${separator}${fitWorkspaceContext(cwd, branch, cwdWidth)}`;
   const spacing = Math.max(1, innerWidth - visibleWidth(fittedLeft) - visibleWidth(fittedRight));
   return truncateToWidth(` ${fittedLeft}${" ".repeat(spacing)}${fittedRight}`, boundedWidth);
 }

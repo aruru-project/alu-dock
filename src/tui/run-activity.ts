@@ -21,10 +21,15 @@ export interface RunActivityState {
 const READY: RunActivityState = { phase: "idle", label: "ready" };
 
 export function activityFromSnapshot(snapshot: InstanceSnapshot): RunActivityState {
+  if (snapshot.lifecycle === "stopping") return { phase: "aborting", label: "stopping" };
   if (snapshot.lifecycle === "stopped") return { phase: "disconnected", label: "stopped" };
   if (snapshot.lifecycle === "host_lost") return { phase: "disconnected", label: "agent lost" };
   if (snapshot.lifecycle === "runtime_error") return { phase: "error", label: "agent crashed" };
   if (snapshot.compacting) return { phase: "compaction", label: "compacting context" };
+  const mode = snapshot.executor.persistent;
+  if (mode?.enabled && mode.waitingUntil) {
+    return { phase: "idle", label: `waiting until ${mode.waitingUntil.slice(11, 19)} UTC` };
+  }
   if (snapshot.execution === "running") return { phase: "waiting", label: "waiting for model" };
   if (snapshot.execution === "failed") return { phase: "error", label: "run failed" };
   return READY;
@@ -49,6 +54,9 @@ export function activityFromReplay(
 ): RunActivityState {
   let activity = activityFromSnapshot(snapshot);
   if (snapshot.lifecycle !== "active" || snapshot.execution !== "running") return activity;
+  // A sleeping Work still has the assistant's toolUse and sleep call in its active transcript.
+  // Those older frames describe how it got here, not a new request to the model.
+  if (snapshot.executor.persistent?.enabled && snapshot.executor.persistent.waitingUntil) return activity;
   for (const event of events) {
     if (event.runtimeGeneration !== snapshot.runtimeGeneration) continue;
     activity = reduceRunActivity(activity, event, snapshot);
@@ -99,6 +107,13 @@ export function reduceRunActivity(
         : { phase: "responding", label: "responding" };
 
     case "message.submitted":
+      return current;
+
+    case "model.changed":
+    case "persistent.changed":
+      if (current.phase === "idle" || (snapshot.executor.persistent?.waitingUntil && !hasOperationBoundary(current))) {
+        return activityFromSnapshot(snapshot);
+      }
       return current;
 
     case "message.completed":

@@ -16,6 +16,7 @@ import type {
   SystemPromptBlock,
   SystemPromptChange,
   ToolCallPreview,
+  WorkMessage,
 } from './types'
 
 type ToolItem = Extract<ConversationProcessItem, { kind: 'tool' }>
@@ -32,7 +33,7 @@ interface RecordGroup {
   records: ConversationRecord[]
 }
 
-/** A message between a Work and its parent or child Work; its first line says whose it is (card #666). */
+/** The extension type also identifies messages saved before WorkMessage was available. */
 const WORK_MESSAGE_TYPE = 'dock-work-message'
 const COMMAND_PREVIEW_CHARS = 320
 const CONTENT_PREVIEW_CHARS = 280
@@ -119,7 +120,9 @@ function nestedCallRow(call: NestedToolCall, maximumArgs: number) {
   const json = call.argumentsJson ?? NESTED_CALL_ARGS_LEFT_OUT
   const args = json.length > maximumArgs ? `${json.slice(0, maximumArgs - 1)}…` : json
   const duration = call.durationMs === undefined ? '' : call.durationMs < 1_000 ? `${call.durationMs}ms` : `${(call.durationMs / 1_000).toFixed(1)}s`
-  return { status: call.status, ...NESTED_CALL_STATUS[call.status], name: call.toolName, args, duration }
+  // The nested call returning doesn't confirm delivery. Only the outer result carries the receipt.
+  const status = call.toolName === 'dock_send' && call.status === 'ok' ? { icon: '·', label: '已返回' } : NESTED_CALL_STATUS[call.status]
+  return { status: call.status, ...status, name: call.toolName, args, duration }
 }
 
 /** Once the calling tool has ended, a call still shown as running will never finish. */
@@ -298,10 +301,13 @@ export function createLiveConversationProjector(
   // run.settled and the next run.started, items stand on their own.
   let turn: ConversationTurnItem | undefined
   let turnHasItems = false
+  let batchDelivery: 'delivered' | 'unconfirmed' | undefined
+  let canWake = false
 
   function openTurn(id: string, startedAt: string | undefined, continuation: boolean) {
     turn = observe<ConversationTurnItem>({ id, kind: 'turn', turnId: id, status: 'running', ...(startedAt ? { startedAt } : {}), ...(continuation ? { continuation: true } : {}) })
     turnHasItems = false
+    batchDelivery = undefined
     items.push(turn)
   }
   /** A running segment seen without run.started turns out to be a new run after all. */
@@ -313,7 +319,7 @@ export function createLiveConversationProjector(
   }
   function settleTurn(status: ConversationTurnStatus, endedAt?: string, error?: string) {
     if (!turn) return
-    turn.status = status
+    turn.status = status === 'completed' && batchDelivery === 'unconfirmed' ? 'unconfirmed' : status
     if (endedAt) turn.endedAt = endedAt
     if (error) turn.error = error
     turn = undefined
@@ -325,7 +331,8 @@ export function createLiveConversationProjector(
   const firstRunBoundary = (bootstrap.activeEvents ?? []).find((event) => event.eventType === 'run.started' || event.eventType === 'run.settled')
   function openContinuation(allowOpener = true) {
     const groups = groupRecords(bootstrap.records ?? [])
-    const pending = historyTurnOpeners(groups).pending
+    const { pending, wakePossible } = historyTurnOpeners(groups)
+    canWake = wakePossible
     // A checkpoint can already contain the wake message, but not its reply. The
     // running facts/replay confirm a run; the message alone never creates one.
     const opener = allowOpener && pending !== undefined ? groups[pending] : undefined
@@ -393,6 +400,12 @@ export function createLiveConversationProjector(
         const blocks = Array.isArray(data.content) ? (data.content as ContentBlock[]) : []
         const text = blockText(blocks, 'text')
         const thinking = blockText(blocks, 'thinking')
+        if (data.role === 'system' && data.workMessage) {
+          if (turn?.continuation && !turnHasItems && canWake) adoptTurn(event.sequence, event.occurredAt)
+          const id = `live-${messageId}`
+          items.push(projectWorkMessage(id, [{ id: `${id}-text`, kind: 'assistant', groupId: id, text, time: time() }], data.workMessage as WorkMessage))
+          break
+        }
         if (data.role === 'user') {
           const existing = messageItems.get(messageId)
           const user = projectUserMessage(blocks, attachmentArray(data.attachments), `live-${messageId}`, time())
@@ -426,6 +439,7 @@ export function createLiveConversationProjector(
           break
         }
 
+        batchDelivery = undefined
         const groupId = `live-message:${messageId}`
         const textItem = messageItems.get(`${messageId}:text`)
         if (textItem?.kind === 'assistant') {
@@ -490,8 +504,9 @@ export function createLiveConversationProjector(
           tool.outputText = safeShowImageOutput(Boolean(data.isError), publishedFile)
         }
         if (event.eventType === 'tool.completed') {
-          tool.item.status = data.isError ? 'error' : 'done'
-          tool.item.summary = data.isError ? '工具调用失败' : '工具调用完成'
+          const receipt = data.workResult
+          if (receipt === 'delivered' || (receipt === 'unconfirmed' && !batchDelivery)) batchDelivery = receipt
+          finishTool(tool.item, data.isError === true, receipt === 'unconfirmed')
         }
         renderToolDetail(tool)
         break
@@ -694,9 +709,7 @@ function historyTurns(groups: RecordGroup[]): Map<number, HistoryTurn> {
     const endedAt = lastWhere(records, (record) => record !== start && Boolean(record.timestamp))?.timestamp
     const status: ConversationTurnStatus = lastAssistant?.error || lastAssistant?.stopReason === 'error' ? 'failed'
       : lastAssistant?.stopReason === 'aborted' ? 'aborted'
-      // A child Work's turn ends right after it sends its parent the final result (card #666).
-      : position === openers.length - 1 && (!lastAssistant || lastAssistant.stopReason === 'toolUse') && !endsWithFinalResult(records) ? 'interrupted'
-      : 'completed'
+      : finalDelivery(records) ?? (position === openers.length - 1 && (!lastAssistant || lastAssistant.stopReason === 'toolUse') ? 'interrupted' : 'completed')
     const turnId = `turn:${start.recordId}`
     const item: ConversationTurnItem = {
       id: turnId, kind: 'turn', turnId, status,
@@ -710,13 +723,14 @@ function historyTurns(groups: RecordGroup[]): Map<number, HistoryTurn> {
   return turns
 }
 
-/** Candidate wake messages have the same rule regardless of extension/customType.
- * Keep an unanswered tail candidate separate so a live continuation can adopt it. */
-function historyTurnOpeners(groups: RecordGroup[]): { openers: number[]; pending?: number } {
+/** Keep an unanswered tail candidate separate so a live continuation can adopt it. */
+function historyTurnOpeners(groups: RecordGroup[]) {
   const candidates: number[] = []
   let lastMessage: ConversationRecord | undefined
   let lastAssistant: ConversationRecord | undefined
   let finalResult = false
+  // A Work can start with a delegated task, or be woken after its final report.
+  const readyForWake = () => !lastMessage || finalResult || (lastMessage.source === 'assistant' && lastMessage.stopReason !== 'toolUse')
   groups.forEach((group, index) => {
     const first = group.records[0]!
     if (isUserMessageGroup(group)) {
@@ -727,15 +741,17 @@ function historyTurnOpeners(groups: RecordGroup[]): { openers: number[]; pending
       }
     } else if (first.visibility === 'conversation' && (first.kind === 'message' || first.kind === 'custom_message')
       && first.source !== 'assistant' && first.source !== 'tool'
-      && lastMessage?.source === 'assistant' && lastMessage.stopReason !== 'toolUse') {
+      && readyForWake()) {
       candidates.push(index)
+      lastAssistant = undefined
+      finalResult = false
     }
     for (const record of group.records) {
       if (record.visibility !== 'conversation' || (record.kind !== 'message' && record.kind !== 'custom_message')) continue
       lastMessage = record
       if (record.kind === 'message' && record.source === 'assistant') { lastAssistant = record; finalResult = false }
     }
-    if (endsWithFinalResult(group.records)) finalResult = true
+    if (finalDelivery(group.records)) finalResult = true
   })
   const openers: number[] = []
   let pending: number | undefined
@@ -745,14 +761,31 @@ function historyTurnOpeners(groups: RecordGroup[]): { openers: number[]; pending
     if (isUserMessageGroup(groups[opener]!) || answered) openers.push(opener)
     else if (position === candidates.length - 1) pending = opener
   })
-  return { openers, pending }
+  return { openers, pending, wakePossible: readyForWake() }
 }
 
-/** The turn's last record is a child Work's final result reaching its parent, which ends the turn by design. */
-function endsWithFinalResult(records: ConversationRecord[]): boolean {
-  const last = records.at(-1)
-  const facts = last?.source === 'tool' && !last.isError && isRecord(last.metadata) ? last.metadata : undefined
-  return facts?.type === 'work_message' && facts.to === 'parent' && facts.done === true
+function deliveryOf(record: ConversationRecord) {
+  if (record.source !== 'tool' || !isRecord(record.metadata)) return
+  const facts = record.metadata
+  if (facts.workResultDelivered === true) return 'completed'
+  if (facts.workResultUnconfirmed === true) return 'unconfirmed'
+  if (record.isError || facts.type !== 'work_message' || facts.to !== 'parent') return
+  if (facts.done === true) return 'completed'
+  if (facts.unconfirmed === true && facts.done !== false) return 'unconfirmed'
+}
+
+/** A confirmed result anywhere in the final batch counts, regardless of sibling
+ * order. A lost acknowledgement is neither delivery nor an interrupted turn. */
+function finalDelivery(records: ConversationRecord[]): 'completed' | 'unconfirmed' | undefined {
+  let pending = false
+  for (let i = records.length - 1; i >= 0; i--) {
+    const record = records[i]!
+    if (record.source === 'assistant') break
+    const delivery = deliveryOf(record)
+    if (delivery === 'completed') return delivery
+    if (delivery === 'unconfirmed') pending = true
+  }
+  return pending ? 'unconfirmed' : undefined
 }
 
 function lastWhere<T>(values: T[], predicate: (value: T) => boolean): T | undefined {
@@ -813,7 +846,9 @@ function projectGroup(group: RecordGroup, output: ConversationItem[], byEntryId:
     return
   }
   if (first.kind === 'custom_message') {
-    output.push(first.customType === WORK_MESSAGE_TYPE ? projectWorkMessage(group, first) : projectPanel(group, '扩展消息', 'alu-record-extension', false))
+    output.push(first.customType === WORK_MESSAGE_TYPE
+      ? projectWorkMessage(group.key, projectRecordContent(group), first.workMessage, first)
+      : projectPanel(group, '扩展消息', 'alu-record-extension', false))
     return
   }
 
@@ -909,20 +944,30 @@ function contextEditTarget(target?: ConversationRecord) {
   return target.source === 'tool' ? '一条工具结果' : target.source === 'user' ? '你的一条消息' : '一条较早的记录'
 }
 
-/** A card for a message from another Work: its first line, which names that Work, is the title. It stays in
- * view when its turn is collapsed, since it is what the other Work said, not this Work's process. */
-function projectWorkMessage(group: RecordGroup, record: ConversationRecord): Extract<ConversationItem, { kind: 'record' }> {
-  const parts = projectRecordContent(group)
-  const head = parts.find((part) => part.kind === 'assistant')
+/** Both live and saved messages retain the compatibility heading in their text.
+ * Use it only for a legacy Work card, never to identify who sent a message. */
+function projectWorkMessage(id: string, parts: ConversationProcessItem[], message?: WorkMessage, record?: ConversationRecord): Extract<ConversationItem, { kind: 'record' }> {
+  const head = parts.find(part => part.kind === 'assistant')
   let title = '来自另一个 Work 的消息'
-  if (head?.kind === 'assistant') {
+  if (head) {
     const end = head.text.indexOf('\n')
-    title = (end < 0 ? head.text : head.text.slice(0, end)).replace(/^\[(.*)\]$/u, '$1')
+    if (!message) title = (end < 0 ? head.text : head.text.slice(0, end)).replace(/^\[(.*)\]$/u, '$1')
     head.text = end < 0 ? '' : head.text.slice(end + 1)
   }
-  const facts = isRecord(record.metadata) ? record.metadata : {}
-  const state = facts.stopped === true ? ' is-stopped' : facts.done === true ? ' is-done' : ''
-  return { id: group.key, kind: 'record', title, panelClass: `alu-record-work-message${state}`, folded: false, keep: true, parts: parts.filter((part) => part !== head || head.text) }
+  if (message) {
+    const source = { parent: '父 Work', child: '子 Work', peer: '其他 Work' }[message.from.relation] ?? 'Work'
+    const kind = { task: '任务', message: '消息', progress: '进展', result: '最终结果', stopped: '异常停止' }[message.kind] ?? '消息'
+    title = `来自${source}「${message.from.name}」 · ${kind}${message.stillOwed ? '，你后来发的消息它还没回' : ''}`
+  }
+  const legacy = isRecord(record?.metadata) ? record.metadata : {}
+  const stopped = message ? message.kind === 'stopped' : legacy.stopped === true
+  const done = message ? message.kind === 'result' : legacy.done === true
+  const state = stopped ? ' is-stopped' : done ? ' is-done' : ''
+  return {
+    id, kind: 'record', title, panelClass: `alu-record-work-message${state}`, folded: false, keep: true,
+    sender: message?.from, entryId: record?.entryId, preview: record ? record.contentComplete === false : message?.preview,
+    parts: parts.filter(part => part !== head || head.text),
+  }
 }
 
 function projectPanel(group: RecordGroup, title: string, panelClass: string, folded: boolean): Extract<ConversationItem, { kind: 'record' }> {
@@ -934,19 +979,19 @@ function projectRecordContent(group: RecordGroup) {
   const tools = new Map<string, ToolProjection>()
   const images = new Map<string, ImageItem>()
   for (const record of group.records) {
-    record.content.forEach((block, index) => appendBlock(block, `${record.recordId}-${index}`, group.key, parts, tools, images, record.entryId))
+    record.content.forEach((block, index) => appendBlock(block, `${record.recordId}-${index}`, group.key, parts, tools, images, record))
     if (record.error) parts.push({ id: `${record.recordId}-error`, kind: 'notice', groupId: group.key, tone: 'error', text: record.error })
   }
   return parts
 }
 
-function appendBlock(block: ContentBlock, id: string, groupId: string, output: ConversationProcessItem[], tools: Map<string, ToolProjection>, images: Map<string, ImageItem>, historyEntryId?: string) {
+function appendBlock(block: ContentBlock, id: string, groupId: string, output: ConversationProcessItem[], tools: Map<string, ToolProjection>, images: Map<string, ImageItem>, record: ConversationRecord) {
   if (block.type === 'text') {
     output.push({ id, kind: 'assistant', groupId, text: block.text, time: '' })
   } else if (block.type === 'thinking') {
     output.push({ id, kind: 'thinking', groupId, title: '思考过程', text: block.text })
   } else if (block.type === 'image') {
-    ensureContentImage(block, id, groupId, output, images, historyEntryId)
+    ensureContentImage(block, id, groupId, output, images, record.entryId)
   } else if (block.type === 'tool_call') {
     const tool = ensureTool(tools, output, block.toolCallId, block.toolName, groupId, id)
     tool.item.preview = standardToolCallPreview(block.toolName, block.args)
@@ -956,8 +1001,7 @@ function appendBlock(block: ContentBlock, id: string, groupId: string, output: C
   } else if (block.type === 'tool_result') {
     const tool = ensureTool(tools, output, block.toolCallId, block.toolName, groupId, id)
     tool.item.name = block.toolName || tool.item.name
-    tool.item.status = block.isError ? 'error' : 'done'
-    tool.item.summary = block.isError ? '工具调用失败' : '工具调用完成'
+    finishTool(tool.item, block.isError, deliveryOf(record) === 'unconfirmed')
     const publishedFile = publishedFileFrom(block.publishedFile)
     tool.outputText = block.toolName === 'show_image' ? safeShowImageOutput(block.isError, publishedFile) : block.text
     const nestedCalls = nestedCallsFrom(block.nestedCalls)
@@ -1014,8 +1058,7 @@ function applyLiveContentBlock(
     if (block.toolName !== 'show_image') tool.args = block.args
   } else {
     tool.item.name = block.toolName || tool.item.name
-    tool.item.status = block.isError ? 'error' : 'done'
-    tool.item.summary = block.isError ? '工具调用失败' : '工具调用完成'
+    finishTool(tool.item, block.isError, tool.item.status === 'unconfirmed')
     const publishedFile = publishedFileFrom(block.publishedFile)
     tool.outputText = block.toolName === 'show_image' ? safeShowImageOutput(block.isError, publishedFile) : block.text
     const nestedCalls = nestedCallsFrom(block.nestedCalls)
@@ -1024,6 +1067,11 @@ function applyLiveContentBlock(
   }
   addOmitted(tool, block.omittedFields)
   renderToolDetail(tool)
+}
+
+function finishTool(item: ToolItem, failed: boolean, unconfirmed: boolean) {
+  item.status = failed ? 'error' : unconfirmed ? 'unconfirmed' : 'done'
+  item.summary = unconfirmed ? (failed ? '工具调用失败 · 结果送达未确认' : '结果送达未确认') : failed ? '工具调用失败' : '工具调用完成'
 }
 
 function ensureTool(

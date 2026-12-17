@@ -21,6 +21,7 @@ export async function createDockSystem(port: SystemPort, input: DockCreateInput,
   const starting: JsonObject = {
     ...(input.model === undefined ? {} : { model: { provider: input.model.provider, id: input.model.id } }),
     ...(input.thinkingLevel === undefined ? {} : { thinkingLevel: input.thinkingLevel }),
+    ...(input.persistent ? { persistent: true } : {}),
   };
   const modelConfig = Object.keys(starting).length === 0 ? undefined : starting;
   // Explicitly ordinary for an older target Host that still has directory assistant defaults.

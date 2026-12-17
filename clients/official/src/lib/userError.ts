@@ -5,6 +5,7 @@ const SAFE_ERROR_CODES = new Set([
   'attachment_upload_cancelled', 'attachment_picker_failed', 'attachment_limit_exceeded',
   'attachment_source_unavailable', 'invalid_attachment_source', 'invalid_attachment_name',
   'connection_failed', 'registry_conflict', 'profile_conflict',
+  'host_changed', 'persistent_command_unavailable',
   'host_not_found', 'host_already_saved', 'local_storage_unavailable', 'host_lifecycle_unavailable',
   'resource_unavailable', 'system_default_unavailable', 'model_catalog_unavailable', 'model_visibility_write_failed', 'child_models_write_failed', 'file_unavailable', 'deliverable_connection_failed', 'deliverable_list_failed', 'deliverable_verification_failed',
   'deliverable_write_failed', 'deliverable_commit_failed', 'deliverable_cleanup_failed', 'deliverable_picker_failed',
@@ -52,6 +53,7 @@ export function userErrorMessage(cause: unknown, fallback = '操作没有完成�
     if (code === 'client_error') return '客户端无法完成数据处理。请刷新当前内容后重试。'
     if (code === 'effect_unknown' || ('outcomeUnknown' in cause && cause.outcomeUnknown === true)) return '连接中断，没收到结果。请稍后再试。'
     if (code === 'query_timeout') return '这次读取超时，Work 没有因此停止。请稍后重试。'
+    if (code === 'stale_runtime_generation') return '这个工作已重新启动或切换了会话。请确认当前会话后重试。'
     if (code === 'instance_host_lost') return '这个 Work 的运行连接已经中断。请从工作列表继续，或刷新状态。'
     if (code === 'project_trust_required') return '这项操作需要你确认是否信任项目目录。请从原入口重试，并在信任提示里选择或取消。'
     if (code === 'interaction_expired' || code === 'interaction_not_found') return '这个问题已经在其他窗口回答，或已经结束，不需要再处理。'
@@ -63,6 +65,7 @@ export function userErrorMessage(cause: unknown, fallback = '操作没有完成�
     if (code === 'workspace_too_large') return '这个目录里的项目太多，无法列出。请输入更具体的路径。'
     if (code === 'workspace_unavailable') return '无法打开这个目录。请检查路径后重试。'
     if (code === 'model_not_found') return '这个模型现在在这台机器上不可用。请换一个模型，或检查它的登录状态后重试。'
+    if (code === 'persistent_unsupported') return '当前模型不支持持续模式。请改选支持的模型，或关闭持续模式再试。'
     // The personal assistant (card #295) on Main.
     if (code === 'assistant_busy') return '助手正在处理别的查询，请稍后再试。'
     if (code === 'assistant_unavailable') return '助手服务现在没有运行，这一步没有完成。请稍后重试。'

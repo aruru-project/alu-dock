@@ -45,7 +45,7 @@ export interface DockToolOutput {
 
 /** Every Dock tool a top-level Work can have. */
 export type TopLevelDockToolName =
-  | "dock_spawn" | "dock_wait" | "dock_models" | "dock_speed" | "dock_interrupt" | "dock_stop" | "dock_list" | "dock_machines"
+  | "dock_spawn" | "dock_wait" | "dock_models" | "dock_persistent" | "dock_speed" | "dock_interrupt" | "dock_stop" | "dock_list" | "dock_machines"
   | "dock_inspect" | "dock_watch" | "dock_cancel_watch" | "dock_deliver_file" | "dock_system" | "dock_create" | "dock_send";
 
 export interface DockToolDefinition<Name extends string = string> {
@@ -128,12 +128,14 @@ const SYSTEM_SCHEMA = {
 const CREATE_SCHEMA = {
   type: "object",
   properties: {
+    task: { type: "string", minLength: 1, maxLength: MAX_DOCK_TOOL_MESSAGE_CHARS, description: "Initial assignment from your Work. Omit to create an idle Work. If delivery is unconfirmed, inspect it before resending." },
     cwd: { type: "string", minLength: 1, maxLength: MAX_DOCK_TOOL_CWD_CHARS },
     systemId: { type: "string", minLength: 1, maxLength: 128, description: "A candidate's id read with dock_system. Omit to use the directory default, then the target Machine setting, then Pi." },
     saveDefault: { type: "boolean" },
     createDirectory: { type: "boolean" },
     name: { type: "string", minLength: 1, maxLength: MAX_DOCK_TOOL_NAME_CHARS },
     machine: MACHINE_NAME_SCHEMA,
+    persistent: { type: "boolean", description: "Enable persistent mode only when the user explicitly asks. Off by default, even with copied context. Creation fails if the chosen model does not support it." },
     model: {
       type: "object",
       properties: {
@@ -175,9 +177,10 @@ const SPAWN_SCHEMA = {
     cwd: { type: "string", minLength: 1, maxLength: MAX_DOCK_TOOL_CWD_CHARS },
     createDirectory: { type: "boolean", description: "Set true when the task calls for a directory that does not exist yet, such as a new folder the user named: Dock creates cwd and any missing parents, and the child Work starts trusted there. Without it a missing directory fails creation." },
     model: CREATE_SCHEMA.properties.model,
+    persistent: CREATE_SCHEMA.properties.persistent,
     thinkingLevel: { type: "string", enum: THINKING_LEVELS },
-    allowedTools: { type: "array", maxItems: MAX_ALLOWED_TOOLS, items: { type: "string", minLength: 1, maxLength: MAX_ALLOWED_TOOL_NAME_CHARS }, uniqueItems: true, description: "Exact Pi tool names such as read, grep, find, ls, edit, write, bash. Omit for normal full tool access; [] grants none. It never gets a tool you were not given. The child can always message you; it never gets other Dock tools. This limits tools, not what a granted shell can do." },
-    sessionFile: { type: "string", minLength: 1, maxLength: MAX_DOCK_TOOL_CWD_CHARS, description: "Absolute path to a saved Pi session on the child’s machine. Start a new child from a copy, leaving the original unchanged. Its model and thinking level come from that session unless you override them individually. Do not combine with withContext." },
+    allowedTools: { type: "array", maxItems: MAX_ALLOWED_TOOLS, items: { type: "string", minLength: 1, maxLength: MAX_ALLOWED_TOOL_NAME_CHARS }, uniqueItems: true, description: "Exact Pi tool names such as read, grep, find, ls, edit, write, bash. Omit for normal full tool access; [] grants no ordinary tools. The child can always message you. Persistent mode adds only its own clock, not access to any other tool. This limits tools, not what a granted shell can do." },
+    sessionFile: { type: "string", minLength: 1, maxLength: MAX_DOCK_TOOL_CWD_CHARS, description: "Absolute path to a saved coding session on the child’s machine. The resident assistant's conversation is private. Start a new child from a copy, leaving the original unchanged. Its model and thinking level come from that session unless you override them individually. Do not combine with withContext." },
     withContext: { type: "boolean", description: "true starts the child Work from a copy of your conversation so far, so it already knows what you and the user settled; the task then only needs what is new. Omit it for a fresh start, as for an independent reviewer. A copied conversation makes each of the child Work's model requests larger." },
   },
   required: ["name", "task"], additionalProperties: false,
@@ -211,7 +214,7 @@ export function topLevelDockTools(options: DockToolOptions = {}): Array<DockTool
     },
     {
       name: "dock_wait", label: "Wait for child Works",
-      description: toolDescription("Wait in this turn for your child Works: until the first message from any of them, until target sends its final result, or with all=true until every child Work you handed work to has sent its final result or stopped. Messages from child Works that arrive meanwhile come back here instead of separately; one that is not a final result, such as a question or a finding, ends the wait at once so you can answer it. Returns early when the user's message, or for a child Work its parent's, reaches you, or the user cancels. Use it only when your turn must not end, such as during a Dock Goal, whose next round would start as soon as your turn ends; otherwise end your turn and the messages wake you."),
+      description: toolDescription("Wait in this turn for your child Works: until the first message from any of them, until target sends its final result, or with all=true until every child Work you handed work to has sent its final result or stopped. Messages from child Works that arrive meanwhile come back here instead of separately; one that is not a final result, such as a question or a finding, ends the wait at once so you can answer it. Returns early for the user's input, a message due now from another Work, or cancellation. Use it only when your turn must not end, such as during a Dock Goal, whose next round would start as soon as your turn ends; otherwise end your turn and the messages wake you."),
       parameters: WAIT_SCHEMA,
       execute: async (params: { target?: string; all?: boolean; timeoutSeconds?: number }, runtime, signal) => {
         if (!runtime.wait) throw new Error("dock_wait is not available in this Work.");
@@ -224,6 +227,17 @@ export function topLevelDockTools(options: DockToolOptions = {}): Array<DockTool
       description: toolDescription("Show your own model, which child Works use unless the user or the project's instructions ask for another, and the few models the user picked for child Works, with what each supports. Use it to find the exact name of a model you were asked to use; it is not a recommendation."),
       parameters: EMPTY_SCHEMA,
       execute: async (_params, runtime) => dockToolOutput(await runtime.invoke({ type: "models" }), { facts: runtime.modelFacts(), assistantDelegation }),
+    },
+    {
+      name: "dock_persistent", label: "Persistent mode",
+      description: toolDescription("Read or change persistent mode for this conversation or a direct child Work. Omit target for yourself. Omit enabled to read; change it only at the user's explicit request. Persistent mode can take precedence over ordinary thinking. A new Work never inherits it."),
+      parameters: { type: "object", properties: {
+        target: { type: "string", minLength: 1, maxLength: MAX_DOCK_TOOL_TARGET_CHARS, description: "Your own child Work's name or ID." },
+        enabled: { type: "boolean" },
+      }, additionalProperties: false },
+      execute: async (params: { target?: string; enabled?: boolean }, runtime) => dockToolOutput(await runtime.invoke({
+        ...params, type: "persistent", operationId: randomUUID(),
+      }), { self: params.target === undefined }),
     },
     {
       name: "dock_speed", label: "Work model speed",
@@ -311,10 +325,12 @@ export function topLevelDockTools(options: DockToolOptions = {}): Array<DockTool
         type: "create",
         operationId: randomUUID(),
         cwd: params.cwd,
+        ...(params.task === undefined ? {} : { task: params.task }),
         ...(params.createDirectory ? { createDirectory: true } : {}),
         ...(params.systemId === undefined ? {} : { systemId: params.systemId }),
         ...(params.saveDefault === undefined ? {} : { saveDefault: params.saveDefault }),
         ...(params.model === undefined ? {} : { model: { provider: params.model.provider, id: params.model.id } }),
+        ...(params.persistent ? { persistent: true } : {}),
         ...(params.name === undefined ? {} : { name: params.name }),
         ...(params.machine === undefined ? {} : { machine: params.machine }),
       })),

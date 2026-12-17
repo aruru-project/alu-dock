@@ -205,6 +205,9 @@ pub struct HistoryRecord {
     pub tool_name: Option<String>,
     pub is_error: Option<bool>,
     pub custom_type: Option<String>,
+    /// Sender and message kind supplied by the Host, independent of the message text.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub work_message: Option<Value>,
     pub display: Option<bool>,
     #[serde(
         default,
@@ -391,6 +394,7 @@ impl DockClient {
             last_run: String::new(),
             reopenable: false,
             runtime_generation: initial.page.latest.runtime_generation,
+            supports_session_target: false,
             owner_host_epoch: Some(initial.page.latest.host_epoch.clone()),
             interruption: None,
             pending: crate::PendingCounts {
@@ -405,6 +409,7 @@ impl DockClient {
                 session_file: None,
                 model: None,
                 thinking_level: None,
+                persistent: None,
             },
             metrics: None,
             extension_status: Default::default(),

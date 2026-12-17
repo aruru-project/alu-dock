@@ -37,7 +37,18 @@ export type AgentInputKind = "extension_command" | "prompt";
 export const THINKING_LEVELS = ["off", "minimal", "low", "medium", "high", "xhigh", "max"] as const;
 export type ThinkingLevel = typeof THINKING_LEVELS[number];
 
+export interface PersistentCapability {
+  overridesThinking: boolean;
+}
+
+export interface PersistentStatus extends PersistentCapability {
+  enabled: boolean;
+  deadline?: string;
+  waitingUntil?: string;
+}
+
 export interface AgentModelInfo {
+  persistent?: PersistentCapability;
   speedTiers?: import("./model-speed.js").ModelSpeedTier[];
   provider: string;
   id: string;
@@ -46,6 +57,7 @@ export interface AgentModelInfo {
 }
 
 export interface AgentModelState {
+  persistent?: PersistentStatus;
   model: { provider: string; id: string } | undefined;
   thinkingLevel: ThinkingLevel;
   availableThinkingLevels: ThinkingLevel[];
@@ -149,6 +161,14 @@ export interface AgentCompactionResult {
 
 export type AgentCompactionFailureReason = "nothing_to_compact" | "already_compacted" | "cancelled" | "failed";
 
+/** The same Work started answering before the engine could begin a reload. */
+export class AgentReloadBusyError extends Error {
+  constructor() {
+    super("Work 正在回复或整理对话，请等它完成后再重新加载。");
+    this.name = "AgentReloadBusyError";
+  }
+}
+
 /** Definitive runtime evidence that a failed compaction appended no session entry. */
 export class AgentCompactionKnownFailureError extends Error {
   constructor(
@@ -224,6 +244,13 @@ export class AgentUnknownToolError extends Error {
   }
 }
 
+export class AgentPersistentUnsupportedError extends Error {
+  constructor() {
+    super("当前模型不支持持续模式。请改选支持的模型，或关闭持续模式再试。");
+    this.name = "AgentPersistentUnsupportedError";
+  }
+}
+
 export class AgentModelNotFoundError extends Error {
   constructor(readonly provider: string, readonly modelId: string) {
     super(`Pi model not found or unavailable: ${provider}/${modelId}`);
@@ -287,7 +314,7 @@ export type AgentResourceProjectionBody = ResourcesResult;
 
 export const AGENT_REQUEST_TYPES = [
   "command.submit", "command.abort", "queue.dequeue", "command.abort_restore_queue", "bash.run", "bash.abort",
-  "model.list", "model.set", "thinking.set",
+  "model.list", "model.set", "thinking.set", "persistent.set",
   "tool.list", "tool.set_active", "settings.get", "settings.update",
   "resource.get", "command.catalog", "command.content", "command.complete", "session.history",
   "conversation.history", "conversation.content", "conversation.image", "session.list",
@@ -304,6 +331,17 @@ export function survivesSessionReplacement(request: AgentRequest): boolean {
   return request.type === "settings.update" && request.params.update.key === "modelSpeed";
 }
 
+/** Reload and reopening the very same session keep its inbox. A file copy
+ * can have the same session ID, and a replaced file can have the same path. */
+export function keepsConversationInbox(
+  reason: unknown,
+  previous: Pick<AgentWorkerState, "sessionFile" | "sessionId">,
+  current: Pick<AgentWorkerState, "sessionFile" | "sessionId">,
+): boolean {
+  return (reason === "reload" || (reason === "resume" && previous.sessionFile !== undefined))
+    && previous.sessionFile === current.sessionFile && previous.sessionId === current.sessionId;
+}
+
 /** Private source facts; file bytes are read by the owning Host, never by the Worker. */
 export type AgentFileSource =
   | { kind: "published"; file: PublishedFileDto; source: SourceFileIdentity }
@@ -318,8 +356,10 @@ export type AgentWorkerControl =
   | { type: "observation_delivery"; notification: ObservationNotification }
   /** A message from this Work's parent or child Work, or Dock's notice about a child Work. */
   | { type: "work_message"; message: WorkMessage }
-  /** The reopened child's saved inbox resolves uncertain deliveries; no conversation message or turn. */
-  | { type: "child_receipts_checked"; id: string; handed?: number }
+  /** The same local child has a new public address; keep existing waits, not an alias. */
+  | { type: "child_address_changed"; previousId: string; id: string }
+  /** Resolve an uncertain delivery or a retired child. Neither is new input. */
+  | { type: "child_receipts_checked"; id: string; handed?: number; retired?: true }
   /** Copy the conversation so far into a new session for a child working in `cwd`; returns its file. */
   | { type: "branch_for_child"; cwd: string }
   | { type: "dispose" };
@@ -332,6 +372,8 @@ export interface AgentWorkerState {
   isStreaming: boolean;
   /** Busy, but extensions still prepare the run before its first request (Pi 1.2+). */
   isPreparing?: boolean;
+  /** Owner observation only: Work mail still waiting to join the conversation, not user Queue input. */
+  hasPendingMail?: boolean;
   isCompacting: boolean;
   gitBranch?: string;
   modelState: AgentModelState;

@@ -22,6 +22,8 @@ pub struct HostInfo {
     /// Advertised by the connected Main's hello, not the host.info body.
     #[serde(skip)]
     pub supports_create_directory: bool,
+    #[serde(skip)]
+    pub supports_persistent: bool,
     pub state: String,
     pub host: HostIdentity,
     pub catalog: Value,
@@ -78,6 +80,10 @@ impl DockClient {
             .capabilities
             .iter()
             .any(|capability| capability == capabilities::CREATE_DIRECTORY_V1);
+        result.supports_persistent = hello
+            .capabilities
+            .iter()
+            .any(|capability| capability == capabilities::PERSISTENT_V1);
         Ok(result)
     }
 }

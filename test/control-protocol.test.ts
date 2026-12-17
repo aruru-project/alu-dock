@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { JsonLineDecoder, JsonLineError } from "../src/control/json-lines.js";
+import { encodeJsonLine, JsonLineDecoder, JsonLineError } from "../src/control/json-lines.js";
 import { MAX_JSON_STRING_CHARS } from "../src/core/json-value.js";
 import {
   CONVERSATION_CONTENT_STREAM_CAPABILITY,
@@ -554,6 +554,47 @@ test("instance record progress expires on true stalls but not slow fragments or 
     context.mock.timers.tick(59_000);await active.consume({kind:"instance_record_activity",version:2,requestId:"r",hostEpoch:"h",inTransitBytes:1});
     context.mock.timers.tick(1_001);assert.equal(expired,2);
   }finally{active.cancel();context.mock.timers.reset();}
+});
+
+// A client talking to a Host from before persistent mode must still be able to create ordinary Works.
+test("an older Host can create ordinary Works and reports the missing persistent option before creation", async context => {
+  const { createServer } = await import("node:net");
+  const { mkdtemp, rm } = await import("node:fs/promises");
+  const { tmpdir } = await import("node:os");
+  const { join } = await import("node:path");
+  const { DockClient } = await import("../src/control/dock-client.js");
+  const { createHelloAck, defaultHostIdentity, implementedCapabilities } = await import("../src/control/protocol.js");
+  const directory = await mkdtemp(join(tmpdir(), "old-"));
+  const socketPath = join(directory, "dock.sock");
+  const server = createServer(socket => {
+    const decoder = new JsonLineDecoder();
+    socket.on("data", chunk => {
+      for (const line of decoder.push(chunk)) {
+        const raw = JSON.parse(line);
+        if (raw.kind === "hello") {
+          if (raw.requiredCapabilities.includes("persistent.v1")) {
+            socket.end(encodeJsonLine({ kind: "hello_error", requestId: raw.requestId, error: { code: "capability_missing", message: "Older Host", missing: ["persistent.v1"] } }));
+          } else {
+            const host = defaultHostIdentity("epoch-1", "2026-07-14T00:00:00.000Z");
+            socket.write(encodeJsonLine(createHelloAck(raw.requestId, host, implementedCapabilities().filter(c => c !== "persistent.v1"))));
+          }
+        } else {
+          socket.end(encodeJsonLine({ kind: "response", version: 2, requestId: raw.requestId, hostEpoch: "epoch-1", ok: true, result: { instance: validSnapshot() } }));
+        }
+      }
+    });
+  });
+  await new Promise<void>(resolve => server.listen(socketPath, resolve));
+  const client = new DockClient({ socketPath });
+  context.after(async () => {
+    client.closeActiveConnections();
+    await new Promise<void>(resolve => server.close(() => resolve()));
+    await rm(directory, { recursive: true, force: true });
+  });
+  const create = (persistent: boolean) => client.create("/tmp/project", "ordinary", "op-create", undefined, undefined, { persistent });
+  assert.equal((await create(false)).id, "i1");
+  await assert.rejects(create(true), { code: "capability_missing" });
+  await assert.rejects(client.setPersistent("i1", true), { code: "capability_missing" });
 });
 
 // New transport must not retry ordinary failures or reinterpret a partial

@@ -13,6 +13,9 @@ import { join } from "node:path";
 import type { AgentSessionEvent, SessionEntry } from "@earendil-works/pi-coding-agent";
 
 import { parseOptionalAgentErrorText } from "../control/protocol.js";
+import { workMessageInfo, workResultFromDetails } from "../core/work-message.js";
+import { WORK_MESSAGE_TYPE } from "../worker/dock-tools-client.js";
+import { WORK_RECEIPT_TYPE } from "./work-message-receipts.js";
 import { AgentConversationCursorError } from "../core/agent-worker.js";
 import type {
   AgentConversationContentChunk,
@@ -47,6 +50,7 @@ import {
   type RecordUsageDto,
   type SystemPromptBlockDto,
   type SystemPromptChangeDto,
+  type WorkMessageInfo,
 } from "../core/instance-dto.js";
 import { projectJsonObject, type JsonValue } from "../core/json-value.js";
 import { isPortableAbsoluteLocalPath } from "../core/local-path.js";
@@ -548,7 +552,9 @@ function projectAgentSessionEvent(event: AgentSessionEvent | Record<string, unkn
     const publishedFile = publishedFiles === undefined ? undefined : publishedFileFromDetails(result?.details, publishedFiles);
     const showImageError = publishedFiles === undefined ? undefined : publishedFileFailureFromDetails(result?.details, publishedFiles);
     const presentation = projectBuiltInToolPresentation(toolName, contentText, result?.details, isError);
+    const workResult = type === "tool_execution_end" ? workResultFromDetails(result?.details, isError) : undefined;
     return {
+      ...(workResult ? { workResult } : {}),
       type,
       toolCallId: safeRequiredText(source.toolCallId, 128, "unknown"),
       toolName: safeRequiredText(source.toolName, 256, "tool"),
@@ -569,10 +575,17 @@ function projectAgentSessionEvent(event: AgentSessionEvent | Record<string, unkn
   return source as AgentEvent;
 }
 
+/** Saved files can contain older mail with a relationship only. Keep its label; never infer an ID from text. */
+function workMessageFields(customType: unknown, details: unknown): { workMessage?: WorkMessageInfo } {
+  const info = customType === WORK_MESSAGE_TYPE ? workMessageInfo(details) : undefined;
+  return info ? { workMessage: info } : {};
+}
+
 function projectRuntimeMessage(message: Record<string, unknown>, publishedFiles?: TransientFileRegistry): Record<string, unknown> {
   const role = safeRequiredText(message.role, 64, "system");
   const projected: Record<string, unknown> = {
     role,
+    ...(role === "custom" ? { display: message.display, ...workMessageFields(message.customType, message.details) } : {}),
     content: role === "toolResult" ? projectPrivateToolContent(message.content, publishedFiles) : projectPrivateContent(message.content, publishedFiles, role === "user"),
   };
   const stopReason = safeOptionalText(message.stopReason, 128);
@@ -865,7 +878,7 @@ export class PiConversationProjector {
   private projectMessageEnd(event: AgentEvent): AgentEvent[] {
     const message = isRecord(event.message) ? event.message : undefined;
     // Pi 0.99 records system prompt and tool changes as system messages; they are not conversation.
-    if (!message || message.role === "system") return [];
+    if (!message || message.role === "system" || (message.role === "custom" && message.display === false)) return [];
     const role = typeof message.role === "string" ? message.role : "system";
     if (role === "toolResult") {
       const toolCallId = safeRequiredText(message.toolCallId, 128, "unknown");
@@ -894,7 +907,9 @@ export class PiConversationProjector {
     const projected = this.frame({ type: "message.completed", data: {
       messageId,
       role: dockRole,
-      content: userProjection?.content ?? projectDockContent(message.content),
+      ...(role === "custom" && message.workMessage
+        ? projectWorkContent(message.content, message.workMessage as WorkMessageInfo)
+        : { content: userProjection?.content ?? projectDockContent(message.content) }),
       ...(role !== "user" || (this.currentUserAttachments ?? userProjection?.attachments) === undefined ? {} : { attachments: structuredClone(this.currentUserAttachments ?? userProjection?.attachments) }),
       ...(typeof message.stopReason === "string" ? { stopReason: boundedString(message.stopReason, 128, "unknown") } : {}),
       ...(typeof message.errorMessage === "string" ? { error: message.errorMessage } : {}),
@@ -977,6 +992,7 @@ export class PiConversationProjector {
       toolName,
       text,
       isError,
+      ...(event.workResult === "delivered" || event.workResult === "unconfirmed" ? { workResult: event.workResult } : {}),
       ...(Array.isArray(result?.content) ? { content: projectPublicToolContent(toolName, result.content, text) } : {}),
       ...(publishedFile === undefined ? {} : { publishedFile }),
       ...(result?.presentation === undefined ? {} : { presentation: result.presentation as never }),
@@ -1111,13 +1127,13 @@ function projectHistoryEntry(
       kind: custom ? "custom_message" : "message",
       source: custom ? "extension" : role === "user" ? "user" : role === "assistant" ? "assistant" : "system",
       visibility: custom && message.display === false ? "hidden" : "conversation",
-      content: userProjection?.content ?? projectDockContent(message.content, undefined, publishedFiles),
+      ...(custom ? projectCustomMessage(message.customType, message.details, message.content, publishedFiles)
+        : { content: userProjection?.content ?? projectDockContent(message.content, undefined, publishedFiles), ...projectRecordMetadata(message.details) }),
       ...(userProjection?.attachments === undefined ? {} : { attachments: userProjection.attachments }),
       ...(typeof message.stopReason === "string" ? { stopReason: boundedString(message.stopReason, 128, "unknown") } : {}),
       ...(typeof message.errorMessage === "string" ? { error: message.errorMessage } : {}),
       ...(custom && typeof message.customType === "string" ? { customType: boundedString(message.customType, 256, "custom") } : {}),
       ...(custom && typeof message.display === "boolean" ? { display: message.display } : {}),
-      ...projectRecordMetadata(message.details),
     };
   }
   if (entry.type === "custom_message") {
@@ -1126,10 +1142,9 @@ function projectHistoryEntry(
       kind: "custom_message",
       source: "extension",
       visibility: entry.display ? "conversation" : "hidden",
-      content: projectDockContent(entry.content, undefined, publishedFiles),
+      ...projectCustomMessage(entry.customType, entry.details, entry.content, publishedFiles),
       customType: boundedString(entry.customType, 256, "custom"),
       display: entry.display,
-      ...projectRecordMetadata(entry.details),
     };
   }
   if (entry.type === "custom") {
@@ -1140,7 +1155,8 @@ function projectHistoryEntry(
       visibility: "metadata",
       content: [],
       customType: boundedString(entry.customType, 256, "custom"),
-      ...projectRecordMetadata(entry.data),
+      // A recovery receipt carries the entire original message, even after a context edit.
+      ...(entry.customType === WORK_RECEIPT_TYPE ? {} : projectRecordMetadata(entry.data)),
     };
   }
   if (entry.type === "thinking_level_change") {
@@ -1398,6 +1414,33 @@ function boundConversationPreviewBlocks(blocks: ContentBlockDto[]): ContentBlock
     if (extra <= remaining) { remaining -= extra; return [block]; }
     return identity === undefined ? [] : [identity];
   });
+}
+
+function projectCustomMessage(customType: unknown, details: unknown, content: unknown, publishedFiles?: TransientFileRegistry) {
+  const { workMessage } = workMessageFields(customType, details);
+  if (!workMessage) return { content: projectDockContent(content, undefined, publishedFiles), ...projectRecordMetadata(details) };
+  // Older Clients colour completed/stopped cards using these flags. Keep just those
+  // display facts, never a private receipt, recipient or original unedited body.
+  const metadata: JsonValue | undefined = workMessage.kind === "result" ? { done: true }
+    : workMessage.kind === "stopped" ? { stopped: true } : undefined;
+  return { ...projectWorkContent(content, workMessage), ...(metadata ? { metadata } : {}) };
+}
+
+/** A Work result is one message, not one text block. Keep the end as well as the beginning
+ * when it fits the page. Never silently turn a larger result into a different conclusion. */
+function projectWorkContent(value: unknown, workMessage: WorkMessageInfo): { content: ContentBlockDto[]; workMessage: WorkMessageInfo } {
+  if (typeof value !== "string") return { content: projectDockContent(value), workMessage };
+  const content: ContentBlockDto[] = [];
+  let bytes = 2, offset = 0;
+  while (offset < value.length && content.length < MAX_CONVERSATION_CONTENT_BLOCKS) {
+    const end = unicodeSafeEnd(value, Math.min(value.length, offset + MAX_TEXT_CHARS));
+    const block = { type: "text" as const, text: value.slice(offset, end) };
+    bytes += Buffer.byteLength(JSON.stringify(block), "utf8") + 1;
+    if (bytes > MAX_SEMANTIC_HISTORY_PAGE_BYTES) break;
+    content.push(block);
+    offset = end;
+  }
+  return { content, workMessage: offset < value.length ? { ...workMessage, preview: true } : workMessage };
 }
 
 function projectRecordMetadata(value: unknown): { metadata?: JsonValue; metadataOmittedFields?: string[] } {

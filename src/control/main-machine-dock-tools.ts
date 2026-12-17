@@ -1,14 +1,12 @@
-import { requireHumanTarget } from "../human-target.js";
 import type { AssistantChildrenElsewhere } from "./assistant-children-elsewhere.js";
-import { assertChildMayRequest, sendDockMessage, spawnDockWorker } from "./native-collaboration.js";
+import { assertChildMayRequest, createDockWork, sendDockMessage, spawnDockWorker } from "./native-collaboration.js";
 import { OperationLedger } from "./operation-ledger.js";
 import { createDockSystem, readDockSystem } from "./system-tools.js";
 import { withCurrentMachine, type DockToolsHostPort, type DockToolsMutationPort, type DockToolsRequest, type DockToolsResult, type LocalDockToolsHostPort, type ObservationDeliverySink } from "../core/dock-tools.js";
 import type { InstanceSnapshot } from "../core/managed-instance.js";
 import type { ObservationNotification } from "../core/instance-observation.js";
 import { DockClient } from "./dock-client.js";
-import { InstanceObservationService } from "./instance-observation-service.js";
-import { controlledByOwnChild, dockTargetVisible, observationStatus, withReplyShortened } from "./instance-observation-service.js";
+import { controlTarget, InstanceObservationService, observationStatus, requireToolTarget, withReplyShortened } from "./instance-observation-service.js";
 import type { InstanceManager } from "./instance-manager.js";
 import type { MainMachineController } from "./machine-transport.js";
 import type { InstanceReadResult, MachineDto } from "./protocol.js";
@@ -46,6 +44,8 @@ export class MainMachineDockToolsAuthority {
     this.observation = new InstanceObservationService({
       listSnapshots: snapshots,
       getSnapshot: get,
+      localWorkerBusy: (id) => options.instances().localWorkerBusy(id),
+      watchOnOwner: (id, watchId, finished) => options.instances().watchOnOwner(id, watchId, finished),
       readLiveConversation: async (instanceId) => {
         const read = await this.read(instanceId, "conversation_bootstrap") as InstanceReadResult;
         return { instance: read.instance, liveEvents: read.page.events };
@@ -60,38 +60,67 @@ export class MainMachineDockToolsAuthority {
     options.controller().onInstancesDisconnected((instanceIds) => { void this.forgetInstances(instanceIds); });
   }
 
+  /** A local child's name must not shadow a peer's ID or win a cross-machine tie. */
+  private resolveMainTarget(sourceId: string, request: DockToolsRequest): { request: DockToolsRequest; localChild: boolean } | undefined {
+    if ((request.type !== "persistent" && request.type !== "send" && request.type !== "stop"
+      && request.type !== "interrupt" && request.type !== "speed") || request.target === undefined) return undefined;
+    const snapshots = this.options.instances().snapshots();
+    const source = snapshots.find(item => item.id === sourceId);
+    if (!source) throw new Error("This Work is no longer available. Check dock_list.");
+    if (source.parentId !== undefined) return undefined;
+    const target = controlTarget(source, snapshots, request.target);
+    const own = target.parentId === sourceId;
+    if (request.type === "persistent" && !own) throw new Error("Omit target for yourself, or use an ID of your own child Work from dock_list.");
+    const remote = this.options.controller().currentSnapshot(target.id) !== undefined;
+    if (own && remote) this.options.controller().requireAssistantChild(target.id, sourceId);
+    return { request: { ...request, target: target.id }, localChild: own && !remote };
+  }
+
+  async invokeFromMain(local: LocalDockToolsHostPort, sourceId: string, request: DockToolsRequest): Promise<DockToolsResult> {
+    // Resolve and dispatch in one step: do not look an ID up by name after waiting
+    // for the machine list, when a child may already have disappeared.
+    const resolved = this.resolveMainTarget(sourceId, request);
+    const action = resolved?.request ?? request;
+    if (resolved ? resolved.localChild : local.localToolRoute(sourceId, request) === "local") return local.invokeDockTool(sourceId, action);
+    const hostId = this.options.controller().mainHostId();
+    return withCurrentMachine(await this.invoke(sourceId, hostId, action), hostId);
+  }
+
   async invoke(sourceMainId: string, sourceMachineId: string, request: DockToolsRequest): Promise<DockToolsResult> {
     const snapshots = this.options.instances().snapshots();
     const source = snapshots.find((item) => item.id === sourceMainId);
     if (!source) throw new Error("This work has ended, so Dock tools cannot continue here. Open active work to use them.");
-    if ((["create", "send", "spawn", "interrupt", "stop"].includes(request.type)) && source.lifecycle !== "active") throw new Error("This work is no longer active, so it cannot act on other work. Open active work and try again.");
+    if ((["create", "send", "spawn", "interrupt", "stop", "persistent"].includes(request.type)) && source.lifecycle !== "active") throw new Error("This work is no longer active, so it cannot act on other work. Open active work and try again.");
     // A child Work's own Host answers everything it asks; Main hears only from a machine with an older
     // Alu Dock, whose child Works are all helpers.
     assertChildMayRequest(source, request, false);
     this.ensureSource(sourceMainId, sourceMachineId);
+    const execute = () => this.perform(source, snapshots, sourceMachineId, request);
+    if (request.type === "create" || request.type === "spawn" || request.type === "send") {
+      return this.toolOperations.run(request.operationId, `dock.${request.type}`, { sourceMainId, request }, execute);
+    }
+    return execute();
+  }
+
+  private async perform(source: InstanceSnapshot, snapshots: InstanceSnapshot[], sourceMachineId: string, request: DockToolsRequest): Promise<DockToolsResult> {
+    const sourceMainId = source.id;
     if (request.type === "list" || request.type === "inspect" || request.type === "watch" || request.type === "cancel") {
       const result = await this.observation.observe(sourceMainId, request);
       if (result.type !== "watch" || result.status !== "completed" || !await this.onSubHost(sourceMachineId)) return result;
       return { ...result, completion: withReplyShortened(result.completion, SUBHOST_REPLY_CHARS) };
     }
-    const send: DockToolsMutationPort["send"] = async (input) => {
-      const result = await this.options.localClient.prompt(input.instanceId, input.message, input.delivery, input.operationId);
-      return { target: observationStatus(result.instance), receipt: result.receipt };
-    };
+    const send: DockToolsMutationPort["send"] = (input) => this.options.instances().deliverWork(input);
     if (request.type === "spawn") {
       const resident = this.options.isResidentAssistant?.(sourceMainId) === true;
       const hostId = request.machine === undefined ? sourceMachineId : await this.spawnMachine(request, sourceMachineId, resident);
+      this.options.controller().requireWorkMessages(hostId);
       const elsewhere = hostId === sourceMachineId ? undefined : this.options.childrenElsewhere;
       if (hostId !== sourceMachineId && !elsewhere) throw new Error("This Main cannot start child Works on other Machines. No Work was created.");
       return spawnDockWorker(source, request, {
         create: async (input) => {
           elsewhere?.starting(hostId, input.operationId, source);
-          let created = false;
-          try {
-            const result = await createDockSystem(this.options.localClient, input, hostId);
-            created = true;
-            return result;
-          } finally { elsewhere?.started(input.operationId, created); }
+          try { return await createDockSystem(this.options.localClient, input, hostId); }
+          finally { elsewhere?.started(input.operationId); }
         },
         send,
       }, resident);
@@ -104,6 +133,18 @@ export class MainMachineDockToolsAuthority {
       if (target.parentId === source.id && controller.currentSnapshot(target.id) !== undefined) {
         return controller.actOnRemoteChild({ id: source.id, name: source.displayName }, target.id, request);
       }
+    }
+    if (request.type === "persistent") {
+      // Local actions stay at their source. Only the resident can have a child on another machine.
+      if (!this.options.isResidentAssistant?.(sourceMainId) || request.target === undefined) {
+        throw new Error("Use persistent mode on your own Work or one of your own child Works.");
+      }
+      const target = requireToolTarget(source.id, snapshots.filter(item => item.parentId === source.id), request.target);
+      controller.requireAssistantChild(target.id, source.id);
+      const current = request.enabled === undefined
+        ? await this.options.localClient.status(target.id)
+        : (await this.options.localClient.setPersistent(target.id, request.enabled, request.operationId, target.runtimeGeneration)).instance;
+      return { type: "persistent", instance: observationStatus(current) };
     }
     if (request.type === "speed") {
       const target = request.target === undefined ? source : controlTarget(source, snapshots, request.target);
@@ -120,14 +161,13 @@ export class MainMachineDockToolsAuthority {
     }
     if (request.type === "machines") return { type: "machines", machines: await this.options.controller().machines() };
     if (request.type === "create" || request.type === "system") {
-      const execute = async () => {
-        const targetMachine = resolveCreateMachine(await this.options.controller().machines(), sourceMachineId, request.machine);
-        if (!targetMachine.available) throw new Error(`Machine ${JSON.stringify(targetMachine.name)} is offline. Reconnect it and try again.`);
-        return request.type === "create"
-          ? createDockSystem(this.options.localClient, request, targetMachine.hostId)
-          : readDockSystem(this.options.localClient, request, targetMachine.hostId);
-      };
-      return request.type === "create" ? this.toolOperations.run(request.operationId, "dock.create", { sourceMainId, request }, execute) : execute();
+      const targetMachine = resolveCreateMachine(await controller.machines(), sourceMachineId, request.machine);
+      if (!targetMachine.available) throw new Error(`Machine ${JSON.stringify(targetMachine.name)} is offline. Reconnect it and try again.`);
+      if (request.type === "system") return readDockSystem(this.options.localClient, request, targetMachine.hostId);
+      if (request.task !== undefined) controller.requireWorkMessages(targetMachine.hostId);
+      return createDockWork(source, request, {
+        create: (input) => createDockSystem(this.options.localClient, input, targetMachine.hostId), send,
+      });
     }
     if (request.type === "send") return sendDockMessage(source, request, {
       send,
@@ -189,18 +229,18 @@ export class MainMachineDockToolsAuthority {
 }
 
 export class MainMachineDockToolsPort implements DockToolsHostPort {
-  constructor(private readonly options: { local: () => LocalDockToolsHostPort; authority: () => MainMachineDockToolsAuthority; mainHostId: () => Promise<string> }) {}
+  constructor(private readonly options: { local: () => LocalDockToolsHostPort; authority: () => MainMachineDockToolsAuthority }) {}
   dockToolsEnabled(sourceInstanceId: string): boolean { return this.options.local().dockToolsEnabled(sourceInstanceId); }
   async configureDockTools(sourceInstanceId: string, enabled: boolean, operationId: string): Promise<{ enabled: boolean }> {
     const result = await this.options.local().configureDockTools(sourceInstanceId, enabled, operationId);
     if (!result.enabled) await this.options.authority().cancelSource(sourceInstanceId);
     return result;
   }
-  invokeDockTool(sourceInstanceId: string, request: DockToolsRequest): Promise<DockToolsResult> {
+  async invokeDockTool(sourceInstanceId: string, request: DockToolsRequest): Promise<DockToolsResult> {
     const local = this.options.local();
-    if (request.type === "deliver" || request.type === "models" || local.answersLocally(sourceInstanceId, request)) return local.invokeDockTool(sourceInstanceId, request);
-    if (!this.dockToolsEnabled(sourceInstanceId)) return Promise.reject(new Error("Dock tools are off for this instance. Use /dock-tools on first."));
-    return this.options.mainHostId().then(async (hostId) => withCurrentMachine(await this.options.authority().invoke(sourceInstanceId, hostId, request), hostId));
+    if (request.type === "deliver" || request.type === "models") return local.invokeDockTool(sourceInstanceId, request);
+    if (!this.dockToolsEnabled(sourceInstanceId)) throw new Error("Dock tools are off for this instance. Use /dock-tools on first.");
+    return this.options.authority().invokeFromMain(local, sourceInstanceId, request);
   }
   attachObservationSink(sourceInstanceId: string, sink: ObservationDeliverySink): () => void { return this.options.local().attachObservationSink(sourceInstanceId, sink); }
 }
@@ -218,11 +258,4 @@ function resolveCreateMachine(machines: readonly MachineDto[], sourceMachineId: 
   }
   if (matches.length > 1) throw new Error(`Several Machines are named ${JSON.stringify(requestedName)}. Use a unique Machine name and try again.`);
   return matches[0] as MachineDto;
-}
-
-/** A Work the source may control, by name or ID; one under its own child Work is that child Work's (card #674). */
-function controlTarget(source: InstanceSnapshot, snapshots: readonly InstanceSnapshot[], target: string): InstanceSnapshot {
-  const owned = controlledByOwnChild(source, snapshots, target);
-  if (owned !== undefined) throw new Error(owned);
-  return requireHumanTarget(snapshots.filter((item) => dockTargetVisible(source, item)), target);
 }

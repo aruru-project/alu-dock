@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdir, mkdtemp, open, readFile, rename, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, open, readFile, rm, writeFile } from "node:fs/promises";
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -225,6 +225,13 @@ export default function(pi) {
     assert.equal(deleted.defaultSelection, undefined); assert.ok(deleted.warnings.length);
     await assert.rejects(client.create(cwd, undefined, undefined, undefined, hostId), { code: "system_default_unavailable" });
     await assert.rejects(readFile(join(systems, "pi-default.json")), { code: "ENOENT" });
+    // Attach an actual saved conversation before Reload; an unused session path is not a recovery file.
+    const seed = SessionManager.create(cwd, sessions);
+    seed.appendMessage({ role: "assistant", content: [{ type: "text", text: "Fixture saved answer" }],
+      api: "openai-completions", provider: "openai", model: "gpt-4o-mini", stopReason: "stop", timestamp: 1,
+      usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0,
+        cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } } });
+    await client.switchSession(work.id, seed.getSessionFile()!);
     // Reload/tool rebuild retain the Work selection, not the current directory default.
     await client.setActiveTools(work.id, ["read"]);
     await client.reloadSession(work.id);
@@ -234,15 +241,6 @@ export default function(pi) {
     const durable = (await store.load())!.instances.find((item) => item.creationOperationId === work.creationOperationId)!;
     assert.deepEqual(durable.workerConfig, chosen.workerConfig);
     await upstream.stop(); await main.stop(); await subHost.stop();
-    // Pi does not persist a model-free empty session. Materialize a saved-journal fixture
-    // through its public SDK after the Worker stops, so reopen needs no model traffic.
-    const seed = SessionManager.create(cwd, sessions);
-    seed.newSession({ id: durable.piSessionId! });
-    seed.appendMessage({ role: "assistant", content: [{ type: "text", text: "Fixture saved answer" }],
-      api: "openai-completions", provider: "openai", model: "gpt-4o-mini", stopReason: "stop", timestamp: 1,
-      usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0,
-        cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } } });
-    await rename(seed.getSessionFile()!, durable.recoverySessionFile!);
     registry = registryFactory(); subHost = makeSubHost(true); await subHost.start();
     local = new DockClient({ socketPath: subHost.socketPath, timeoutMs: 10_000 });
     await local.reopen(durable.id);

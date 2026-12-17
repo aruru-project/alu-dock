@@ -480,7 +480,7 @@ export const useAppStore = defineStore('app', () => {
     const work = works.value.find(work => work.id === workId)
     if (!work || !contextMatches(context)) throw new Error('当前工作已变化，请重新选择。')
     return Object.freeze({ ...context, instanceId: workId, expectedHostEpoch: work.ownerHostEpoch ?? payload.value?.host.hostEpoch ?? '',
-      expectedRuntimeGeneration: work.runtimeGeneration })
+      expectedRuntimeGeneration: work.runtimeGeneration, ...(work.supportsSessionTarget ? { supportsSessionTarget: true as const } : {}) })
   }
   function captureOperation(context: ConnectionContext, workId: string, fileIds?: string[]): OperationContext {
     const target = captureOperationTarget(context, workId)

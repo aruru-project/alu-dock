@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
-import { chmod, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { existsSync } from "node:fs";
+import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { createServer, type Server, type Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -11,6 +12,227 @@ import { DockRegistry } from "../src/control/dock-registry.js";
 import { createIsolatedPiInstance as createPiInstance } from "./fixtures/isolated-pi-instance.js";
 import { DOCK_TOOL_NAMES } from "../src/pi/dock-tools-extension.js";
 import { isolatedProcessEnvironment } from "./support/isolated-process-environment.js";
+import { exited, startNativeTeam, trustOnce } from "./support/native-team.js";
+import { waitFor } from "./support/plan-goal-provider.js";
+
+/** Hold one extension callback in the real Worker until the test releases it. A synchronous
+ * resource read leaves a delivery in transit until after the reload event. */
+async function reloadWithMail(context: test.TestContext, hold: "completion" | "resources" | "sync") {
+  const team = await startNativeTeam(context, ["receiver"], { prefix: "alu-reload-mail-" });
+  const ready = join(team.root, "ready"), release = join(team.root, "release");
+  await mkdir(join(team.agentDir, "extensions"));
+  await writeFile(join(team.agentDir, "extensions", "slow.js"), `
+    import { existsSync, writeFileSync } from "node:fs";
+    export default pi => {
+      const mode = ${JSON.stringify(hold)};
+      async function pause() {
+        writeFileSync(${JSON.stringify(ready)}, "ready");
+        const deadline = Date.now() + 5000, cell = new Int32Array(new SharedArrayBuffer(4));
+        while (!existsSync(${JSON.stringify(release)}) && Date.now() < deadline) {
+          if (mode === "sync") Atomics.wait(cell, 0, 0, 10);
+          else await new Promise(resolve => setTimeout(resolve, 10));
+        }
+      }
+      pi.registerCommand("slow", { handler: async () => {}, getArgumentCompletions: async () => {
+        if (mode === "completion") await pause();
+        return [{ value: "target", label: "target" }];
+      }});
+      pi.on("resources_discover", async event => { if (mode !== "completion" && event.reason === "reload") await pause(); });
+      pi.on("session_start", async event => {
+        if (mode === "sync" && (event.reason === "new" || event.reason === "resume")) await pause();
+      });
+    }`);
+  const client = await team.startHost();
+  const receiver = await trustOnce(trust => client.create(team.cwd, "Receiver", "receiver", trust));
+  const peer = await trustOnce(trust => client.create(team.cwd, "Sender", "sender", trust));
+  const target = team.registry!.get(receiver.id);
+  return {
+    client, target, peer, model: team.providers.receiver,
+    watchPeer: () => team.registry!.invokeDockTool(receiver.id, { type: "watch", target: peer.id }),
+    paused: () => waitFor(() => existsSync(ready), "The extension did not start"),
+    release: () => writeFile(release, "go"),
+    send: (message: string) => team.registry!.invokeDockTool(peer.id, { type: "send", target: receiver.id, message, operationId: message }),
+    idle: () => waitFor(async () => (await client.status(receiver.id)).execution === "idle", "Receiver did not settle"),
+  };
+}
+
+// Review: Reload waited for a slow completion and then destroyed the session that a peer had woken.
+test("a Work woken while Reload waits for command suggestions finishes answering and stays usable", { timeout: 25_000 }, async context => {
+  const { client, target, model, paused, release, send, idle } = await reloadWithMail(context, "completion");
+  const command = (await client.commands(target.id)).commands.find(item => item.name === "slow")!;
+  const suggestions = client.commandCompletions(target.id, { name: command.name, source: command.source }, "");
+  await paused();
+  // Enter the real Host synchronously so Reload is already waiting when the sender acts.
+  const reload = assert.rejects(target.reloadSession("busy"));
+  await send("BEFORE_RELOAD");
+  const answering = await model.request(0);
+  assert.match(JSON.stringify(answering.body.messages), /BEFORE_RELOAD/u);
+  await release();
+  await Promise.all([suggestions, reload]);
+  answering.text("ANSWERED_THE_PEER");
+  await idle();
+  await client.prompt(target.id, "What was your answer?");
+  const next = await model.request(1);
+  assert.match(JSON.stringify(next.body.messages), /ANSWERED_THE_PEER/u);
+  next.text("I replied to the peer.");
+  await idle();
+  await client.reloadSession(target.id);
+});
+
+// Review: the first arrival ran before resource discovery was done, splitting a single inbox in two.
+test("mail reaching a Work during Reload is answered together once its resources are ready", { timeout: 25_000 }, async context => {
+  const { client, target, model, paused, release, send, idle } = await reloadWithMail(context, "resources");
+  const reload = client.reloadSession(target.id);
+  await paused();
+  await send("FIRST_REPORT");
+  await send("SECOND_REPORT");
+  await release();
+  await reload;
+  const answering = await model.request(0);
+  assert.deepEqual(JSON.stringify(answering.body.messages).match(/(?:FIRST|SECOND)_REPORT/gu), ["FIRST_REPORT", "SECOND_REPORT"]);
+  answering.text("Both received.");
+  await idle();
+  const mail = (await client.history(target.id)).entries.filter(item => item.workMessage);
+  assert.deepEqual(JSON.stringify(mail).match(/(?:FIRST|SECOND)_REPORT/gu), ["FIRST_REPORT", "SECOND_REPORT"]);
+});
+
+// Review: Stop during Reload failed to save the Work as stopping and the mail went on to wake it.
+test("stopping a Work during Reload retires it instead of starting a reply to accepted mail", { timeout: 25_000 }, async context => {
+  const { client, target, model, paused, release, send } = await reloadWithMail(context, "resources");
+  const reload = client.reloadSession(target.id).catch(() => undefined);
+  await paused();
+  await send("WHILE_RELOADING");
+  const stop = client.stop(target.id);
+  await Promise.race([stop, waitFor(async () => (await client.status(target.id)).lifecycle === "stopping", "Stop did not begin")]);
+  await release();
+  const result = await stop;
+  await reload;
+  assert.equal(result.instance.lifecycle, "stopped");
+  assert.equal(model.requests.length, 0);
+});
+
+// Review: the same file was kept but the in-flight sender lost its acknowledgement at the instant Reload finished.
+test("a sender whose message was in transit when Reload finished gets its receipt and the Work answers", { timeout: 25_000 }, async context => {
+  const { client, target, peer, model, paused, release } = await reloadWithMail(context, "sync");
+  const reload = client.reloadSession(target.id);
+  await paused();
+  const sent = target.deliverWorkMessage({ type: "message", from: { id: peer.id, name: "Sender", relation: "peer" }, text: "IN_TRANSIT" });
+  await Promise.all([sent, release(), reload]);
+  const answering = await model.request(0);
+  assert.deepEqual(JSON.stringify(answering.body.messages).match(/IN_TRANSIT/gu), ["IN_TRANSIT"]);
+  answering.text("Received.");
+});
+
+// An in-flight notice used to disable later watches on both paths. On New
+// it could also turn up in the next conversation's first request.
+for (const action of ["Reload", "New", "Resume current file"] as const) {
+  test(`a watch in transit at ${action} stays with its conversation and later watches still work`, { timeout: 25_000 }, async context => {
+    const { client, target, peer, model, paused, release, watchPeer } = await reloadWithMail(context, "sync");
+    const send = target.deliverObservation.bind(target);
+    let inTransit = false;
+    target.deliverObservation = notice => {
+      const sent = send(notice);
+      inTransit = true;
+      return sent;
+    };
+    let next = 0;
+    const resume = async () => {
+      const file = (await client.status(target.id)).executor.sessionFile!;
+      return trustOnce(trust => client.switchSession(target.id, file, "resume", trust));
+    };
+    if (action === "Resume current file") {
+      await client.prompt(target.id, "Remember this.");
+      (await model.request(next++)).text("Saved.");
+      await waitFor(async () => (await client.status(target.id)).execution === "idle", "Initial reply did not finish");
+    }
+    for (const index of [0, 1]) {
+      await client.prompt(peer.id, "Check " + index);
+      const answering = await model.request(next++);
+      const watch = await watchPeer();
+      assert.ok(watch.type === "watch" && watch.status === "watching");
+      if (index === 0) {
+        const replacing = action === "Reload" ? client.reloadSession(target.id)
+          : action === "New" ? client.newSession(target.id) : resume();
+        await paused();
+        answering.text("WATCHED_0");
+        await waitFor(() => inTransit, "Watch notification was not sent");
+        await release();
+        await replacing;
+        if (action === "New") continue;
+      } else answering.text("WATCHED_1");
+      const notice = await model.request(next++);
+      assert.ok(JSON.stringify(notice.body.messages?.at(-1)).includes("WATCHED_" + index));
+      if (action === "New") assert.doesNotMatch(JSON.stringify(notice.body.messages), /WATCHED_0/u);
+      notice.text("Received " + index);
+    }
+  });
+}
+
+// Review: after the old extensions were torn down, an invalid package list left a dead Work
+// listed as active. Marking it unavailable alone still leaked the Worker on Host shutdown.
+test("a broken Reload releases the old Worker and lets the user reopen the same conversation", { timeout: 25_000 }, async context => {
+  const team = await startNativeTeam(context, ["receiver"], { prefix: "alu-broken-reload-" });
+  const client = await team.startHost();
+  const work = await trustOnce(trust => client.create(team.cwd, "Receiver", "receiver", trust));
+  const receiver = team.registry!.get(work.id), pid = team.workerPids[0]!;
+  context.after(async () => { if (!exited(pid)) await receiver.disposeUnpublished(); });
+  await client.prompt(work.id, "BEFORE_BAD_SETTINGS");
+  (await team.providers.receiver.request(0)).text("Noted.");
+  await waitFor(async () => (await client.status(work.id)).execution === "idle", "Receiver did not settle");
+  const path = join(team.agentDir, "settings.json"), original = await readFile(path, "utf8");
+  await writeFile(path, JSON.stringify({ ...JSON.parse(original), packages: {} }));
+  await assert.rejects(client.reloadSession(work.id));
+  assert.equal((await client.status(work.id)).lifecycle, "runtime_error");
+  assert.ok(exited(pid), "Reopening must not compete with the old session owner");
+  await writeFile(path, original);
+  await client.reopen(work.id, "reopen");
+  await client.prompt(work.id, "What did I say?");
+  const next = await team.providers.receiver.request(1);
+  assert.match(JSON.stringify(next.body.messages), /BEFORE_BAD_SETTINGS/u);
+  next.text("I still have it.");
+});
+
+// Review: ctx.reload() lost the selected SYSTEM.md after detaching the inbox. The Work still
+// appeared active and acknowledged peer messages it could no longer answer.
+test("an extension can retry Reload after a busy reply; a missing system then releases the Worker for recovery", { timeout: 25_000 }, async context => {
+  const team = await startNativeTeam(context, ["receiver"], { prefix: "alu-ctx-reload-" });
+  const system = join(team.agentDir, "SYSTEM.md");
+  await writeFile(system, "Answer directly.");
+  await mkdir(join(team.agentDir, "extensions"));
+  await writeFile(join(team.agentDir, "extensions", "reload.js"), `
+    export default pi => pi.registerCommand("local-reload", { handler: async (_, ctx) => ctx.reload() });`);
+  const client = await team.startHost();
+  const work = await trustOnce(trust => client.create(team.cwd, "Receiver", "receiver", trust, undefined,
+    { systemSelection: { kind: "global-system", path: system } }));
+  const receiver = team.registry!.get(work.id), pid = team.workerPids[0]!;
+  context.after(async () => { if (!exited(pid)) await receiver.disposeUnpublished(); });
+
+  await client.prompt(work.id, "BEFORE_EXTENSION_RELOAD");
+  const answer = await team.providers.receiver.request(0);
+  await client.prompt(work.id, "/local-reload", "auto", "busy");
+  await waitFor(async () => (await client.read(work.id)).page.events.some(event =>
+    event.type === "command.handled" && event.data.operationId === "busy"), "Busy command did not return");
+  answer.text("Noted.");
+  await waitFor(async () => (await client.status(work.id)).execution === "idle", "The original reply did not finish");
+
+  // A first command can also break an otherwise empty Work. Its reserved filename
+  // previously offered Continue, which always failed with "not a real non-symlink path".
+  const blank = await trustOnce(trust => client.create(team.cwd, "Blank", "blank", trust, undefined,
+    { systemSelection: { kind: "global-system", path: system } }));
+  await rm(system);
+  await client.prompt(blank.id, "/local-reload", "auto", "first");
+  await waitFor(async () => (await client.status(blank.id)).lifecycle === "runtime_error", "Empty Work still appears active");
+  assert.equal((await client.status(blank.id)).reopenable, false);
+  await client.prompt(work.id, "/local-reload", "auto", "broken");
+  await waitFor(async () => (await client.status(work.id)).lifecycle === "runtime_error", "Broken Work still appears active");
+  assert.ok(exited(pid), "The failed Worker released its conversation");
+  await writeFile(system, "Answer directly.");
+  await client.reopen(work.id, "reopen");
+  assert.match(JSON.stringify((await client.history(work.id)).entries), /BEFORE_EXTENSION_RELOAD/u);
+  const reported = receiver.eventsSince().events.filter(event =>
+    (event.type === "instance.runtime_error" || event.type === "instance.error") && event.data.operationId === "broken");
+  assert.deepEqual(reported.map(event => event.type), ["instance.runtime_error"]);
+});
 
 test("package-managed Pi extensions remain loaded across new and reload", { timeout: 15_000 }, async (context) => {
   const root = await mkdtemp(join(tmpdir(), "alu-dock-package-lifecycle-"));

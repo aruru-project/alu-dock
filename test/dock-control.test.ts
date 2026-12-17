@@ -1583,6 +1583,67 @@ test("SSH TUI Stage 6 navigates, returns fork text to the editor, and clones the
   assert.equal((await client.status(created.id)).lastRun, "never");
 });
 
+// Persistent review: after live updates fell behind, Work showed the same incoming
+// report twice and the final lines beyond the preview could not be read.
+test("SSH TUI shows a report once after reconnect and opens its full conclusion on a narrow terminal", async (context) => {
+  const root = await mkdtemp(join(tmpdir(), "alu-tui-report-"));
+  const session = new DelayedAgentWorkerConnection("pi-report");
+  const broker = new ExtensionUiBroker();
+  const registry = new DockRegistry(async ({ id, creationOperationId, hostEpoch, cwd }) =>
+    new ManagedInstance({ id, creationOperationId, hostEpoch, cwd, session, extensionUiBroker: broker, eventCapacity: 20 }));
+  const host = new DockHost({ socketPath: join(root, "dock.sock"), registry });
+  context.after(async () => { await host.stop(); await rm(root, { recursive: true, force: true }); });
+  await host.start();
+  const created = await new DockClient({ socketPath: host.socketPath }).create(root, "report");
+  const work = registry.get(created.id);
+  const reconnect = holdNextAttachRead(work);
+  const ready = join(root, "ready");
+  const workMessage = { kind: "result", from: { relation: "child", id: "reporter", name: "Editor" }, preview: true } as const;
+  const content = [{ type: "text" as const, text: "Review findings" }];
+  session.emit({ type: "dock_conversation_frame", frame: {
+    type: "message.completed", data: { messageId: "report", role: "system", workMessage, content },
+  } });
+  const run = runPtyTui([process.execPath, join(process.cwd(), "dist/src/cli.js"), "--socket", host.socketPath, "attach", created.id], "work-message-refresh", ready);
+  await waitForPath(ready);
+  reconnect.hold();
+  (host as unknown as { closeStaleAttachStreams(id: string): void }).closeStaleAttachStreams(created.id);
+  // A report received by dock_wait lives only in that tool's result. Its text is opaque.
+  const waitResult = { type: "tool_result", toolName: "dock_wait", toolCallId: "wait", isError: false } as const;
+  session.history = [
+    agentRecord("wait", "tool", [{ ...waitResult, text: "Wait result" }], { toolName: "dock_wait", toolCallId: "wait" }),
+    agentRecord("earlier", "extension", [{ type: "text", text: "Another report" }], {
+      kind: "custom_message", customType: "dock-work-message",
+      workMessage: { kind: "result", from: { relation: "child", id: "namesake", name: "Editor" } },
+    }),
+    agentRecord("saved", "extension", content, { kind: "custom_message", customType: "dock-work-message", workMessage }),
+  ];
+  const details = "Review findings\n" + "Details\n".repeat(1500);
+  const waitText = "Wait result\n" + "Notes\n".repeat(1500);
+  session.conversationContent.set("fixture-wait", [
+    { ...waitResult, blockIndex: 0, text: waitText, offset: 0, blockComplete: false },
+    { ...waitResult, blockIndex: 0, text: "Wait conclusion", offset: waitText.length, blockComplete: true },
+  ]);
+  session.conversationContent.set("fixture-saved", [
+    { blockIndex: 0, type: "text", text: details, offset: 0, blockComplete: false },
+    { blockIndex: 0, type: "text", text: "Final conclusion", offset: details.length, blockComplete: true },
+  ]);
+  session.emit({ type: "conversation_checkpoint", history: session.getHistory() });
+  const before = work.snapshot().eventCursor.sequence;
+  for (let i = 0; i < 30; i++) broker.setStatus("phase", `step ${i}`);
+  await waitFor(() => work.snapshot().eventCursor.sequence >= before + 30, "Work has moved beyond the catch-up window");
+  reconnect.release();
+
+  const pty = await run;
+  const output = Buffer.from(pty.output, "base64").toString("utf8");
+  assert.equal(pty.status, 0, output.slice(-2000));
+  const screen = fullRedrawFrames(output).find(frame => frame.some(line => line.includes("Live updates resumed")))?.join("\n") ?? "";
+  assert.equal(screen.match(/Review findings/gu)?.length, 1, screen);
+  assert.match(screen, /\/work-messages/u);
+  assert.match(output, /Editor #2[\s\S]*Editor #1/u);
+  assert.match(output, /Final conclusion/u);
+  assert.match(output, /dock_wait.*tool result[\s\S]*Wait conclusion/u);
+});
+
 test("SSH TUI shows what a system prompt record changed and reads it in full from /context-changes (card #347)", async (context) => {
   const directory = await mkdtemp(join(tmpdir(), "alu-dock-pty-context-"));
   await chmod(directory, 0o700);
@@ -1686,6 +1747,32 @@ test("SSH TUI recovers a dropped event stream from its accepted cursor without r
   assert.match(output, /Status: running/);
   assert.equal(runtime.promptCalls, promptCallsBeforeDrop, "reconnecting must not resend the command");
   assert.equal((await client.status(created.id)).lifecycle, "active");
+});
+
+// Persistent review: an older /model picker switched another window's new session
+// to an ordinary model and turned off the Persistent mode chosen in that window.
+test("SSH TUI leaves the new session's model alone when a previous session's picker is confirmed", async (context) => {
+  const harness = await createHarness();
+  context.after(() => cleanupHarness(harness));
+  await harness.host.start();
+  const client = new DockClient({ socketPath: harness.socketPath });
+  const work = await client.create(harness.directory, "Original conversation");
+  harness.sessions.get(work.id)!.settle("done");
+  await harness.registry.get(work.id).waitForIdle();
+  const readyFile = join(harness.directory, "model-ready");
+  const pending = runPtyTui([
+    process.execPath, join(process.cwd(), "dist/src/cli.js"),
+    "--socket", harness.socketPath, "attach", work.id,
+  ], "model-replaced", readyFile);
+  await waitForPath(`${readyFile}.picker`);
+  await client.newSession(work.id);
+  await client.nameSession(work.id, "Fresh conversation");
+
+  const pty = await pending;
+  const output = Buffer.from(pty.output, "base64").toString("utf8");
+  assert.equal(pty.status, 0, output.slice(-2000));
+  assert.equal((await client.status(work.id)).executor.model?.id, "default");
+  assert.match(output, /session changed.*\/model/u);
 });
 
 test("SSH TUI resets from authoritative bootstrap and restores control when stream recovery has a replay gap", async (context) => {
@@ -3967,7 +4054,7 @@ interface PtyTuiResult {
 
 async function runPtyTui(
   command: string[],
-  action: "detach" | "work-responsive" | "hub-exit" | "hub-click-leave" | "hub-narrow" | "hub-signal" | "hub-signal-inventory" | "hub-new" | "hub-continue" | "hub-mouse-continue" | "hub-history" | "hub-history-forget" | "hub-adopt" | "editor" | "abort" | "queue-restore" | "queue-inflight" | "transport-close" | "stream-recover" | "external-stop" | "compact-detach" | "compact-queue" | "stage3" | "stage6" | "tree-branch-roundtrip" | "model-search" | "model-disconnect" | "history-flow" | "history-live-flow" | "flow-frame-stability" | "tool-fold" | "activity-stability" | "activity-streaming" | "command-handled" | "work-native-mouse" | "extension-dialogs" | "extension-replacement" | "extension-pending-attach" | "extension-response-retry" | "extension-reconnect" | "extension-refresh" | "extension-ended-meanwhile" | "context-changes" = "detach",
+  action: "detach" | "work-responsive" | "hub-exit" | "hub-click-leave" | "hub-narrow" | "hub-signal" | "hub-signal-inventory" | "hub-new" | "hub-continue" | "hub-mouse-continue" | "hub-history" | "hub-history-forget" | "hub-adopt" | "editor" | "abort" | "queue-restore" | "queue-inflight" | "transport-close" | "stream-recover" | "external-stop" | "compact-detach" | "compact-queue" | "stage3" | "stage6" | "tree-branch-roundtrip" | "model-search" | "model-disconnect" | "model-replaced" | "history-flow" | "history-live-flow" | "flow-frame-stability" | "tool-fold" | "activity-stability" | "activity-streaming" | "command-handled" | "work-native-mouse" | "extension-dialogs" | "extension-replacement" | "extension-pending-attach" | "extension-response-retry" | "extension-reconnect" | "extension-refresh" | "extension-ended-meanwhile" | "context-changes" | "work-message-refresh" = "detach",
   readyFile?: string,
   workingDirectory = process.cwd(),
 ): Promise<PtyTuiResult> {

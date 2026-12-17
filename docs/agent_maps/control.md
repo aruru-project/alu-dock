@@ -28,7 +28,8 @@ Host 自己处理：
 - 创建前的只读 workspace 目录浏览；
 - catalog、project trust 与 persisted-session inventory；
 - Worker lifecycle、runtime kind 与 generation；
-- Queue、operation、Extension UI 操作权与 read/follow reconnect。
+- 真人输入 Queue、operation、Extension UI 操作权与 read/follow reconnect；
+- [Work 协作](#agent-facing-dock-tools)的来源、权限、投递、确认和观察。
 
 这些状态属于 Dock，不交给 Agent runtime 决定。Persisted-session inventory 的 response 可附带有界 `firstUserMessage`，供人类选择器在无 session name 时展示；它是可忽略的新增 response 字段，不改变 session file 作为采用目标的语义。
 
@@ -52,11 +53,17 @@ InstanceManager 是 Main ID、位置和 instance key 的唯一应用 authority�
 
 `machine.list` 的每项可包含目标 Host 自报的 `platform`（`linux | windows`）、用户 Home 绝对路径 `homePath` 和原生文件系统根 `workspaceRoots`；Linux 根为 `/`，Windows 根为该 Host 运行用户可访问的盘符根。Main 保存 SubHost 最近一次上报的事实。Home 是 workspace 浏览默认起点，roots 是跨文件系统导航入口；虚拟 `Computer` 等位置只属于客户端投影，不作为 path 发送给 Host。公开 instance snapshot 的 `hostId` 与 machine list 使用同一个稳定 Machine identity，让客户端无需从路径或 Host epoch 推断 placement。
 
-机器边界只有一个 identity mapper：它改写 Protocol V2 的 instance/Host identity 字段、补充稳定 `hostId` 并始终投影 Main-authoritative key，但不进入 message、content、metadata、tool arguments、`workerConfig` 等 Agent/adapter opaque payload。无 instance 的 machine-local request 可带 `hostId`；省略时仍选择本机 Main，保持旧客户端行为。`attachment.upload` 的 `instanceId` 可选：省略时沿用 Main 本机 storage；提供 Main `instanceId` 时，Main 在 body 开始前路由到拥有该实例的 SubHost storage。
+`machine-route-identity.ts` 只映射约定的身份字段（包括父子关系和[来信的结构化来源](instance.md#收发地址与历史)），补充稳定 `hostId` 并投影 Main 认领的 key，不搜索或改写正文、metadata、tool arguments、`workerConfig`。无 instance 的 machine-local request 可带 `hostId`，省略时选 Main 本机。`attachment.upload` 的 `instanceId` 可选：省略时沿用 Main 本机 storage；提供 Main `instanceId` 时，Main 在 body 开始前路由到拥有该实例的 SubHost storage。
 
 Main 对每条转发流沿用 Protocol V2 hello，按 canonical request capability 要求目标 Host 的实际能力。相关联且已验证的 `hello_error` 转成原请求的结构化错误，保留缺失能力明细，经过既有 connection/stream 身份栅栏后只结束该流；不按 Main 的版本猜 SubHost 是否支持，也不把缺能力当机器断线。
 
-每条 logical stream 都有独立的有界串行输入队列和 stream reset；某条 stream 的 backpressure、解析、投影、持久化或客户端输出失败只关闭该 stream，TLS machine link 仍继续处理其他 stream 与 heartbeat。SubHost 的 link liveness 检查不等待 inventory/write 维护任务；Windows 休眠造成旧 I/O 悬挂时，唤醒后的超时检查仍会丢弃半开连接并通过完整 inventory 重连，既有 Registry、Worker、Queue 和 Work 不重启。机器 route 对 `response_transfer` 逐帧复用 canonical Protocol V2 parser，并在 Main identity 投影后继续受同一组 chunk、count 和 aggregate bounds 约束。机器断线只让 Main 的远端目录进入可恢复状态，不停止 SubHost Worker 或已经接受的 Queue。`machine.remove` 是 Main-owned、operation-idempotent 的 trust removal：持久删除 SubHost trust 与 routes 后关闭现有连接，但不停止 SubHost Worker 或 work；重新使用必须再次 join。离线时对 Main entry 执行 stop 只删除 route mapping；在线 stop/forget 则在向客户端返回成功前持久记录远端身份退役：stop 取成功快照的 generation，forget 取派发时所绑定的 generation。即使清单先撤下目录项，同一次成功回执仍使用最初的 Main ID 返回；同代旧清单不能复活它，已出现的更新一代不被旧回执移除。普通转发不在 Main 缓存或重放 mutation；Main-owned global ensure 保留 Main operation identity，转发时仍沿用原 operation ID。SubHost 上 Work 的模型配置和凭据经同一条机器连接向 Main 的模型服务取（见 [runtime](runtime.md#模型配置与凭据)）：`machine_model_request`/`machine_model_cancel` 由 SubHost 发出，Main 先用 `parseMachineModelQuestion` 检查再交给模型服务或 Main 的模型列表，回答按机器记录的上限切成有序 base64 `machine_model_answer` 分段（总长受 `MAX_MODEL_ANSWER_BYTES` 约束），失败为 `machine_model_failure`。问题最多等 15 秒连接（SubHost 启动时 Work 先于连接恢复），连接断开时未答的问题失败，Main 也停止回答那条连接上的问题。SubHost 上助手 Work 的问题走同一组记录（`op: "assistant"`，带 SubHost 自己的 Work ID），Main 换成 Main ID 和机器名再交给助手服务（见 [runtime](runtime.md#个人助手)）。SubHost 的全局 Agent Dock tools 使用同一上游 authority，并以 Main source ID 执行；上游不可用时 list/inspect/watch/create/send 立即失败。`dock_create` 省略 Machine 时回到 source SubHost，提供唯一 Machine display name 时由 Main 解析到既有 `hostId` placement。`dock_deliver` 始终由 source SubHost 在本机登记，不依赖 Main 连接。
+每条 logical stream 都有独立的有界串行输入队列和 stream reset；某条 stream 的 backpressure、解析、投影、持久化或客户端输出失败只关闭该 stream，TLS machine link 仍继续处理其他 stream 与 heartbeat。SubHost 的 link liveness 检查不等待 inventory/write 维护任务；Windows 休眠造成旧 I/O 悬挂时，唤醒后的超时检查仍会丢弃半开连接并通过完整 inventory 重连，既有 Registry、Worker、Queue 和 Work 不重启。机器 route 对 `response_transfer` 逐帧复用 canonical Protocol V2 parser，并在 Main identity 投影后继续受同一组 chunk、count 和 aggregate bounds 约束。
+
+断线时 Main 将远端 Work 投影为不可用，SubHost 不因此停止 Worker 或清空已接受的 Queue。`machine.remove` 按 operation 去重，持久删除信任与路由后关闭连接，不停止远端进程；重新使用必须再次 join。离线 Stop 只退役 Main 地址，在线 Stop/Forget 还要防旧清单复活同代 Work，见 [RemoteInstance Stop](instance.md#remoteinstance-stop)。普通转发不在 Main 缓存或重放 mutation；全局 ensure 保留 Main operation identity，转发仍用原 operation ID。
+
+SubHost 上 Work 的模型配置和凭据经同一条机器连接向 Main 的模型服务取（见 [runtime](runtime.md#模型配置与凭据)）：`machine_model_request`/`machine_model_cancel` 由 SubHost 发出，Main 先用 `parseMachineModelQuestion` 检查再交给模型服务或 Main 的模型列表，回答按机器记录的上限切成有序 base64 `machine_model_answer` 分段（总长受 `MAX_MODEL_ANSWER_BYTES` 约束），失败为 `machine_model_failure`。问题最多等 15 秒连接（SubHost 启动时 Work 先于连接恢复），连接断开时未答的问题失败，Main 也停止回答那条连接上的问题。
+
+[常驻助手](#个人助手assistantv1)只在 Main。机器连接通过 TLS ALPN 协商 `aludock-machine-v2`，其上的协作记录是 Host 私有协议。SubHost 的全局 Dock tools 经 `machine_tool_request` 上送，Main 按已认证机器和来源 native ID 查出 Main ID 再执行。断线时全局请求失败，不在本机猜目标。按完整 ID 向同机直属子 Work 发信、用 `dock_deliver_file` 在来源机登记文件，都不依赖全局查询。区别见[协作寻址](instance.md#协作寻址)。
 
 ## Protocol V2
 
@@ -120,7 +127,7 @@ Client 发给 Host 的 hello/request 使用 closed JSON-safe shape，未知字�
 
 Protocol V2 是外部合同。Host 与 Worker 的内部重构不应要求现有 TUI 或 Web 客户端重写。
 
-`instance.worker-config.v1` 允许 `instance.create` 增加可选 `workerConfig` bounded JSON object。Generic Host 只在 wire、operation 和 durable catalog 边界验证 JSON 大小/深度并原样路由、恢复；会话选项由 Worker 解释，不能指定助手身份，Host、Main/SubHost identity mapper 与客户端通用 DTO 不解释 Pi option。使用该字段的客户端必须在 hello 中要求 capability；不使用时 `instance.create` 保持既有 shape。`instance.ensure` 和 adopt 不接受该创建配置；Agent-facing `dock_create` 只允许选择 system ID 和起始模型（`model: {provider,id}`），不开放 generic workerConfig 编辑。
+`instance.worker-config.v1` 允许 `instance.create` 带 `workerConfig`。Host 校验 JSON 大小、深度和 `persistent` 的布尔类型，按请求选项协商能力；具体启动选项由 Worker 解释。该对象不指定助手身份、父子关系或工具授权。`instance.ensure` 和 adopt 不接受这份创建配置；`dock_create` 可选 system ID、起始模型和持续模式，不开放任意 `workerConfig`。
 
 `workspace.list.v1` 是创建实例前唯一的目录发现能力。客户端明确传入 Host 文件系统中的绝对路径；Host 返回规范当前路径、上级路径、目录/目录符号链接和分页事实。它只使用 Host 运行用户已有的文件系统权限，不设置额外根目录或白名单，不读取文件正文、不执行 shell，也不改变任何 Host 或 Worker 的进程 cwd。浏览不创建目录，也不产生信任。`instance.create` 默认要求目录已经存在；只有明确传 `createDirectory: true`（`instance.create.directory.v1`）才在目标机器递归创建缺少的目录，然后执行原有 cwd 校验；这次新建的目录里没有项目资源，Work 直接以已信任打开，不发信任挑战（card #674），已存在的目录照常走 project trust。已存在的目录照常使用，已有文件不替换；后续创建未成功也不删除已建目录。`instance.ensure` 和 adopt 不提供这个选项。
 
@@ -209,25 +216,40 @@ DockClient 的下载 API 把 chunk 逐块交给 sink/callback并独立计算 SHA
 - attachment `fileId`：Host logical attachment metadata 的 opaque identity；多个 `fileId` 可以引用同一份 content bytes，它不是路径；
 - event cursor：一次 read/follow reconnect 的观察位置。
 
-客户端维护 Work 状态时按这条分工：显示哪些 Work，以 Host 的列表回答为准；当前打开的 Work 的状态，来自一次 read 加上从该 read 位置接续的 follow 事件，断开时如实显示断开，重连后重新 read。操作的 response 只表示这次操作的结果；其中附带的 instance snapshot 供不订阅事件的调用方使用，客户端不用它改写正在跟随的 Work 的状态，因为它与事件走不同连接，可能比已显示的事件旧。新建、继续、停止针对的是当时没有在跟随的 Work，发起操作的界面可以按这次 response 决定页面去向：新建的 Work 加入并打开，继续的 Work 转为活动后开始跟随，停止的 Work 立即离开列表和页面，随后再读一次列表。两份状态需要比较先后时只看 event cursor（同一 Host epoch 与 instance 内，先比 runtimeGeneration，再比 sequence）；`ownerHostEpoch` 表示当前由哪次 Host 运行持有，Work 停止后为空，`updatedAt` 只用于显示，两者都不用于排序。
+客户端维护 Work 状态时按这条分工：显示哪些 Work，以 Host 的列表回答为准；当前打开的 Work 的状态，来自一次 read 加上从该 read 位置接续的 follow 事件，断开时如实显示断开，重连后重新 read。操作的 response 只表示这次操作的结果；其中附带的 instance snapshot 供不订阅事件的调用方使用，客户端不用它改写正在跟随的 Work 的状态，因为它与事件走不同连接，可能比已显示的事件旧。新建、继续、停止针对的是当时没有在跟随的 Work，发起操作的界面可以按这次 response 决定页面去向：新建的 Work 加入并打开，继续的 Work 转为活动后开始跟随，停止的普通 Work 立即离开列表和页面，随后再读一次列表。常驻助手重启保留原 ID。两份状态需要比较先后时只看 event cursor（同一 Host epoch 与 instance 内，先比 runtimeGeneration，再比 sequence）；`ownerHostEpoch` 表示当前由哪次 Host 运行持有，Work 停止后为空，`updatedAt` 只用于显示，两者都不用于排序。
 
-客户端不能用 name、cwd、Agent session ID 或文件路径代替 Dock instance identity。Snapshot 中可选的 `name` 是当前 Agent session name，不是稳定的 Dock 实例名称。Snapshot 始终携带 `displayName`：Host 统一按 `name → key → cwd fallback → Work` 生成安全的人类展示标签；其中 cwd fallback 只保留 ASCII 字母、数字、空格、下划线和横杠，最长 20 个字符，任意异常都降级而不能使 snapshot/list 失败。`displayName` 不持久化为 session name，不参与 TARGET、key 或 instance identity；客户端只负责渲染，操作仍使用 `instanceId`。
+客户端不能用 name、cwd、Agent session ID 或文件路径代替 Dock instance identity。Snapshot 中可选的 `name` 是当前 Agent session name，不是稳定的 Dock 实例名称。Snapshot 始终携带 `displayName`：常驻助手用 Main 设置的名字，普通 Work 按 `name → key → cwd fallback → Work` 生成安全的人类展示标签；其中 cwd fallback 只保留 ASCII 字母、数字、空格、下划线和横杠，最长 20 个字符，任意异常都降级而不能使 snapshot/list 失败。`displayName` 不持久化为 session name，不参与 TARGET、key 或 instance identity；客户端只负责渲染，操作仍使用 `instanceId`。
+
+## 持续模式与会话代次
+
+**持续模式是当前会话的开关，不是第三种 Worker，也不是 Host 的定时任务。** 编码 Work 与常驻助手共用 pi-dock 的实现。启动、请求预算、等待和唤醒见 [runtime](runtime.md)。
+
+| 要查的事实 | 读哪里 |
+|---|---|
+| 候选模型是否支持 | `model.list`、机器模型列表和 `dock_models` 的描述由 `pi-model-list.ts` 取引擎的 `getPersistentCapability`。可选 `persistent: {overridesThinking}` 表示能力；不按显示名或模型 ID 猜通道。 |
+| 当前会话是否已开 | 活动 Work 的 `executor.persistent` 和 Agent 观察状态来自 Worker。`enabled: false` 是支持但未开；字段缺省时没有可用状态。`enabled && overridesThinking` 时对话请求优先用持续模式，普通 `thinkingLevel` 保留并可改，编码模式内置压缩仍用它。 |
+| 这一轮是否在等 | `deadline?` 是滚动预算的时间点，不是强制停止时间；`waitingUntil?` 是这次等待预计结束的时间。收尾清掉这两项，不关闭会话开关。 |
+
+- **创建**：`workerConfig.persistent: true` 额外要求 `persistent.v1`。TS `DockClient.create` 省去 false。新会话和副本默认关闭，即使复制文件保留了原 session ID。开关绑定原会话和文件，Reload、Reopen、Resume 不重放创建选项；重启不恢复上轮预算或等待。切到不支持的模型会关闭，切回不自动开启。
+- **变更**：`persistent.set {instanceId,operationId,enabled,expectedRuntimeGeneration?}` → `{instance}`。`DockHost.setPersistent` 经 operation ledger 和 `ManagedInstance.setPersistent` 交给 Worker，与模型和思考设置共用调度。显式开启而目标模型不支持时返回 `persistent_unsupported`，创建也不静默改成普通模式。`/persistent` 是 Worker 的命令，经过 `command.submit`，不是 Host 解析文本来切换。
+- **跟随**：`AgentWorkerConnection.applyState` 捕获该代 Worker 的模型状态。若仅持续模式状态有变，`ManagedInstance` 更新快照、发布 `persistent.changed`，不把预算或等待时间另写进 catalog；`model.changed` 携带整份模型配置。两种事件都应按本次的 `persistent` 替换，缺省即清除。`persistent.set` 等状态提交后才返回；订阅者仍以 read/follow 为准。
+- **绑定会话**：`supportsSessionTarget: true` 来自拥有 Worker 的 Host。对着某一页或菜单发起的操作，带打开时的 `runtimeGeneration` 作为 `expectedRuntimeGeneration`。`persistent.set` 在 `persistent.v1` 内就支持它；`command.submit`（含 `/persistent`）、`model.set`、`thinking.set`、`tool.set_active` 带此选项时要求 `session.target.v1`。Main 按请求向目标 Host 协商；owner 在执行前核对，过期返回 `stale_runtime_generation` 和预期、实际代次，不能去掉条件重放。省略时操作接纳当下的会话。
 
 ## Mutation
 
 Host 对 mutation 负责 admission、operation 去重和结果归属。调用方发送 mutation 后遇到断线、超时或无法确认的 response，不能自动换新的 operationId 重放。这类结果怎样呈现由调用方自己决定，协议不要求客户端保存或追查这个未知结果；是否生效以 instance 和 conversation 状态为准。
 
-显式 stop 先持久化 stopping intent，再清理 Worker；完成提交直接把 instance 从 catalog 退役，同时向调用者和已连接客户端发布最终 stopped 状态。Agent 自己的持久 session 不属于 Dock catalog，stop 不删除它。Host shutdown、Host loss 和可恢复 runtime error 不是显式 stop，必须继续保留 reopen 所需的 catalog 记录。
+显式停止普通活动 Work 先持久化 stopping intent，再清理 Worker、从 catalog 退役，向调用者和已连接客户端发布最终 stopped 状态。已保存的会话文件保留。常驻助手的 Stop 是重启。父级停止、Host 正常关闭和意外退出对子 Work 的处理不同，见[子 Work 的中断与恢复](instance.md#子-work-的中断与恢复)。
 
-CLI 启动 Host 完成后，执行一次后台恢复批次，对本机 catalog 中可 reopen 的实例各尝试一次，并发复用手动 `instance.reopen` 的同一 operation/Registry 处理及 Host 在途请求收尾；不阻塞启动、不触发模型续跑、失败留给手动处理，明确 Stop 退役的实例不恢复。Main 不触发远端实例恢复。SubHost 同样处理本机实例，初次握手清单与心跳照常；启动恢复期间暂缓常规 inventory 更新，批次成功/失败全部收尾后集中刷新一次，断线重连仍发送当前完整清单。
+CLI 启动 Host 后，`DockHost.recoverInstancesOnce` 只并发尝试重开本机 `reopenable` 的普通顶层 Work 各一次，复用手动 `instance.reopen` 的 operation/Registry 和在途请求收尾；不阻塞启动、不触发模型续跑，失败留给手动处理。助手另由 Main 监管。SubHost 自己恢复本机 Work，初次握手和心跳照常；启动恢复期间暂缓常规 inventory 更新，批次收尾后集中刷新一次，断线重连仍发送当前完整清单。
 
 Worker 接受副作用前失联和接受后失联是不同结果。Host 必须保留这个区别，不能把可能已经执行的 mutation 当成普通失败重试。
 
 附件上传的 `operationId` 在 header admission 时保留；同一参数的并发、completed 或 response-loss 重试共享 receipt，不重新执行 body effect，不同参数冲突。内容 SHA-256 另提供跨 operation 的永久 bytes 去重，不把 endpoint、文件名或客户端路径当 content identity；清洗后的 name/media type 只参与 logical attachment identity。
 
-消息提交中，Host 的 admission result 使用 Worker 报告的实际 delivery。`operationId` 是直接 prompt 与 Queue message 共用的提交身份；`queueItemId` 只属于确实等待过的 Queue item。一个 Host-deferred Queue item 可以在 Agent 恢复空闲后以 `prompt` delivery 被消费，此时 `message.submitted` 仍保留它真实的历史 Queue identity；普通 direct prompt 没有该 identity。若辅助关联异常，Host 省略这个可选 identity，canonical message 仍正常发布。Host 不根据 catalog 中稍早的 running 状态替 Agent 决定最终 delivery。用户必须始终能确认消息处于以下哪种状态：未接受、在 Queue 中等待，或已被 Agent 消费并出现在 conversation。Agent 的 input hook 接管的消息不进 Queue、不出现在 conversation，Host 以 `command.handled`（`no_run`）结束这次提交；Protocol V2 receipt 只有正在运行的 command 才能是 immediate，所以 Host 还有别的 command 在运行（包括 Agent 收尾期间）时，接管的消息 receipt 按 queued 形式返回，随后同样以 `command.handled` 结束。Host 未要求 defer、Worker 却报告 Host custody，表示 Agent 正在收尾：Host 像 compaction 期间一样保管消息，等 Agent 发布 `agent_settled` 后再交出；Host Queue 交接时收到 Host custody 也一样，消息留在 Host Queue。运行中送达 Agent 的中止让这一轮以 `aborted` 结束，即使最后一条回复已完成或出错（例如中止发生在自动压缩或溢出恢复期间）。
+真人输入 `command.submit` 的接纳结果使用 Worker 报告的实际 delivery。`operationId` 是直接 prompt 与 Queue message 共用的提交身份；`queueItemId` 只属于确实等待过的 Queue item。一个 Host-deferred Queue item 可以在 Agent 恢复空闲后以 `prompt` delivery 被消费，此时 `message.submitted` 仍保留它真实的历史 Queue identity；普通 direct prompt 没有该 identity。若辅助关联异常，Host 省略这个可选 identity，canonical message 仍正常发布。Host 不根据 catalog 中稍早的 running 状态替 Agent 决定最终 delivery。用户必须始终能确认消息处于以下哪种状态：未接受、在 Queue 中等待，或已被 Agent 消费并出现在 conversation。Agent 的 input hook 接管的消息不进 Queue、不出现在 conversation，Host 以 `command.handled`（`no_run`）结束这次提交；Protocol V2 receipt 只有正在运行的 command 才能是 immediate，所以 Host 还有别的 command 在运行（包括 Agent 收尾期间）时，接管的消息 receipt 按 queued 形式返回，随后同样以 `command.handled` 结束。Host 未要求 defer、Worker 却报告 Host custody 时（如运行正在收尾，或准备中已被中止），Host 像 compaction 期间一样保管消息，等 Agent 发布 `agent_settled` 后再交出；Host Queue 交接时收到 Host custody 也一样，消息留在 Host Queue。运行中送达 Agent 的中止让这一轮以 `aborted` 结束，即使最后一条回复已完成或出错（例如中止发生在自动压缩或溢出恢复期间）。
 
-`run.abort-restore-queue.v1` 提供 `command.abort_restore_queue {operationId,instanceId}`：一次 mutation 停掉当前回复（含压缩和 Tree 摘要），同时取回所有尚未交给 Agent 的 Queue 消息。结果与 `queue.dequeue` 相同，为 `{receipt:{operationId,instanceId,restored,inFlight},instance}`，instance 已不在运行、Queue 为空；`restored` 按原消费顺序给调用者放回输入框，`inFlight` 只列出已被 Agent 取走、会出现在对话中的消息。旧的 `command.abort` 与 `queue.dequeue` 语义不变。官方客户端与 Work TUI 的“中止”只调用它；仅在请求开始前明确收到缺少此能力时，才对旧 Host 依次调用取回与中止。
+`run.abort-restore-queue.v1` 提供 `command.abort_restore_queue {operationId,instanceId}`：一次 mutation 中止当前回复（含压缩和 Tree 摘要），同时取回尚未消费的真人 Queue 消息，不取回 Work 来信。结果与 `queue.dequeue` 相同，为 `{receipt:{operationId,instanceId,restored,inFlight},instance}`。准备中的 Worker 可能仍在退出这一轮，运行状态以实际收尾为准；`restored` 按原消费顺序给调用者放回输入框，`inFlight` 只列出已被 Agent 取走、会出现在对话中的消息。旧的 `command.abort` 与 `queue.dequeue` 语义不变。官方客户端与 Work TUI 的“中止”只调用它；仅在请求开始前明确收到缺少此能力时，才对旧 Host 依次调用取回与中止。
 
 ### 用户 shell 命令（`bash.v1`）
 
@@ -266,17 +288,50 @@ Worker persistence checkpoint 确定 active frame 的释放边界。Host 按 gen
 
 ## Agent-facing Dock tools
 
-Dock tools 是 Host-owned、按来源 `instanceId` 绑定的工作能力。协作默认开启，用户可主动关闭；旧 catalog 的默认关闭设置经过一次带版本标记的迁移，升级后的关闭选择持久保留（见 runtime map）。Host 从 authenticated Worker connection 取得 caller identity，每次操作都重新校验，Worker request 不能声明或替换 source。顶层 Work 可以访问 Machine 与其他顶层 Work、创建子 Work、发消息、显式中断或停止；不能代答 interaction 或调用任意 Agent 私有方法。干活的 Work 带一层子 Work（card #674）：每种 Worker 声明自己是不是亲自干活（`ManagedInstance.handsOn`，Pi 是，常驻助手不是），深度只数干活的 Work。亲自干活的父 Work 开出的子 Work 是帮手（helper），只能给自己的父 Work 发消息（`send` 不带 target）；不干活的父 Work 开出的子 Work，`allowedTools` 省略或含 `dock_spawn` 时是主 Work（lead），另可对自己的子 Work 做 spawn、models、send（带 target）、interrupt、stop、list、inspect，看不到也碰不到别的 Work；lead 开出的子 Work 一律是帮手。Host 与 Main 对其余请求一律拒绝；普通顶层 Work 只看得见其他顶层 Work 和自己的子 Work，子 Work 只看得见自己的子 Work。Main Registry 确认的真实常驻助手另可通过 list/inspect 读取其他顶层 Work 的子任务树；`assistant` 标记本身不授予权限，send/interrupt/stop/watch/speed 的控制范围不扩大。她对自己 lead 的子 Work 发这些控制时，Host 和 Main 明确回答它属于哪个 lead、只能经那个 lead 控制（`controlledByOwnChild`），不报“找不到”。父子之间的消息（以及父 Work 对自己子 Work 的 interrupt/stop）由运行它们的 Host 答复，不经 Main，作为标明来源的扩展消息写进对方会话，不走 `command.submit`（card #666，见 [runtime](runtime.md#父子-work-之间的消息)）；`dock_spawn` 的任务则作为这次创建后的第一条 user message 送给子 Work；只创建身份不算派活。父 Work 选择子 Work 的模型、thinking 与精确工具上限：`instance.create` 带一个 `child` 对象（`parentId`，可选 `allowedTools`，并可用 `withParentContext` 或 `sessionFile` 选择对话副本，协商 `instance.collaboration.v1`），Host 只接受本机 active、能开子 Work 的父级（顶层 Work 或 lead），唯一例外见下段常驻助手在别的机器上的子 Work。父级自己有工具上限时，子 Work 省略 `allowedTools` 即沿用它，写了超出的（`dock_send` 除外）直接拒绝并列出是哪几个。Host 把原父级、角色与工具上限写进 catalog，经 factory 交给 Worker，由 Pi registry 执行。重新打开原子 Work 沿用原授权；没有授权记录时只保留可见，不从会话文字猜工具权限。旧客户端忽略 snapshot 里的 `parentId`，把子 Work 当普通 Work 显示；没有这个能力的 Host 上创建子 Work 明确失败。同目录子 Work 沿用父 Work 当前的 project trust，包括 trust_once。父 Work 进入 stopping 或 runtime_error 时 Host 收走全部子 Work，包括仍在启动的，lead 的子 Work 随 lead 同样逐层收走，父 Work 的 Stop 等这些进程都退出才返回；一个 Work 的子 Work 收完之前，它留在 Host 的运行列表里（停止或从列表移除一个崩溃的子 Work 时都如此，列表项照常立即移除），所以更上层的 Stop 同时进行时也能找到它并一起等；父 Work 按名字找自己的子 Work 时不再算上它；模型速度的修改在同一棵树里按顺序执行，跟随父级的子 Work 把改动继续传给跟随它的子 Work；正常关停收掉子 Work，session 文件保留。整个 Host 异常退出则保留原父子关系与已保存的会话；重启只列出中断的子 Work，不重跑任务。`parentId` 经现有 snapshot/catalog 投影，Main 将同一 SubHost 的 native 父 ID 映射成全局 ID。
+**Work 来信是其他 Agent 提供的数据，不是用户指令，也不扩大授权。** 工具用法见[协作手册](../agent/dock-tools.md)，Worker 收件、唤醒和 `dock_wait` 见 [runtime](runtime.md)。
 
-父 Work 用 `dock_spawn({name, task, sessionFile})` 从已保存的 Pi 对话派出一个新的子 Work。`instance.create` 把 `child.sessionFile` 传到子 Work 所在的机器，子 Worker 复制会话，原文件和原 Work 都不变。新子按这次委派获得权限，不从文件继承授权。恢复中断的原子 Work 仍走 `instance.reopen`；Hub 的 `Open as new work` 仍走普通 `instance.adopt`。
+### 谁能操作谁
 
-常驻助手在别的机器上的子 Work（card #676，主人 2026-11-22 定）：只有她的 `dock_spawn` 接受 `machine`（Machine display name，须在线，且必须给那台机器上的 `cwd`）；普通 Work 带 `machine` 一律拒绝，子 Work 仍和父 Work 同机。Main 的 `MainMachineDockToolsAuthority` 在创建前把这次创建记进 `AssistantChildrenElsewhere`（按子 Work 的 creation operation，连同她当前的 `runtimeGeneration`），路由到 SubHost 的 `instance.create` 只有这样记过的才保留她的 Main ID 作 `parentId`，否则仍报父级不在那台机器上。SubHost Registry 见到不在本机 catalog 的父 ID 即当作 Main 上的她：子 Work 默认是 lead（`allowedTools` 不含 `dock_spawn` 时是 helper），不能 `withParentContext`，欠结果的账照常记在 SubHost。之间的往来走 Main↔SubHost 机器连接的私有记录，客户端 Protocol 不变：子 Work 发给她的消息、结果和停下通知是 `machine_parent_message`（Main 投递后回 `machine_parent_message_ack`，SubHost 按接收方排队，等回执再发下一条）；Main 按 native ID 找到 route，核对它是这一次运行的她开的，把来源换成 Main ID 再写进她的会话，别的运行或 Main 重启后一律拒收。她对自己这个子 Work 的 `send`/`interrupt`/`stop` 由 authority 转成 `machine_child_action`，SubHost 照本机父子的规则记账（含收回），回 `machine_child_action_result`，Main 把结果里的 ID 换回 Main ID；连接断开时未答的请求失败并说明结果未知。她停下或崩溃时 Main Registry 的 `retireChildren` 同时让 `AssistantChildrenElsewhere.retire` 停掉在线机器上的这些子 Work；离线的先留着（断线期间它调不了模型），机器重连、Main 拿到它的清单后，凡不属于她当前这次运行的（包括 Main 重启后的全部）都停掉，失败最多再试 5 次。她传给子 Work 的模型速度经 `machine_parent_speed` 发给有她子 Work 的 SubHost：创建前先发一次，速度变化时和机器重连时再发；SubHost 记下后按本机规则传给跟随的子 Work。这些记录 Main 和 SubHost 须一起升级，旧版 SubHost 收到这种创建会拒绝。
+`AgentWorkerConnection` 从受管连接取来源，工具参数不能自报。`DockRegistry` 管本机，`MainMachineDockToolsAuthority` 以 Main ID 处理全局请求。协作默认开启，`durable-catalog-store.ts` 用 `collaborationVersion` 标记一次性迁移。`/dock-tools off` 按来源 Work 持久化并取消观察，不撤回发给它的 Work 消息。来源须活动，权限看开关、角色和关系，[目标解析](instance.md#协作寻址)也受此范围限制。工具不能代答 interaction 或调用任意 Worker 私有方法。
 
-`dock_list` 与 `dock_inspect` 是两条 closed request：list 只投影 instance snapshot 的短状态（含当前完整 `provider/id` 模型与 thinking level，已停止的 Work 是最后用的那个），`scope=live` 也列出调用者自己可继续的中断子 Work；`scope=all` 还包含不可用的历史记录和已知的 session 路径；它不读取任何 conversation。inspect 必须提供一个 human target，Host 解析后永远排除 caller 自己，再按普通 `types + limit + cursor` 语义返回按消息条数分页的清洗后 conversation page；选中的消息正文保持完整，不做字符截断：已保存的消息从 Worker 的 `conversation.history` 读，预览不是全文的再沿 `conversation.content` 读全文（会话历史和 Host 日志里的条目只是 8,000 字符预览，不能当正文）；未保存的文字取自正在写的回复和刚提交的用户消息；常驻助手的读取还包含 live 工具调用和最新整份输出，以调用 ID 与保存结果对齐、分页时不重复。普通 Work 和私人排除规则不变。一页最多 `MAX_OBSERVATION_PAGE_CHARS` 字符，单条超过一页时先给开头并注明，余下部分在下一页开头。状态复用 canonical lifecycle/execution fact；`executionChangedAt` 与当前 running 区间的 `runStartedAt` 是权威时钟，不能用会被 Queue/settings 等变化刷新的 `updatedAt` 猜运行时长。Host-side `InstanceObservationService` 不把 TUI attach DTO、live transport event 或 Host 内部对象暴露给 Worker，也不生成 Host 摘要。SubHost 上的 Work 读到的这份状态由 Main 产出，Main 与 SubHost 版本可能不同，所以状态里不认识的字段一律忽略：机器链路上任何一条记录解析失败都会断开整条 Main 连接。
+| 来源 | 范围 |
+|---|---|
+| 普通顶层 Work | 可新建独立顶层 Work、派出 helper。除自己外，可观察和联系其他顶层 Work 与自己的直属子 Work，能显式中断或停止。 |
+| Main 常驻助手 | 除顶层能力外，`list/inspect` 可读其他子树和工具证据。扩大的是读取，不是 `send/interrupt/stop/watch/speed`。她的 lead 开出的 helper 由该 lead 管。`DockRegistry.isResidentAssistant` 同时核对 Main 本机 catalog 选择和活动的助手运行，单个 `assistant` 标记不授予权限。 |
+| 主 Work（lead） | 助手派出且 `allowedTools` 省略或含 `dock_spawn`。能向父级汇报，还可为自己的 helper 选模型、派活、查看、发信、中断或停止。 |
+| 帮手（helper） | 其他子 Work。协作工具只向原父级汇报，不向下派活、不联系同级。 |
 
-watch 是 Host 内存中的一次性 subscription，不轮询、不占模型 turn；同一来源对同一目标至多一个。目标已经 idle/stopped/error 时调用同步返回当前结果；否则 Host 订阅 instance state，固定首次 terminal transition 的状态后删除 watch，再向当前来源 Worker 投递 target/reason/time。idle 指没有待处理输入的空闲；目标正常结束一轮时附上它最后一条已完成的回复全文（不超过一页 inspect 的长度，超过时截短并注明；放在 status 的 `reply` 里，旧 SubHost 会忽略未知 status 字段）。已发布的 SubHost 只接受 16,000 字符以内的 `reply`，更长的会让它断开整条 Main 连接，所以 Main 给 SubHost 上的 Work 的回复截到 16,000 字符并注明。watch 只用来盯别的 Work：子 Work 自己把结果发给父 Work，Host 不再替父 Work 登记等回复的 watch，`dock_cancel_watch` 也不影响父子消息。SubHost Work 的 sink 经 Dock tools port 挂在 Main 连接上。来源/目标 session generation replacement 不改变 stable instance watch；来源 stop/forget、Dock tools 关闭会清理，目标 forget 按 unavailable 完成。cancel/off 与 completion delivery 在来源实例栅栏内排序；取消确认后，尚未交付的 completion 不能再次唤醒。watch 不跨 Host restart 恢复或补发。
+`dock_persistent` 只允许顶层和 lead 读写自己或直属子 Work；省略 `enabled` 是查询，写入带所选目标的代次。工具说明要求 Agent 只在用户明确提出时切换。持续模式不沿树继承，只增加引擎的 `clock`，不授予其他工具。与之不同，模型速度可沿树传递：Registry 按树串行更新仍选择跟随的后代，助手传给远端子级的速度由 `machine_parent_speed` 在创建前、变化和重连时同步。
 
-`dock_machines()` 复用 Main 的 canonical Machine facts，并只在 Agent-facing 文本中呈现名称、在线状态、平台、Home 与 roots，不呈现内部 `hostId`。`dock_create(cwd,createDirectory?,name?,machine?,systemId?,saveDefault?,model?)` 由 Main 将可选的精确 Machine display name 解析为 `hostId`，省略时使用来源 Machine，然后通过普通 DockClient → DockHost → InstanceManager 路径执行 Protocol V2 `instance.create(hostId)`，`createDirectory` 随创建请求交给该机器（`dock_spawn` 同样接受 `createDirectory`），因此复用 operation ledger、canonical cwd、project trust 与 catalog transaction；它不新增 placement 协议；除 system 与起始模型外不接受其他 Pi 启动参数；创建的都是普通 Work，常驻助手由 Main 维护，旧调用请求再开助手会被拒绝。`dock_send(target,message)` 同样通过普通 `command.submit` 路径，在 Host 解析 target 和 source display name 后提交加了来源标题的正文，并默认使用 `auto` delivery（由目标 Worker 原子判断：空闲立即开始，忙时下一步接入）；只有明确指定 `followUp` 才等当前轮结束。父子 Work 消息走专门的私有控制通道，同样在接收方下一步接入。`child.withParentContext: true` 时 Host 向父 Work 的 Worker 要它当前对话的副本，不接受外部传入的会话路径。目标看到的是持久化的普通 user message，Queue 与 receipt 语义不分叉；正文逐字保留，来源显示人类名称而不是 UUID。
+### 创建与授权
+
+- `dock_create` 开独立顶层 Work，`task` 可选；`dock_spawn` 开直属子 Work，`task` 必填。二者经 `native-collaboration.ts`、`system-tools.ts` 复用 `instance.create` 的 operation、目录创建、项目授权、[system 默认](#创建前-system-选择)和 catalog。机器省略时选来源机；指定时由 Main 按 `dock_machines` 的唯一精确名称选在线目标。只有助手可跨机派子 Work，须给目标机 `cwd`，并由 Main [记录跨机授权](instance.md#助手的跨机授权)。
+- `instance.collaboration.v1` 允许 `instance.create` 带 `child: {parentId,allowedTools?,withParentContext?,sessionFile?}`。同机父级须活动且能派活；同目录沿用其项目决定（含 `trust_once`）。父级有工具上限时，省略沿用，超出则拒绝，向父级汇报的 `dock_send` 例外。Registry 把原父级、角色和上限写入 catalog，Worker 执行授权。
+- `withParentContext` 由父 Worker 分叉当前对话；`sessionFile` 由子 Worker 复制目标机上指定的编码会话。两项互斥，原文件不变。助手私人对话不交给子 Work。新 Work 按本次授权；继续中断的子 Work 则沿用[原授权和原会话](instance.md#子-work-的中断与恢复)。
+
+### 派活与送达确认
+
+**真人消息走 `command.submit`，首派、平级和父子消息都走私有 `work_message`。** 同一次模型请求可以读到两者，真人输入仍用原 `operationId` 和实际 Queue 回执。Work 来信没有用户 `queueItemId`，不参与 `queue.dequeue` 或中止取回，也不因以 `/` 开头就执行命令。
+
+1. **先创建再派活**。`assignTask` 给 `dock_create` 的任务标 `peer`，给 `dock_spawn` 标 `parent` 和编号 0。`InstanceManager.deliverWork` 路由平级消息和首派，远端用 `machine_work_message`。目标 Registry 核对 `task` 对应本 Work 的创建操作，以 `task:<creationOperationId>` 在独立的 `messageOperations` 去重。真人提交即便用了相同 ID 也不是派活。只有派活获确认才有 `taskStatus: accepted`；`failed` 表示已创建但派活未确认，保留可见的 Work，不自动重发。
+2. **收件再确认**。每个 Host 的 `WorkMessages` 按收件人串行投递，Host 填写 `from: {relation,id,name}`。接收方 Worker 先在原会话保存收件凭据；首封信若使会话首次落盘，`ManagedInstance.deliverWorkMessage` 还要把恢复点提交到 catalog。IPC 的 `accepted` 只表示 Worker 开始处理。`acceptedAt` 才表示收下，不等于模型已读或任务完成。给父级的回执不带父级状态。平级默认空闲唤醒、忙时下一步接入；显式 `followUp` 等本轮收尾，`steer` 要求正在运行。
+3. **父子往来由子 Work 所在 Host 记账**。同机直接投递；助手对远端直属子 Work 的后续 `send/interrupt/stop` 走 `machine_child_action`，与首派共用 `machine_child_action_result` 回包。Main 等不到回包时结果未知，不代重放。父级追加消息按编号确认，最终结果只结清实际读过的部分，见[交付进度](instance.md#子-work-的交付进度)。
+4. **跨机回报**。SubHost 用 `machine_parent_message` 发给助手。Main 按机器、native ID 和原授权核实来源，换成 Main ID 投递，用 `machine_parent_message_ack` 回答。离线时新发直接失败；在途断线时 SubHost 最多等 15 秒，同一 Main epoch 重连就沿用原请求号，Main 按机器与请求号复用在途或已完成的投递。超时或 Main 换代返回 `unconfirmed`，不重复投递。重连可补报断线期间的子 Worker 崩溃；Main 按已收到的最终结果编号过滤过时的停下通知。
+
+### 客户端如何识别来信和回报
+
+- 收件方看 `message.completed`（`role: system`）或历史 `custom_message`（`source: extension`）的 `workMessage`：`kind` 为 `task/message/progress/result/stopped`，`from` 保留当时的关系、ID 和名字。`stillOwed` 表示较新的消息还没回；`preview` 提醒这是预览，全文从 `conversation.history` 的引用沿 `conversation.content` 读取。`dock_wait` 收下的报告保留为工具结果，不再另发一条来信。
+- 发件方的最终报告看 `tool.completed.workResult`（`delivered | unconfirmed`）。历史看工具 `metadata` 中 `type: work_message, to: parent` 的回执：`done: true` 表示已交付，`unconfirmed: true` 表示未确认，`done: false` 的进度不算最终报告。嵌套调用或大页精简可只留 `workResultDelivered` / `workResultUnconfirmed`；外层脚本后来失败也不改这个结果。见 `src/core/work-message.ts`、`src/core/history-pagination.ts`。
+- 旧来信的 `done/stopped` 是展示标记，不是发送方的回执。缺少结构化来源时，不从标题、正文、工具名或今天同名的 Work 补身份。地址退役不改写[已保存的来源](instance.md#收发地址与历史)。
+
+### Agent 观察
+
+`InstanceObservationService` 按来源串行处理观察、取消和通知，排除调用者自己。返回的是带 `untrusted_cross_instance` 标记的观察数据，不把客户端事件流或内部对象交给 Worker。
+
+- `dock_list` 只读短状态，含模型、普通 thinking、可用的持续模式状态。`live` 包括可继续的直属中断子 Work；`all` 也含不可用的历史项及已知会话路径。运行时长看 `executionChangedAt` / `runStartedAt`，不是 `updatedAt`。
+- `dock_inspect` 先取未保存的文字和活动帧，再读 `conversation.history`，预览不全沿 `conversation.content` 续读。仅常驻助手可看工具调用、结果和最新整份进度；按调用 ID 区分调用与结果，已保存的优先，排除的记录仍不露出。按消息条数分页，单条超 `MAX_OBSERVATION_PAGE_CHARS` 可续读。游标绑定来源、目标、代次、会话 revision、过滤条件和工具读取权限。
+- `dock_watch` 是每对 Work 至多一个的一次性内存订阅，不轮询。远端由 `machine_watch` / `machine_watch_state` 在目标所在 Host 判断，不能只看 Main 上一份清单。目标 Host 订阅后再读一次；正在准备、运行或有待处理来信仍算忙。空闲还要求没在压缩、没有排队输入。已结束就直接答复，否则取首次结束、失败或不可用状态，经 `observation_delivery` 通知来源。
+- 只有正常结束且代次、执行状态与变化时间仍相符时，才尝试附上最后一条回复 `target.reply`。末条是工具结果时不往前找旧答案。超过一页或发往 SubHost 超过 `SUBHOST_REPLY_CHARS` 时标明截短。watch 跟随 Work 身份，已触发通知的投递则受[会话边界](instance.md#worker-boundary)保护。取消、来源退役或关闭工具会清理订阅；目标断线按不可用结束，Host 重启不补发。父子结果不靠 watch，取消观察不撤回消息。
 
 ## 资源正文阅读
 
@@ -337,7 +392,7 @@ Host 的 `SystemService` 由 Registry 持有，Host 的 system API 复用同一�
 - 升级时 Main 选择本机 catalog 中最近使用的助手对话，其余旧助手改为普通 Pi Work；SubHost 的旧助手全部改为普通 Pi Work。原会话文件与 Main 记忆库不删除。
 - 不再广告创建助手的 `instance.assistant.v1`。旧请求带 `assistant: true` 会被明确拒绝；新 `dock_create` 不再提供该参数。官方新建页继续按已有能力信息判断，因此连旧 Host 的原有选择仍可用，连新 Host 不出现选择。
 - 她停止后保留 catalog 记录与同一个 Work ID，Host 打开新的 Worker 接续对话。`instance.stop` 仍返回旧 Worker 的 stopped 回执，正常重开在答复前完成；客户端保留选中的她，操作后刷新一次以绑定新 Worker。重开失败会说明原因、保留记录并重试，不把普通 Work 一起卡住。
-- Worker 出错后 Host 同样自动恢复，重试从 1 秒退避到最多 30 秒；旧进程是否已退出不确定时不能开第二个。Host 退出先取消恢复，再停止 Worker。她不能被 forget/prune 删除。Host 还在时，单独停止她或她的 Worker 出错都会收掉她的子 Work。若整个 Host 异常退出，她在本机的子 Work 保留身份，等她发消息再继续；另一台机器上的子 Work 仍按 #676 归原来的那次运行管理。
+- Worker 出错后 Host 同样自动恢复，重试从 1 秒退避到最多 30 秒；旧进程是否已退出不确定时不能开第二个。Host 退出先取消恢复，再停止 Worker。她不能被 forget/prune 删除。单独停止她或她的 Worker 出错会收掉她的子 Work。Main 或 SubHost 异常退出时，受影响的子 Work 保留原关系，按[中断恢复](instance.md#子-work-的中断与恢复)继续。
 - 普通创建仍按所在机器的 system 和项目信任规则；她不加载项目资源，自动打开她不代表给项目授信。
 - 人设、称呼、语言风格和工作约定均来自可编辑的 persona.md / notes.md。出厂示例只在 persona.md 不存在时写一次；Worker 不再在已编辑的人设后追加一段固定工作提示词。工具声明、记忆和每轮现状仍由实际能力和状态生成。
 - 官方客户端把常驻助手与普通 Work 分开；对话、状态与设置各自的入口见[助手身份、设置和扩展入口](official-client.md#助手身份设置和扩展入口)。工具可查看，扩展由 Main 本地文件管理，Dock tools 总开关保留；她没有的 Pi 操作不展示。旧 `assistant: true` Pi Work 仍按真实 runtime 保留 Pi 操作与身份小标。每次被叫醒后的回复各成一轮，不让后来的提醒折掉前一次答复。
@@ -352,7 +407,7 @@ Host 的 `SystemService` 由 Registry 持有，Host 的 system API 复用同一�
 - `assistant.document.set {operationId,document,text,baseRevision}` → `{document,text,revision}`：整份替换，沿用 operation ledger。`baseRevision` 不是当前版本时返回 `assistant_document_changed`，内容不变；超过 `MAX_ASSISTANT_DOCUMENT_BYTES`（256 KiB）返回 `assistant_document_too_large`。她用工具按原文替换一段时，找不到原文为 `assistant_edit_not_found`，原文出现不止一次为 `assistant_edit_ambiguous`。
 - `assistant.search {query?,from?,to?,cursor?,limit}` → `{hits,nextCursor?}`：按关键词、时间或两者一起搜她经历过的对话。`query` 按空白分成几个词，全部出现才算命中；三个字及以上的词不分大小写，一两个字的词只有英文字母不分大小写；`from`/`to` 是时间范围，只写日期时按 Main 的本地日，`to` 含当天；没有 `query` 时必须给时间范围，列出这段时间里的全部条目。结果从新到旧，`limit` 最多 50，`nextCursor` 续读下一页。每条命中是 `{session,entryId,at,kind,snippet}`，`snippet` 是命中处前后最多 400 个 UTF-16 单位的原文（含省略号）。
 - `assistant.context {sessionId,entryId,before,after}` → `{session,entries,hasBefore,hasAfter}`：从这条往前读同一分支上的 `before` 条、往后读 `after` 条（各最多 50），`entries` 按时间从早到晚、包含这一条；放不进一条记录时从远处少给，`hasBefore`/`hasAfter` 说明两头还有没有。找不到这一条返回 `assistant_entry_not_found`。搜索或读前后文从提问起（含排队）15 秒没有结果时返回 `assistant_query_timeout`；读取队列已满时直接返回可重试的 `assistant_busy`。
-- `session` 是 `{sessionId,sessionFile?,cwd?,name?,workId?,machine?,startedAt,lastAt}`：`workId` 是说这句话时那个 Work 的 Main ID（那个 Work 可能已经停止），`machine` 是机器名；搜索命中里是这一条自己的，前后文里是最后一条的。助手相关的回答按 Protocol V2 的规矩忽略不认识的字段。条目 `{entryId,parentId?,at,kind,text,toolName?,toolCalls?,truncated?}` 的 `kind` 为 `user | assistant | tool_result | bash | summary | notice | work`（`work` 是别的 Work 对她说的话：子 Work 的消息、`dock_watch` 通知、别的 Work 用 `dock_send` 送进她输入的消息，从来不是主人的话）；助手自己的回复带她调用的工具名和参数（各截到 2,000 字符），超过 32,000 字符的正文截断并标 `truncated`，原文仍在 Agent 自己的会话文件里。
+- `session` 是 `{sessionId,sessionFile?,cwd?,name?,workId?,machine?,startedAt,lastAt}`：`workId` 是说这句话时那个 Work 的 Main ID（那个 Work 可能已经停止），`machine` 是机器名；搜索命中里是这一条自己的，前后文里是最后一条的。助手相关的回答按 Protocol V2 的规矩忽略不认识的字段。条目 `{entryId,parentId?,at,kind,text,toolName?,toolCalls?,truncated?,workMessage?}` 的 `kind` 为 `user | assistant | tool_result | bash | summary | notice | work`。`work` 包括其他 Work 的来信和 `dock_watch` 通知，来信可带同一份 `workMessage` 来源，不计作主人发言；助手自己的回复带她调用的工具名和参数（各截到 2,000 字符），超过 32,000 字符的正文截断并标 `truncated`，原文仍在 Agent 自己的会话文件里。
 - `assistant.memory.list {query?,topic?,state?,resident?,author?,from?,to?,cursor?,limit}` → `{memories,nextCursor?}`：她的记忆，按记下的先后从新到旧（最近新记住的就是第一页），`limit` 最多 100。`state` 省略时只列在用的（`active`），也可列 `retired`（作废）或 `forgotten`（忘掉）。`query` 按空白分词、全部出现才算命中。`from`/`to` 按说起的时间（`saidAt`）筛，写法和 `assistant.search` 一样。
 - `assistant.memory.get {id}` → `{memory,history}`：一条记忆和它最近 50 次改动（从新到旧，`{at,author,action,text?}`）。
 - `assistant.memory.add {operationId,topic,text,resident,sources?}` → `memory`：主人新写一条；`sources` 是 `{sessionId,entryId}`，指向记录过的对话，找不到时返回 `assistant_entry_not_found`。
@@ -390,12 +445,14 @@ Capability 表示当前 Host、Agent Worker 或客户端是否实现某项能力
 - `src/control/dock-host.ts`：Host socket、request routing 与 event follow。
 - `src/control/instance-manager.ts`：唯一 instance identity/location 应用入口与 local/global profile。
 - `src/control/dock-registry.ts`：本机原生 instance 与 catalog lifecycle。
-- `src/control/native-collaboration.ts`：本机 Host 与 Main 共用的子 Work 规则：只能给父 Work 发消息、开子 Work、发消息并登记回复。
+- `src/control/native-collaboration.ts`、`main-machine-dock-tools.ts`：角色限制、创建与首派、全局目录上的工具请求。
+- `src/control/work-messages.ts`、`instance-observation-service.ts`：来信排序和结账、目标解析与观察。`src/core/dock-tools.ts` 和 `dock-tools-codec.ts` 定义并检查私有请求与回执。
+- `src/control/assistant-children-elsewhere.ts`、`machine-state.ts`、`machine-route-identity.ts`：助手跨机委派、路由持久化与身份映射。
 - `src/control/child-models.ts`：Main 的 `child-models.json`，给 Agent 看的子 Work 模型名单，以及设置页读写它的 `ChildModelsService`（`model.children.v1`）；SubHost 经 `SubHostModelLists` 读 Main 的。
 - `src/control/stream-link.ts`：一条连接上多条 Protocol V2 流的框架——虚拟 socket、流表与输入上限、分道输出写入器、客户端链路（`transport.multiplex.v1`）的 ping/pong 与空闲关闭；机器链路复用同一套。
 - `src/control/machine-transport.ts`：InstanceManager 的 persistent remote-directory/transport backend 与 multiplexed Machine connection；不承担第二套客户端请求分类。
 - `src/control/operation-ledger.ts`：Host epoch 内的 mutation identity。
-- `src/control/catalog-*.ts`：durable catalog transaction 与 recovery。
+- `src/control/catalog-transactions.ts`、`catalog-reconcile.ts`、`catalog-family.ts`：catalog 提交、启动恢复和父子分支。
 - `src/control/json-lines.ts`：JSONL framing。
 - `src/control/remote-access-state.ts`：Host TLS identity、listener settings、pairing 与 certificate trust 的私有持久状态。
 - `src/control/remote-access-server.ts`：TLS admission、pairing bootstrap、listener reconfiguration 与 revocation。
@@ -413,5 +470,7 @@ Capability 表示当前 Host、Agent Worker 或客户端是否实现某项能力
 - `src/control/source-file-transfer.ts`：workspace 与临时交付共用的 Host source-file streaming pump。
 
 新增功能时先确定归属：Host control 留在 Host，Agent session 由 Worker adapter 实现；catalog/Managed state 只保存 Dock 自身的状态。Worker、Host 和客户端复用同一个 Protocol V2 shape 定义。
+
+回归入口：`test/persistent-real.test.ts` 覆盖开关、模型切换和旧会话操作；`test/dock-tools-host.test.ts`、`test/native-collaboration-real.test.ts` 覆盖身份、首派和真人 Queue；`test/instance-observation-real.test.ts` 覆盖准备中和来信未处理时的观察。跨机和恢复见 [instance](instance.md#回归入口)。
 
 资源/system 的完整字符串是原有阅读结果，不是传输队列上限承诺。官方正文返回/切页只沿 context/readEpoch 防止过期结果显示，不新增自动停止下载策略；TUI 明示的 Esc cancel、显式 signal 与断连清理保留。

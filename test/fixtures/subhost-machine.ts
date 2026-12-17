@@ -1,4 +1,4 @@
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { access, rm } from "node:fs/promises";
 import { dirname, join } from "node:path";
 
@@ -13,19 +13,21 @@ import { MachineSettingsState, SubHostStatusReporter, machineSettingsStateRoot, 
 import { machineStateRoot, readMachineJoinFile, SubHostMachineState } from "../../src/control/machine-state.js";
 import { SubHostDockToolsPort, SubHostMachineConnection } from "../../src/control/machine-transport.js";
 import { ManagedInstance } from "../../src/core/managed-instance.js";
-import { createPiInstance } from "../../src/pi/create-pi-instance.js";
+import { createPiInstance, resolvePiReopenTarget } from "../../src/pi/create-pi-instance.js";
+import { isolatedProcessEnvironment } from "../support/isolated-process-environment.js";
 import { DelayedAgentWorkerConnection } from "../support/delayed-agent-worker.js";
 
 const [statePath, workspace, address, portText, joinPath, mode, agentDir, sessionDir, homeDir] = process.argv.slice(2);
 if (!statePath || !workspace || !address || !portText || !joinPath) throw new Error("subhost fixture arguments are incomplete");
-const realPiDockTools = mode === "real-pi-dock-tools";
+const recovery = mode === "remote-recovery";
+const realPiDockTools = recovery || mode === "real-pi-dock-tools";
 const statusRecovery = mode === "status-recovery";
 const statusFaultPath = statusRecovery ? agentDir : undefined;
 if (realPiDockTools && (!agentDir || !sessionDir || !homeDir)) throw new Error("real Pi SubHost fixture arguments are incomplete");
 if (statusRecovery && !statusFaultPath) throw new Error("status recovery SubHost fixture arguments are incomplete");
 const port = Number(portText);
 const machineState = new SubHostMachineState(machineStateRoot(statePath));
-await machineState.prepare(await readMachineJoinFile(joinPath), "Fixture SubHost");
+if (!recovery || !await machineState.load()) await machineState.prepare(await readMachineJoinFile(joinPath), "Fixture SubHost");
 const attachmentService = new AttachmentService(new AttachmentStorageState(join(dirname(statePath), "attachments-state"), join(dirname(statePath), "attachments")));
 let registry!: DockRegistry;
 let host!: DockHost;
@@ -46,17 +48,22 @@ const statusReporter = statusState ? new SubHostStatusReporter({
   onError: (error) => process.stderr.write(`SubHost status diagnostic: ${machineStatePersistenceDiagnostic(error)}\n`),
 }) : undefined;
 statusReporter?.update(false);
+const hostEpoch = recovery ? randomUUID() : "subhost-epoch";
 const upstream = new SubHostMachineConnection({
   state: machineState,
   address,
   port,
-  hostEpoch: "subhost-epoch",
+  hostEpoch,
   snapshots: () => registry.list(),
   acceptProtocolSocket: (socket) => host.acceptProtocolSocket(socket),
+  onMainRestarted: () => registry.mainRestarted(),
   onConnectionChanged: (connected: boolean) => {
     if (connected) registry.mainReconnected();
     return statusReporter?.update(connected);
   },
+  watchTarget: (id, finished) => registry.watchTarget(id, finished),
+  onWorkAddresses: addresses => registry.receiveMainAddresses(addresses),
+  workDelivery: (input, identity) => registry.deliverWork(input, identity),
   childActions: (parent, childNativeId, request) => registry.actForMainParent(parent, childNativeId, request),
   parentSpeed: (parentId, tier) => registry.followMainParentSpeed(parentId, tier),
 });
@@ -68,7 +75,9 @@ registry = new DockRegistry(async (input) => realPiDockTools
       ...input,
       agentDir: agentDir!,
       sessionDir: sessionDir!,
-      workerEnvironment: sanitizedWorkerEnvironment(homeDir!),
+      workerEnvironment: isolatedProcessEnvironment(homeDir!, {
+        PI_CODING_AGENT_DIR: agentDir!, NO_PROXY: "127.0.0.1,localhost", no_proxy: "127.0.0.1,localhost",
+      }),
       workerTimeouts: { mutationMs: 10_000 },
       onWorkerSpawn: (pid) => {
         realWorkerPid = pid;
@@ -87,28 +96,29 @@ registry = new DockRegistry(async (input) => realPiDockTools
         key: input.key,
         session,
       });
-    })(), () => nativeIds.shift() ?? `native-extra-${Date.now()}`, {
-  hostEpoch: "subhost-epoch",
+    })(), recovery ? randomUUID : () => nativeIds.shift() ?? `native-extra-${Date.now()}`, {
+  hostEpoch,
   catalogStore: new FileCatalogStore(statePath),
+  reopenTargetResolver: { resolve: resolvePiReopenTarget },
   attachmentHostPort: attachmentService,
   dockToolsHostPort: dockTools,
   mainParent: { deliver: (parentId, message) => upstream.deliverToMainParent(parentId, message) },
   systemService: new SystemService(homeDir ?? dirname(statePath), createPiSystemTemplateProvider(realPiDockTools ? agentDir! : join(dirname(statePath), "pi"))),
 });
 await registry.initializeCatalog();
-if (registry.list().length === 0) await registry.create({ operationId: "native-create", cwd: workspace, name: "Remote work" });
+if (!recovery && registry.list().length === 0) await registry.create({ operationId: "native-create", cwd: workspace, name: "Remote work" });
 host = new DockHost({ socketPath: join(statePath, "unused.sock"), statePath, registry, attachmentService, listen: false });
 await host.start();
 await upstream.start();
 for (let attempt = 0; attempt < 200 && !upstream.connected(); attempt += 1) await new Promise((resolve) => setTimeout(resolve, 20));
 if (!upstream.connected()) throw new Error("fixture SubHost did not connect to Main");
 const sourceNativeId = registry.list().find((item) => item.creationOperationId === "native-create")?.id;
-if (!sourceNativeId) throw new Error("fixture source instance is missing");
+if (!sourceNativeId && !recovery) throw new Error("fixture source instance is missing");
 const routedImage = Buffer.alloc(100_000, 0x5a);
 const routedImageData = routedImage.toString("base64");
 const routedImageSha = createHash("sha256").update(routedImage).digest("hex");
 const routedImageRef = "fixture-routed-image";
-const sourceWorker = delayedWorkers.get(sourceNativeId);
+const sourceWorker = sourceNativeId && delayedWorkers.get(sourceNativeId);
 if (sourceWorker) sourceWorker.conversationImages.set(routedImageRef, {
   contentRef: routedImageRef,
   mimeType: "image/png",
@@ -116,17 +126,17 @@ if (sourceWorker) sourceWorker.conversationImages.set(routedImageRef, {
   sizeBytes: routedImage.byteLength,
   sha256: routedImageSha,
 });
-const visibleMachines = realPiDockTools || statusRecovery ? undefined : await upstream.invokeDockTool(sourceNativeId, { type: "machines" });
+const visibleMachines = realPiDockTools || statusRecovery ? undefined : await upstream.invokeDockTool(sourceNativeId!, { type: "machines" });
 if (visibleMachines && (visibleMachines.type !== "machines" || !visibleMachines.machines.some((machine) => machine.name === "Fixture SubHost"))) {
   throw new Error("fixture SubHost could not discover its Machine name");
 }
 let createdByTool;
 if (!realPiDockTools && !statusRecovery) {
-  const catalog = await upstream.invokeDockTool(sourceNativeId, { type: "system", cwd: workspace, machine: "Fixture SubHost" });
+  const catalog = await upstream.invokeDockTool(sourceNativeId!, { type: "system", cwd: workspace, machine: "Fixture SubHost" });
   if (catalog.type !== "system_catalog") throw new Error("fixture system discovery did not return candidates");
   const selection = catalog.result.candidates.find((item) => item.name === "pi-default.json");
   if (!selection) throw new Error("fixture default template is missing");
-  createdByTool = await upstream.invokeDockTool(sourceNativeId, { type: "create", operationId: "dock-tool-create", cwd: workspace, name: "Created from remote tool", machine: "Fixture SubHost", systemId: selection.id });
+  createdByTool = await upstream.invokeDockTool(sourceNativeId!, { type: "create", operationId: "dock-tool-create", cwd: workspace, name: "Created from remote tool", machine: "Fixture SubHost", systemId: selection.id });
 }
 process.stdout.write(`${JSON.stringify({ kind: "ready", nativeInstanceId: sourceNativeId, createdByTool: createdByTool?.type === "create" ? createdByTool.instance.id : undefined, workerPid: realWorkerPid, digest: createHash("sha256").update("specialized-stream").digest("hex") })}\n`);
 
@@ -143,20 +153,3 @@ const stop = async (): Promise<void> => {
 };
 process.once("SIGTERM", () => { void stop(); });
 process.once("SIGINT", () => { void stop(); });
-
-function sanitizedWorkerEnvironment(home: string): NodeJS.ProcessEnv {
-  const environment: NodeJS.ProcessEnv = {
-    HOME: home,
-    USERPROFILE: home,
-    XDG_CONFIG_HOME: join(home, ".config"),
-    XDG_CACHE_HOME: join(home, ".cache"),
-    XDG_DATA_HOME: join(home, ".local", "share"),
-    PI_OFFLINE: "1",
-    NO_PROXY: "127.0.0.1,localhost",
-    no_proxy: "127.0.0.1,localhost",
-  };
-  for (const key of ["PATH", "TMPDIR", "TMP", "TEMP", "LANG", "LC_ALL", "LC_CTYPE", "TZ"] as const) {
-    if (process.env[key] !== undefined) environment[key] = process.env[key];
-  }
-  return environment;
-}

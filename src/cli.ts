@@ -369,10 +369,14 @@ async function serve(socketPath: string, socketExplicit: boolean, args: string[]
       hostEpoch: subHostEpoch,
       snapshots: () => registry.list(),
       acceptProtocolSocket: (socket) => host.acceptProtocolSocket(socket),
+      onMainRestarted: () => registry.mainRestarted(),
+      onWorkAddresses: addresses => registry.receiveMainAddresses(addresses),
       onConnectionChanged: (connected) => {
         if (connected) registry.mainReconnected();
         return statusReporter.update(connected);
       },
+      watchTarget: (id, finished) => registry.watchTarget(id, finished),
+      workDelivery: (input, identity) => registry.deliverWork(input, identity),
       childActions: (parent, childNativeId, request) => registry.actForMainParent(parent, childNativeId, request),
       parentSpeed: (parentId, tier) => registry.followMainParentSpeed(parentId, tier),
     });
@@ -412,7 +416,7 @@ async function serve(socketPath: string, socketExplicit: boolean, args: string[]
       local: (instanceId) => registry.list().find((work) => work.id === instanceId),
       snapshots: () => host.instanceDirectory().snapshots(),
       isResidentAssistant: (instanceId) => registry.isResidentAssistant(instanceId),
-      machineAvailable: async (machineId) => (await (remoteInstances as MainMachineController).machines()).some((machine) => machine.hostId === machineId && machine.available),
+      retire: (parentId) => (remoteInstances as MainMachineController).retireAssistantChildren(parentId),
       deliver: (parentId, message) => registry.get(parentId).deliverWorkMessage(message),
       stop: async (instanceId) => { await localClient.stop(instanceId, randomUUID()); },
       speedOf: (parentId) => registry.passedDownSpeed(parentId),
@@ -421,7 +425,6 @@ async function serve(socketPath: string, socketExplicit: boolean, args: string[]
     const mainDockToolsPort = options.role === "main" && durable ? new MainMachineDockToolsPort({
       local: () => registry,
       authority: () => dockToolsAuthority as MainMachineDockToolsAuthority,
-      mainHostId: async () => (await (remoteInstances as MainMachineController).machines()).find((machine) => machine.kind === "main")!.hostId,
     }) : undefined;
     registry = new DockRegistry(createManagedInstance, undefined, {
       trustPreflight,

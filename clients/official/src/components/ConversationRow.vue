@@ -3,6 +3,7 @@ import { FileText } from '@lucide/vue'
 import AttachmentCard from './AttachmentCard.vue'
 import ConversationProcessParts from './ConversationProcessParts.vue'
 import ShellRunRow from './ShellRunRow.vue'
+import WorkMessageSource from './WorkMessageSource.vue'
 import { assistantMarkdownSource, partVisibleWhenCollapsed, type ConversationRow } from '../lib/conversationPresentation'
 import type { ConversationImageResource, ConversationProcessItem, ShellRunItem } from '../lib/types'
 type ImagePart = Extract<ConversationProcessItem, { kind: 'image' }>
@@ -57,7 +58,21 @@ const detailsOpen = (event: Event) => (event.target as { open?: boolean } | null
 
       <details v-else-if="row.kind === 'record' && row.folded" class="conversation-row alu-record-panel" :class="row.panelClass" :data-conversation-id="row.id" @toggle="emit('recordToggle', row.id, detailsOpen($event))"><summary>{{ row.title }}</summary><div class="alu-record-body"><ConversationProcessParts :parts="row.parts" :streaming-parts="streamingParts" :tool-open="toolOpen" :image-resource="imageResource" :collapsed="collapsed" :final-row="finalRow" @tool-toggle="(id, event) => emit('toolToggle', id, event)" @image-request="emit('imageRequest', $event)" @image-preview="emit('imagePreview', $event)" @image-failed="emit('imageFailed', $event)" /><template v-if="row.readOnOpen && row.entryId && recordState"><div v-if="recordState(row.entryId).loading" class="msg-notice alu-record-reading">正在读取这条记录的全文…</div><div v-else-if="recordState(row.entryId).error" class="msg-error alu-record-reading">{{ recordState(row.entryId).error }} <button type="button" class="message-text-action" @click="emit('retryRecord', row.entryId)">重试</button></div></template></div></details>
 
-      <section v-else-if="row.kind === 'record'" class="conversation-row alu-record-panel" :class="row.panelClass" :data-conversation-id="row.id"><div class="alu-record-title">{{ row.title }}</div><div class="alu-record-body"><ConversationProcessParts :parts="row.parts" :streaming-parts="streamingParts" :tool-open="toolOpen" :image-resource="imageResource" :collapsed="collapsed && !row.keep" :final-row="finalRow" @tool-toggle="(id, event) => emit('toolToggle', id, event)" @image-request="emit('imageRequest', $event)" @image-preview="emit('imagePreview', $event)" @image-failed="emit('imageFailed', $event)" /></div></section>
+      <section v-else-if="row.kind === 'record'" class="conversation-row alu-record-panel" :class="row.panelClass" :data-conversation-id="row.id">
+        <div class="alu-record-title">
+          <WorkMessageSource v-if="row.sender" :sender-id="row.sender.id" :title="row.title" />
+          <template v-else>{{ row.title }}</template>
+        </div>
+        <div class="alu-record-body"><ConversationProcessParts :parts="row.parts" :streaming-parts="streamingParts" :tool-open="toolOpen" :image-resource="imageResource" :collapsed="collapsed && !row.keep" :final-row="finalRow" @tool-toggle="(id, event) => emit('toolToggle', id, event)" @image-request="emit('imageRequest', $event)" @image-preview="emit('imagePreview', $event)" @image-failed="emit('imageFailed', $event)" /></div>
+        <div v-if="row.preview" class="msg-notice" role="status">
+          <template v-if="!row.entryId">这条消息只显示预览。转入历史后会在这里补全。</template>
+          <template v-else-if="recordState?.(row.entryId).loading">当前是预览，正在读取全文…</template>
+          <template v-else>
+            {{ recordState?.(row.entryId).error ? '全文未能载入，当前是预览。' : '当前是预览。' }}
+            <button type="button" class="alu-link-button read-message" @click="emit('retryRecord', row.entryId)">{{ recordState?.(row.entryId).error ? '重试' : '读取全文' }}</button>
+          </template>
+        </div>
+      </section>
 
       <div v-else-if="row.kind === 'notice'" class="conversation-row alu-live-notice-row" :data-conversation-id="row.id"><div :class="row.tone === 'error' ? 'msg-error' : row.tone === 'warning' ? 'msg-warning' : 'msg-notice'">{{ row.text }}</div></div>
 
@@ -206,9 +221,10 @@ const detailsOpen = (event: Event) => (event.target as { open?: boolean } | null
   letter-spacing: 0.04em;
 }
 .alu-record-body { min-width: 0; }
+.read-message { min-height: 40px; min-width: 44px; }
 .alu-record-summary { border-left-color: var(--alu-accent-border); }
 .alu-record-extension { border-left-color: var(--alu-highlight); }
-/* A message from this Work's parent or child Work: a card whose title says whose words they are. */
+/* A message from another Work: the title says whose words they are. */
 .alu-record-work-message {
   margin: 12px 0 12px 68px;
   padding: 10px 14px;
@@ -219,6 +235,7 @@ const detailsOpen = (event: Event) => (event.target as { open?: boolean } | null
   background: rgb(var(--alu-overlay-rgb) / 0.03);
 }
 .alu-record-work-message .alu-record-title {
+  overflow-wrap: anywhere;
   margin-bottom: 6px;
   color: var(--alu-work-message-line);
   font-size: 12px;

@@ -103,6 +103,8 @@ const directoryAssistant = ref(false)
 const asHer = computed(() => assistantChoice.value && openAsAssistant.value)
 // The model the new Work starts with; null leaves the choice to Pi on that Machine.
 const modelChoice = ref<ModelRef | null>(null)
+const persistent = ref(false)
+const supportsPersistent = computed(() => app.payload?.host.supportsPersistent === true)
 // Ticked on the first screen: a directory with a saved default system stops at the system page too,
 // where the system, the assistant switch and what the directory remembers can be changed. Each
 // opening of the dialog starts unticked.
@@ -147,10 +149,14 @@ const modelOptions = computed(() => [
   ...modelList.value.map((model) => ({
     value: modelKey(model),
     label: model.name && model.name !== model.id ? model.name : `${model.provider}/${model.id}`,
-    description: `${model.provider}/${model.id}`,
+    description: `${model.persistent && supportsPersistent.value ? '支持持续模式 · ' : ''}${model.provider}/${model.id}`,
   })),
 ])
 const modelChoiceValue = computed(() => modelChoice.value ? modelKey(modelChoice.value) : PI_DEFAULT_MODEL)
+const modelSupport = computed(() => modelList.value.find(model => modelKey(model) === modelChoiceValue.value)?.persistent)
+// Pi's default isn't known until creation; let the Host check that choice.
+const modelUnsupported = computed(() => !!modelChoice.value && !modelSupport.value)
+watch(modelUnsupported, value => { if (value) persistent.value = false })
 const title = computed(() => view.value === 'systems' ? (assistantChoice.value ? '选择身份和 system' : '选择 system') : view.value === 'system-content' ? '阅读 system' : view.value === 'browse' ? '选择工作目录' : view.value === 'sessions' ? '恢复保存的 Pi Session' : '新建 Work')
 const body = computed(() => {
   if (view.value === 'systems' || view.value === 'system-content') return systemPath.value
@@ -181,11 +187,15 @@ watch([
   view.value = 'launcher'
   clearError()
   modelChoice.value = null
+  persistent.value = false
   void loadModels()
 }, { flush: 'sync', immediate: true })
 // A refreshed or newly hidden list drops a choice it no longer offers.
 watch(modelList, (models) => {
-  if (modelChoice.value && !models.some((model) => modelKey(model) === modelChoiceValue.value)) modelChoice.value = null
+  if (modelChoice.value && !models.some((model) => modelKey(model) === modelChoiceValue.value)) {
+    modelChoice.value = null
+    persistent.value = false
+  }
 })
 
 onUnmounted(() => { ++inventoryEpoch; ++systemEpoch; sessionPages.reset() })
@@ -209,8 +219,12 @@ function selectModel(value: string) {
 /** The chosen model rides with the system choice; without a choice the Host and Pi decide as before. */
 function workerConfigWithModel(workerConfig?: Record<string, unknown>) {
   const model = modelChoice.value
-  if (!model) return workerConfig
-  return { ...workerConfig, model: { provider: model.provider, id: model.id } }
+  const config = { ...workerConfig }
+  if (model) config.model = { provider: model.provider, id: model.id }
+  // This choice belongs to this Work, not to a system template or the previous Work.
+  if (supportsPersistent.value && persistent.value && !modelUnsupported.value) config.persistent = true
+  else delete config.persistent
+  return workerConfig || Object.keys(config).length ? config : undefined
 }
 
 function resetSystems() {
@@ -524,6 +538,17 @@ function handleMutationFailure(cause: unknown, attempt: Pick<TrustAttempt, 'kind
     error.value = { message: 'Dock 返回的信任确认与当前操作对不上。请重新选择后再试。' }
     return
   }
+  const missing = failure?.details?.missing
+  const needsUpdate = failure?.code === 'capability_missing' && Array.isArray(missing) && missing.includes('persistent.v1')
+  if (attempt.kind === 'create' && (needsUpdate || failure?.code === 'persistent_unsupported')) {
+    // A machine or model rejection ends any trust confirmation. The choice can be changed.
+    trust.value = null
+    error.value = { message: needsUpdate
+      ? '这台机器上的 Dock 不支持持续模式。请更新 Dock，或返回新建 Work 取消勾选「开启持续模式」。'
+      : '这个模型不支持持续模式。请返回新建 Work，换一个模型或取消勾选「开启持续模式」。' }
+    app.failureShown(cause)
+    return
+  }
   if (attempt.assistant && (failure?.code === 'assistant_unavailable' || failure?.code === 'capability_missing')) {
     error.value = { message: failure.code === 'assistant_unavailable'
       ? '助手服务现在没有运行，没能以助手身份创建。可以稍后再试，或关掉「以助手身份打开」再创建。'
@@ -595,6 +620,15 @@ function continueWithTrust(decision: CreateWorkContinuation['projectTrustDecisio
         <span v-if="modelListState === 'failed'" class="new-work-model-note">读不到这台机器的模型列表，将使用 Pi 默认。改过模型或登录后，点右侧刷新。</span>
       </label>
       <section v-if="view === 'launcher'" class="new-work-launcher">
+        <label v-if="supportsPersistent" class="new-work-choose-first">
+          <input v-model="persistent" type="checkbox" aria-label="开启持续模式" :disabled="actionBusy || modelUnsupported" />
+          <span>
+            <strong>开启持续模式（仅新对话）</strong>
+            <small v-if="modelUnsupported">当前选择不支持持续模式。请换一个模型，或更新这台机器上的 Dock。</small>
+            <small v-else-if="!modelChoice">按默认模型创建；不支持时会提示你换模型。</small>
+            <small v-else>适合长任务。{{ modelSupport?.overridesThinking ? '开启后由持续模式决定思考强度。' : '不改变思考档位。' }}</small>
+          </span>
+        </label>
         <label class="new-work-choose-first">
           <input v-model="chooseFirst" type="checkbox" :disabled="actionBusy" />
           <span><strong>创建前先选 system</strong><small>不勾时，有可用目录默认的 Work 会直接创建。</small></span>
@@ -614,7 +648,7 @@ function continueWithTrust(decision: CreateWorkContinuation['projectTrustDecisio
           </button>
           <button type="button" class="ui-dialog-option" :disabled="actionBusy || !machine.available" @click="loadInventory">
             <span class="ui-dialog-option-marker"><RotateCcw :size="16" /></span>
-            <span class="ui-dialog-option-content"><span class="ui-dialog-option-label">恢复保存的 Pi Session…</span><span class="ui-dialog-option-detail"><span>从已有 Session 创建新的 Work</span></span></span>
+            <span class="ui-dialog-option-content"><span class="ui-dialog-option-label">恢复保存的 Pi Session…</span><span class="ui-dialog-option-detail"><span>{{ supportsPersistent ? '恢复时沿用原会话的持续模式设置' : '从已有 Session 创建新的 Work' }}</span></span></span>
           </button>
         </div>
       </section>
@@ -773,6 +807,10 @@ function continueWithTrust(decision: CreateWorkContinuation['projectTrustDecisio
 .new-work-recent-options + .new-work-section-label { margin-top: 7px; }
 .new-work-recent-options .ui-dialog-option:last-child,
 .new-work-action-options .ui-dialog-option:last-child { border-bottom: 0; }
+@media (max-height: 600px) {
+  .new-work-dialog { overflow-y: auto; }
+  .new-work-launcher { min-height: 0; }
+}
 @media (max-width: 720px) {
   .new-work-launcher { padding: 10px 12px 14px; }
 }

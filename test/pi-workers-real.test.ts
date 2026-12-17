@@ -482,6 +482,8 @@ test("one crashed Worker leaves a saved diagnostic while other work continues", 
     }
     assert.equal(first.snapshot().lifecycle, "runtime_error");
     assert.equal(first.snapshot().runtimeGeneration, 1);
+    // Worker loss used to offer Continue for a new Work with no file to open.
+    assert.equal(first.snapshot().reopenable, false);
     assert.equal(first.snapshot().interruption?.reason, "replacement_failed");
     const incidents = await new WorkerIncidentStore(incidentRoot).list();
     assert.equal(incidents.length, 1);

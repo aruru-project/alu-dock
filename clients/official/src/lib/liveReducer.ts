@@ -30,14 +30,14 @@ const conversationEvents = new Set([
 export function conversationEventChanged(event: ProjectedEvent) { return conversationEvents.has(event.eventType) }
 
 const configEvents = new Set([
-  'model.changed', 'thinking.changed', 'settings.changed', 'settings.write_failed',
+  'model.changed', 'thinking.changed', 'persistent.changed', 'settings.changed', 'settings.write_failed',
   'resources.reloaded', 'extension.status_changed', 'extension.tools_expanded_changed',
 ])
 
 const workEvents = new Set([
   'run.started', 'run.settled', 'message.queued', 'queue.changed', 'queue.cleared',
   'instance.state_changed', 'instance.stopped', 'instance.runtime_error',
-  'compaction.started', 'compaction.completed', 'model.changed', 'thinking.changed',
+  'compaction.started', 'compaction.completed', 'model.changed', 'thinking.changed', 'persistent.changed',
   'git.branch_changed', 'session.metrics_changed', 'session.info_changed',
   'extension.status_changed', 'extension.tools_expanded_changed',
   'interaction.requested', 'interaction.resolved', 'interaction.cancelled',
@@ -168,8 +168,11 @@ export function reduceLiveEvent(state: LiveProjectionState, envelope: LiveEventE
       // Host state_changed/settled owns execution, including between these frames.
       if (typeof data.error === 'string') instance.lastError = data.error
       break
+    case 'persistent.changed':
     case 'model.changed': {
-      instance.executor = { ...instance.executor }
+      // A switch to a model without support removes the previous model's state.
+      instance.executor = { ...instance.executor, persistent: data.persistent as Work['executor']['persistent'] }
+      if (event.eventType === 'persistent.changed') break
       const provider = stringValue(data.provider)
       const id = stringValue(data.id)
       if (provider && id) instance.executor.model = { provider, id }

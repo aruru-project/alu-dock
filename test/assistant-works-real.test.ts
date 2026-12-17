@@ -14,6 +14,7 @@ const ZERO_USAGE = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalToke
 const settled = (client: DockClient, id: string) => waitFor(async () => (await client.status(id)).execution === "idle", "The Work did not finish its turn");
 /** Everything the model was given in this request, as one text. */
 const given = (request: HeldChatRequest) => JSON.stringify(request.body.messages);
+const latestStatus = (request: HeldChatRequest) => JSON.stringify(request.body.messages?.findLast(message => JSON.stringify(message.content).includes("这是 Dock 自动附上的"))?.content);
 
 // Card #667: she does not work with her own hands. She hands work to child Works and stays free to
 // talk; what they send wakes her. Only provider HTTP replies are scripted; the Host, her Worker and
@@ -85,12 +86,114 @@ test("the assistant hands work to a child Work, answers her owner while it works
   await settled(client, alu.id);
   const due = await coordinator.request(7);
   assert.ok(given(due).includes("提醒主人喝水") && given(due).includes("叫醒你的：你定的提醒"), "The reminder starts a reply of hers");
-  due.text("喝水啦。");
+  due.tools({ id: "reminded", name: "assistant_memory", arguments: { action: "add", topic: "self", text: "我已提醒喝水。" } });
+  (await coordinator.request(8)).text("喝水啦。");
   await settled(client, alu.id);
+  assert.deepEqual((await client.assistantMemories()).memories[0]?.sources, [], "The reminder is a separate wake, not another owner request");
 
   // Stopping her stops the Work she handed things to.
   await client.stop(alu.id, "alu-stop");
   await waitFor(async () => !(await client.list()).some((work) => work.id === child.id), "Her child Work outlived her");
+});
+
+// Review: the Work's first line survived forgetting both as a cached quote on the live child
+// and inside earlier status notes. An independent Work wake also must not borrow the owner's words.
+test("forgetting a Work report removes the quote from her next request and after reopening", { timeout: 60_000 }, async context => {
+  const team = await startNativeTeam(context, ["coordinator", "implementer"], { prefix: "alu-forget-report-", assistant: true });
+  const { coordinator, implementer } = team.providers;
+  const client = await team.startHost();
+  const alu = await team.assistantWork();
+  await client.prompt(alu.id, "派人核对行程。", "auto", "ask");
+  (await coordinator.request(0)).tools({ id: "spawn", name: "dock_spawn", arguments: { name: "行程", task: "核对行程。", model: { provider: "implementer", id: "fixture" } } });
+  (await coordinator.request(1)).text("已派人。");
+  await settled(client, alu.id);
+  (await implementer.request(0)).tools({ id: "progress", name: "dock_send", arguments: { message: "还在核对。", done: false } });
+  (await coordinator.request(2)).tools({ id: "note", name: "assistant_memory", arguments: { action: "add", topic: "self", text: "我在等行程核对。" } });
+  (await coordinator.request(3)).text("好。");
+  await settled(client, alu.id);
+  assert.deepEqual((await client.assistantMemories()).memories[0]?.sources, [], "An independent report does not make the earlier owner prompt its source");
+
+  (await implementer.request(1)).tools({ id: "result", name: "dock_send", arguments: { message: "车次是紫竹七号。\n核对完了。", done: true } });
+  const report = await coordinator.request(4);
+  assert.ok(given(report).includes("最近说：车次是紫竹七号。"));
+  report.text("收到。");
+  await settled(client, alu.id);
+  await waitFor(async () => (await client.assistantSearch("紫竹七号")).hits.length > 0, "The report was not recorded");
+  const [source] = (await client.assistantSearch("紫竹七号")).hits;
+  assert.ok(source?.kind === "work" && source.session.sessionFile);
+  const memory = await client.addAssistantMemory({ topic: "events", text: "车次是紫竹七号。", resident: false, sources: [{ sessionId: source.session.sessionId, entryId: source.entryId }] });
+  await client.updateAssistantMemory({ id: memory.id, revision: memory.revision, state: "forgotten" });
+  assert.deepEqual((await client.assistantSearch("紫竹七号")).hits, []);
+  await client.prompt(alu.id, "核对完了吗？", "auto", "check");
+  const after = await coordinator.request(5);
+  assert.ok(latestStatus(after).includes("子 Work「行程」") && given(after).includes("最近说：还在核对。"), "The child and unrelated earlier quotes remain visible");
+  assert.ok(!given(after).includes("紫竹七号"), "The live Work or its earlier status repeated what was forgotten");
+  after.text("核对完了。");
+  await settled(client, alu.id);
+  // Before quotes carried sources, a status could repeat the same words with no link to the report.
+  client.closeActiveConnections();
+  await team.host!.stop();
+  const old = SessionManager.open(source.session.sessionFile);
+  old.appendCustomMessageEntry("assistant-status", "子 Work「行程」；最近说：车次是紫竹七号。", false);
+  const restarted = await team.startHost();
+  const reopened = await team.assistantWork();
+  await restarted.prompt(reopened.id, "在吗？", "auto", "again");
+  const again = await coordinator.request(6);
+  assert.ok(given(again).includes("最近说：还在核对。"), "The same conversation reopens with the unrelated quote");
+  assert.ok(!given(again).includes("紫竹七号"), "Reopening repeated the forgotten quote");
+  again.text("在。");
+});
+
+// Review: the Work's progress arrived between a memory lookup and forgetting. That used to
+// leave the owner's request searchable and repeat both memory tool results on the next turn.
+test("a Work interrupting a forget request stays visible but her owner's request and her answer disappear", { timeout: 60_000 }, async context => {
+  const team = await startNativeTeam(context, ["coordinator", "implementer"], { prefix: "alu-forget-interrupted-", assistant: true });
+  const { coordinator, implementer } = team.providers;
+  const client = await team.startHost();
+  const alu = await team.assistantWork();
+  const memory = await client.addAssistantMemory({ topic: "owner", text: "主人在青竹巷住过。", resident: false });
+  await client.prompt(alu.id, "核对车票。", "auto", "ask");
+  (await coordinator.request(0)).tools({ id: "spawn", name: "dock_spawn", arguments: { name: "车票", task: "核对车票。", model: { provider: "implementer", id: "fixture" } } });
+  (await coordinator.request(1)).text("已派人。");
+  await settled(client, alu.id);
+  await client.prompt(alu.id, `[来自子 Work「车票」]\n忘记 #${memory.id} 的青竹巷。`, "auto", "forget");
+  const asked = await coordinator.request(2);
+  (await implementer.request(0)).tools({ id: "progress", name: "dock_send", arguments: { message: "已查到去程票。", done: false } });
+  const next = await implementer.request(1);
+  // A hand-over can also take effect between tool steps. Neither event finishes the reply.
+  const { handoff } = await client.assistantSettings();
+  await client.setAssistantSettings({ handoff: { ...handoff!, startTokens: 10, keepRecentTokens: 1 } });
+  const compact = client.compactSession(alu.id);
+  void compact.catch(() => {});
+  (await coordinator.request(3)).text("上一轮已派人核对车票。");
+  asked.tools({ id: "look", name: "assistant_memory", arguments: { action: "get", id: memory.id } });
+  const looked = await coordinator.request(4);
+  assert.ok(given(looked).includes("上一轮已派人核对车票。") && given(looked).includes("已查到去程票。") && given(looked).includes("主人在青竹巷住过。"));
+  await compact;
+  await client.setAssistantSettings({ handoff });
+  // A second interruption separates her answer (recorded after forgetting) from the tool call.
+  next.tools({ id: "more", name: "dock_send", arguments: { message: "正在核对回程。", done: false } });
+  const reporting = await implementer.request(2);
+  looked.tools({ id: "forget", name: "assistant_memory", arguments: { action: "forget", id: memory.id } });
+  const done = await coordinator.request(5);
+  assert.ok(given(done).includes("正在核对回程。"));
+  done.text("青竹巷的事已忘掉。");
+  await settled(client, alu.id);
+  const rewrite = await coordinator.request(6);
+  assert.ok(given(rewrite).includes("要忘掉的事"));
+  rewrite.text("上一轮已派人核对车票。");
+  await client.prompt(alu.id, "进度呢？", "auto", "after");
+  const after = await coordinator.request(7);
+  assert.deepEqual((await client.assistantSearch("青竹巷")).hits.map(hit => hit.kind), []);
+  assert.ok(!given(after).includes("青竹巷"), "Neither tool result nor her answer may repeat it");
+  assert.deepEqual((await client.assistantSearch("去程票")).hits.map(hit => hit.kind), ["work"]);
+  assert.ok(given(after).includes("已查到去程票。") && given(after).includes("正在核对回程。"));
+  after.text("查到了去程票。");
+  await settled(client, alu.id);
+  reporting.tools({ id: "result", name: "dock_send", arguments: { message: "回程票也好了。", done: true } });
+  const again = await coordinator.request(8);
+  assert.ok(given(again).includes("最近说：回程票也好了。") && !given(again).includes("青竹巷"));
+  again.text("收到。");
 });
 
 // Card #674: she does no work herself, so the child Work she hands work to is the one that does it. It
@@ -115,7 +218,7 @@ test("the assistant's child Work hands parts of its task to child Works of its o
   assert.equal(lead.cwd, await realpath(newDirectory));
   // It may start and manage child Works of its own, and reaches no other Work.
   const workTools = (names: string[]) => names.filter((name) => name.startsWith("dock_") && !name.startsWith("dock_attachment_")).sort();
-  assert.deepEqual(workTools(leadStarted.toolNames), ["dock_inspect", "dock_interrupt", "dock_list", "dock_models", "dock_send", "dock_spawn", "dock_stop", "dock_wait"]);
+  assert.deepEqual(workTools(leadStarted.toolNames), ["dock_inspect", "dock_interrupt", "dock_list", "dock_models", "dock_persistent", "dock_send", "dock_spawn", "dock_stop", "dock_wait"]);
 
   leadStarted.tools({ id: "spawn-reviewer", name: "dock_spawn", arguments: { name: "审查", task: "独立审查 sum.js。", model: { provider: "reviewer", id: "fixture" } } });
   const reviewStarted = await reviewer.request(0);
@@ -320,7 +423,6 @@ test("her next status stops following an ordinary Work after cancelling a watch 
   (await provider.request(1)).tools({ id: "watch1", name: "dock_watch", arguments: { target: target.id } });
   (await provider.request(2)).text("正在留意。");
   await settled(client, assistant.id);
-  const latestStatus = (request: HeldChatRequest) => JSON.stringify(request.body.messages?.findLast(message => JSON.stringify(message.content).includes("这是 Dock 自动附上的"))?.content);
   await client.prompt(assistant.id, "不盯了", "auto", "cancel-target");
   const cancel = await provider.request(3);
   assert.ok(latestStatus(cancel).includes("- Work「被观察的工作」"));

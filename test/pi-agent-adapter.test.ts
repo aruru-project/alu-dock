@@ -206,7 +206,7 @@ test("Pi live events become canonical conversation frames before crossing the Wo
 async function reader(manager: SessionManager, registry = new TransientFileRegistry()) {
   const adapter = await PiAgentAdapter.create({
     runtime: {
-      session: { sessionManager: manager, subscribe: () => () => {}, bindExtensions: async () => {} },
+      session: { sessionManager: manager, persistent: {}, subscribe: () => () => {}, bindExtensions: async () => {} },
       services: { cwd: process.cwd() },
       setBeforeSessionInvalidate() {}, setRebindSession() {}, dispose: async () => {},
     } as unknown as PiAgentAdapterOptions["runtime"],
@@ -590,6 +590,34 @@ test("a codemode card whose calls do not fit a crowded history page gets them ba
     calls: [{ toolName: "mcp__harbor__echo", argumentsJson: "{\"text\":\"lantern\"}", status: "ok", durationMs: 12 }],
     complete: true,
   });
+});
+
+// A batch of large reads made the last report look unfinished after reopening.
+// Loading the full tool output returns content, not its original delivery receipt.
+test("a crowded history page keeps the final report distinct from progress and a missing acknowledgement", async () => {
+  const manager = SessionManager.inMemory(process.cwd());
+  const session = await reader(manager);
+  for (let index = 0; index < 45; index++) manager.appendMessage({
+    role: "toolResult", toolCallId: "read-" + index, toolName: "read", isError: false, timestamp: index,
+    content: [{ type: "text", text: "雪".repeat(4000) }],
+  });
+  const receipt = { type: "work_message", to: "parent" };
+  const reports: [string, JsonObject, boolean?][] = [
+    ["dock_send", { ...receipt, done: true }],
+    ["dock_send", { ...receipt, unconfirmed: true }],
+    ["dock_send", { ...receipt, unconfirmed: true, done: false }],
+    ["codemode", { workResultDelivered: true, output: "a large script result" }, true],
+    ["codemode", { workResultUnconfirmed: true }],
+  ];
+  for (const [index, [toolName, details, isError = false]] of reports.entries()) manager.appendMessage({
+    role: "toolResult", toolCallId: "send-" + index, toolName, timestamp: index + 45,
+    isError, details, content: [{ type: "text", text: "Sent." }],
+  });
+  const page = await session.page(undefined, 50, "references");
+  assert.deepEqual(page.entries.slice(-5).map(({ entry }) => entry.metadata), [
+    { workResultDelivered: true }, { workResultUnconfirmed: true }, undefined,
+    { workResultDelivered: true }, { workResultUnconfirmed: true },
+  ]);
 });
 
 // Review's real 100-long-text + late toolCall reproducer: the canonical record

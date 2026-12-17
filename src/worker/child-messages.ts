@@ -1,5 +1,5 @@
 import { unconfirmedDelivery, type WorkRecovery } from "../core/work-progress.js";
-import type { DockToolsResult, WorkMessage } from "../core/dock-tools.js";
+import { isDockWorkId, type DockToolsResult, type WorkMessage } from "../core/dock-tools.js";
 
 export const DEFAULT_WAIT_SECONDS = 1_800;
 export const MAX_WAIT_SECONDS = 7_200;
@@ -14,6 +14,8 @@ export interface OwedChild { id: string; name: string }
 /** What dock_wait saw: the messages from child Works it took, and why it stopped waiting. */
 export interface ChildWaitResult {
   messages: WorkMessage[];
+  /** Original sender IDs on earlier results whose child has since received more work. */
+  stillOwedBy?: string[];
   /** Child Works that still owe a result. */
   waiting: OwedChild[];
   unconfirmed?: OwedChild[];
@@ -42,7 +44,10 @@ interface ChildLedger extends OwedChild {
 export class ChildMessages {
   /** Oldest first, so the child Works that owe nothing longest are forgotten first. */
   private readonly ledgers = new Map<string, ChildLedger>();
-  private waiter: { take(message: WorkMessage): void } | undefined;
+  /** Only an unread report follows the ledger to its new address. Its author
+   * stays intact and no old address becomes a selector or a control alias. */
+  private readonly reports = new WeakMap<WorkMessage, ChildLedger>();
+  private waiter: { take(message: WorkMessage): void; chosenIds: Set<string>; finishIfSettled(): void } | undefined;
 
   progress(id: string): Pick<ChildLedger, "handed" | "settled"> | undefined {
     const child = this.ledgers.get(id);
@@ -59,12 +64,36 @@ export class ChildMessages {
       settled: Math.max(child.answered, child.closed), unconfirmed: unconfirmedDelivery(child) })));
   }
 
-  checked(id: string, handed = -1): void {
+  /** Reconnection can give an existing child another address. Never treat its
+   * previous address as a selector for a new wait. */
+  changeAddress(previousId: string, id: string): void {
+    const child = this.ledgers.get(previousId);
+    if (!child) return;
+    this.ledgers.delete(previousId);
+    // A tool receipt takes a different path from the ordered inbox. If it
+    // already used the new address, retain both facts, in either order.
+    const early = this.ledgers.get(id);
+    if (early) {
+      child.handed = Math.max(child.handed, early.handed);
+      child.settled = Math.max(child.settled, early.settled);
+    }
+    child.id = id;
+    this.ledgers.set(id, child);
+    if (this.waiter?.chosenIds.delete(previousId)) {
+      this.waiter.chosenIds.add(id);
+      this.waiter.finishIfSettled();
+    }
+  }
+
+  checked(id: string, handed = -1, retired = false): void {
     const child = this.ledgers.get(id);
     if (!child) return;
     delete child.unconfirmed;
-    child.handed = Math.max(child.handed, handed);
+    // Settle only the wait imported for this child, without touching saved messages.
+    if (retired) child.settled = Math.max(child.settled, child.handed);
+    else child.handed = Math.max(child.handed, handed);
     this.forgetSettled();
+    if (retired) this.waiter?.finishIfSettled();
   }
 
   get unconfirmed(): OwedChild[] {
@@ -89,6 +118,7 @@ export class ChildMessages {
       const ledger = this.ledger(result.instance.id, result.instance.name ?? result.instance.id);
       ledger.settled = Math.max(ledger.settled, result.settlesThrough ?? ledger.handed);
       this.forgetSettled();
+      this.waiter?.finishIfSettled();
       return;
     }
     if (result.type === "spawn" && result.taskStatus === "accepted" && result.error === undefined) this.hand(result.instance, 0);
@@ -100,6 +130,7 @@ export class ChildMessages {
     if (message.from.relation !== "child") return false;
     if (message.type === "child_stopped" || message.done === true) {
       const ledger = this.ledger(message.from.id, message.from.name);
+      this.reports.set(message, ledger);
       // Without a number, from an older Host: it settles everything.
       ledger.settled = Math.max(ledger.settled, message.settlesThrough ?? Number.MAX_SAFE_INTEGER);
       this.forgetSettled();
@@ -107,6 +138,14 @@ export class ChildMessages {
     if (!this.waiter) return false;
     this.waiter.take(message);
     return true;
+  }
+
+  stillOwed(message: WorkMessage): boolean {
+    return message.type === "message" && message.done === true && this.owes(this.reporterId(message));
+  }
+
+  private reporterId(message: WorkMessage): string {
+    return this.reports.get(message)?.id ?? message.from.id;
   }
 
   /** It still owes this Work the result of the latest work handed to it. */
@@ -148,12 +187,14 @@ export class ChildMessages {
     request: { target?: string; all?: boolean; timeoutSeconds?: number },
     signal: AbortSignal | undefined,
     hasPendingMessages: () => boolean,
-    arrived: readonly WorkMessage[],
+    takeArrived?: () => readonly WorkMessage[],
   ): Promise<ChildWaitResult> {
     if (this.waiter) throw new Error("dock_wait is already waiting in another call.");
     const owed = this.waiting;
-    const named = (child: { id: string; name: string }) => child.id === request.target || child.name === request.target;
-    const chosen = request.target === undefined ? owed : owed.filter(named);
+    const allowName = request.target !== undefined && !isDockWorkId(request.target);
+    const named = (child: { id: string; name: string }) => child.id === request.target || (allowName && child.name === request.target);
+    const exact = owed.find(child => child.id === request.target);
+    const chosen = request.target === undefined ? owed : exact ? [exact] : owed.filter(named);
     if (chosen.length > 1 && request.target !== undefined) throw new Error(`More than one child Work is named ${request.target}; use its id.`);
     // Messages name their sender by ID and display name, which may differ from the name asked for.
     const chosenIds = new Set(chosen.map((child) => child.id));
@@ -163,17 +204,23 @@ export class ChildMessages {
     let wake!: () => void;
     const woken = new Promise<void>((resolve) => { wake = resolve; });
     const finish = (reason: ChildWaitResult["ended"]): void => { ended ??= reason; wake(); };
+    const allSettled = () => [...chosenIds].every(id => !this.owes(id));
     const take = (message: WorkMessage): void => {
       messages.push(message);
       // A question, a finding, or a final result for earlier work: answer it now. receive() counted it already.
       const final = message.type === "child_stopped" || message.done === true;
-      if (!final || this.owes(message.from.id)) finish("received");
-      else if (request.all === true ? chosen.every((child) => !this.owes(child.id)) : request.target === undefined || chosenIds.has(message.from.id)) finish("received");
+      const id = this.reporterId(message);
+      if (!final || this.owes(id)) finish("received");
+      else if (request.all === true ? allSettled() : request.target === undefined || chosenIds.has(id)) finish("received");
     };
-    for (const message of arrived) take(message);
+    // Only transfer custody after validating the request. In particular, an ambiguous name
+    // or a concurrent wait must leave messages available for the ordinary step boundary.
+    for (const message of takeArrived?.() ?? []) take(message);
     const result = (): ChildWaitResult => {
       const unconfirmed = this.unconfirmed;
+      const stillOwedBy = messages.filter(message => this.stillOwed(message)).map(message => message.from.id);
       return { messages, waiting: this.waiting, ended: ended!, ...(unconfirmed.length ? { unconfirmed } : {}),
+        ...(stillOwedBy.length ? { stillOwedBy } : {}),
         ...(ended === "timeout" ? { timeoutSeconds } : {}) };
     };
     if (ended) return result();
@@ -181,7 +228,12 @@ export class ChildMessages {
       ended = this.unconfirmed.some((child) => request.target === undefined || named(child)) ? "unconfirmed" : "nothing_pending";
       return result();
     }
-    const waiter = { take };
+    // A concurrent Stop or interrupt settles the work by receipt. There is
+    // deliberately no second message from the child to wake this wait.
+    const finishIfSettled = () => {
+      if (allSettled()) finish(messages.length ? "received" : "nothing_pending");
+    };
+    const waiter = { take, chosenIds, finishIfSettled };
     this.waiter = waiter;
     const timer = setTimeout(() => finish("timeout"), timeoutSeconds * 1_000);
     const poll = setInterval(() => { if (hasPendingMessages()) finish("message"); }, WAIT_POLL_MS);

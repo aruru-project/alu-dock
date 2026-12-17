@@ -103,6 +103,7 @@ mod tests {
                     update: ContentUpdate::MemoryRecord {
                         body: version.body.clone(),
                         entry_id: version.entry_id.clone(),
+                        content_complete: version.complete,
                         before_entry_id: None,
                     },
                 },

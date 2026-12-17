@@ -392,6 +392,27 @@ assert.equal(turnToolCallsLabel({ status: 'completed', toolCalls: 3, failedToolC
     '收起这一轮时，其他 Work 的消息和最终回复都还在')
 }
 
+test('其他 Work 唤醒对话，实时、重连和历史显示同一个来源；用户原样转发仍是用户消息', () => {
+  const body = '[来自 Work「校对」]\n看一下这里。'
+  const workMessage = { kind: 'message', from: { relation: 'peer', id: 'p1', name: '校对' } } as const
+  const event = toolEvent(1, 'message.completed', { messageId: 'from-peer', role: 'system', workMessage, content: [{ type: 'text', text: body }] })
+  const live = createLiveConversationProjector({ instance: { execution: 'idle' } } as ConversationBootstrap)
+  live.apply(event)
+  const history = projectRecordGroups([{ ...wake('peer', body, 1), workMessage }, said('reply', 'assistant', '好的', 2)])
+  const earlier = [said('u', 'user', '开工', 0), said('a', 'assistant', '前一件事办完了', 1, { stopReason: 'stop' })]
+  const reconnect = createLiveConversationProjector({ instance: { execution: 'running' }, records: earlier, activeEvents: [event] } as ConversationBootstrap)
+  reconnect.apply(event, true)
+  const recovered = conversationSections(conversationRows([...projectRecordGroups(earlier), ...reconnect.snapshot()]))
+  assert.deepEqual(recovered.map(collapsedText), [['开工', '前一件事办完了'], ['看一下这里。']], '重新连上时，新一轮要保留前一轮的答复')
+  for (const projection of [live.snapshot(), reconnect.snapshot(), history]) {
+    const card = projection.find(item => item.kind === 'record')
+    assert.ok(card && card.title.includes('校对') && card.title.includes('消息'))
+    assert.equal(rowText(card), '看一下这里。')
+  }
+  const user = projectRecordGroups([said('user', 'user', body, 3)]).find(item => item.kind === 'user')
+  assert.equal(user?.text, body)
+})
+
 // Astra review of #666: a child Work's turn ends right after it sends its parent the final result, so its
 // own history shows that turn as finished, not as cut off.
 {
@@ -401,7 +422,52 @@ assert.equal(turnToolCallsLabel({ status: 'completed', toolCalls: 3, failedToolC
     record('t8', 'tool', [{ type: 'tool_result', toolCallId: 'c8', toolName: 'dock_send', text: 'Your final result reached your parent Work.', isError }], { timestamp: '2026-11-09T08:00:06Z', toolCallId: 'c8', isError, metadata }),
   ]).find((item) => item.kind === 'turn')
   assert.equal(turnEndedBy({ type: 'work_message', to: 'parent', done: true })?.status, 'completed', '交了最终结果的一轮是完成的')
+  assert.equal(turnEndedBy({ type: 'work_message', to: 'parent', unconfirmed: true })?.status, 'unconfirmed', '断线后没有收到确认的结果单独标明')
   assert.equal(turnEndedBy({ type: 'work_message', to: 'parent' })?.status, 'interrupted', '只发了中途消息就停住的一轮仍是未完成')
+  assert.equal(turnEndedBy({ type: 'work_message', to: 'parent', done: false, unconfirmed: true })?.status, 'interrupted', '中途消息丢失确认也不是最终交付')
 }
+
+test('子 Work 在同一批工具里先交付再读取，重开对话仍是已完成；新一批另算', () => {
+  const batch = (metadata: Record<string, unknown>, name = 'dock_send') => [
+    said('task', 'user', '检查文件', 1),
+    record('batch', 'assistant', [
+      { type: 'tool_call', toolCallId: 'send', toolName: name, args: {} },
+      { type: 'tool_call', toolCallId: 'read', toolName: 'read', args: {} },
+    ], { stopReason: 'toolUse' }),
+    record('sent', 'tool', [{ type: 'tool_result', toolCallId: 'send', toolName: name, text: 'ok', isError: false }], { metadata }),
+    record('read', 'tool', [{ type: 'tool_result', toolCallId: 'read', toolName: 'read', text: 'ok', isError: false }]),
+  ]
+  const status = (records: HistoryRecord[]) => projectRecordGroups(records).find(item => item.kind === 'turn')?.status
+  const direct = batch({ type: 'work_message', to: 'parent', done: true })
+  assert.equal(status(direct), 'completed')
+  assert.equal(status(batch({ workResultDelivered: true }, 'codemode')), 'completed')
+  assert.equal(status([...direct, record('next', 'assistant', [
+    { type: 'tool_call', toolCallId: 'more', toolName: 'read', args: {} },
+  ], { stopReason: 'toolUse' })]), 'interrupted')
+})
+
+// A SubHost lost Main's acknowledgement after the parent had received the result.
+// The successful run settlement hid the loss, and the next assignment joined the old turn.
+test('子 Work 交付未获确认，实时和重开都标明这一轮，下一次派活单独显示', () => {
+  const live = createLiveConversationProjector({ instance: { execution: 'idle' } } as ConversationBootstrap)
+  live.apply(toolEvent(1, 'run.started', {}))
+  live.apply(toolEvent(2, 'tool.completed', { toolName: 'dock_send', toolCallId: 'send', isError: false, workResult: 'unconfirmed' }))
+  live.apply(toolEvent(3, 'run.settled', { result: 'succeeded' }))
+  live.apply(toolEvent(4, 'run.started', {}))
+  live.apply(toolEvent(5, 'message.completed', { role: 'assistant', content: [{ type: 'text', text: '另一个结论' }] }))
+  live.apply(toolEvent(6, 'run.settled', { result: 'succeeded' }))
+
+  const reopened = projectRecordGroups([
+    wake('parent', '请核对', 0),
+    record('task', 'assistant', [{ type: 'tool_call', toolCallId: 'send', toolName: 'report', args: {} }], { stopReason: 'toolUse' }),
+    record('sent', 'tool', [{ type: 'tool_result', toolCallId: 'send', toolName: 'report', text: 'ok', isError: false }], { metadata: { workResultUnconfirmed: true } }),
+    wake('followup', '再检查一件事', 4),
+    said('reply', 'assistant', '另一个结论', 5, { stopReason: 'stop' }),
+  ])
+  for (const items of [live.snapshot(), reopened]) {
+    assert.deepEqual(items.filter(item => item.kind === 'turn').map(item => item.status), ['unconfirmed', 'completed'])
+    assert.equal(items.find(item => item.kind === 'tool')?.status, 'unconfirmed')
+  }
+})
 
 console.log('conversation presentation tests passed')

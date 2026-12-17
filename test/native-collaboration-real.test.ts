@@ -1,9 +1,10 @@
 import assert from "node:assert/strict";
-import { readFile, writeFile } from "node:fs/promises";
+import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { writeFileSync } from "node:fs";
 import { join } from "node:path";
 import test from "node:test";
 
+import { DockClient } from "../src/control/dock-client.js";
 import type { DockToolsRequest } from "../src/core/dock-tools.js";
 import { waitFor, type PlanGoalProvider } from "./support/plan-goal-provider.js";
 import { exited, startNativeTeam, trustOnce } from "./support/native-team.js";
@@ -61,9 +62,14 @@ test("a coordinator and its child Works talk in messages that say whose they are
   reviewerFirst.tools({ id: "review-read", name: "read", arguments: { path: bugPath } });
   const reviewResult = await reviewer.request(1);
   assert.ok(JSON.stringify(reviewResult.body.messages).includes("a - b"));
-  reviewResult.tools({ id: "review-done", name: "dock_send", arguments: { message: "REVIEW_FINDING: sum subtracts; change a - b to a + b.", done: true } });
+  // A second tool in the same batch neither cancels delivery nor starts another inference.
+  reviewResult.tools(
+    { id: "review-done", name: "dock_send", arguments: { message: "REVIEW_FINDING: sum subtracts; change a - b to a + b.", done: true } },
+    { id: "review-trailing", name: "read", arguments: { path: bugPath } },
+  );
   await waitFor(async () => (await client.status(reviewerWork.id)).execution === "idle", "The reviewer's turn did not end with its final result");
   assert.equal(reviewer.requests.length, 2, "A final result ends the child Work's turn without another model request");
+  assert.ok((await client.history(reviewerWork.id)).entries.some(entry => entry.source === "tool" && entry.toolCallId === "review-trailing"));
   assert.equal((await client.status(parent.id)).pending.total, 0, "A child Work's message never joins the user's Queue");
 
   // The busy coordinator gets the finding at its next step, marked as the reviewer's final result.
@@ -533,6 +539,49 @@ test("a top-level Work's child Works end with it and do not come back after a Ho
   assert.deepEqual((await client.list()).map((work) => `${work.displayName}:${work.lifecycle}`), ["Other:host_lost"]);
   assert.ok((await readFile(restartedSession, "utf8")).includes("RESTARTED_HISTORY"));
 });
+
+test("a child stopped while its parent opens a new conversation leaves neither a notice nor an outstanding wait", { timeout: 45_000 }, async context => {
+  const team = await startNativeTeam(context, ["coordinator", "reviewer"], { prefix: "alu-wait-replace-" });
+  const { coordinator, reviewer } = team.providers;
+  const extensions = join(team.agentDir, "extensions");
+  await mkdir(extensions);
+  await writeFile(join(extensions, "ask-before-switch.ts"), `
+export default function(pi) {
+  pi.on("session_before_switch", async (_, ctx) => ({ cancel: !await ctx.ui.confirm("New conversation?", "Continue") }));
+}
+`);
+  const client = await team.startHost();
+  const other = new DockClient({ socketPath: join(team.root, "dock.sock") });
+  context.after(() => other.closeActiveConnections());
+  const parent = await trustOnce(trust => client.create(team.cwd, "Coordinator", "parent", trust));
+  await client.prompt(parent.id, "Arrange a review.");
+  (await coordinator.request(0)).tools({ id: "start", name: "dock_spawn", arguments: {
+    name: "Reviewer", task: "Review.", model: { provider: "reviewer", id: "fixture" },
+  } });
+  await reviewer.request(0);
+  (await coordinator.request(1)).text("Waiting.");
+  await waitFor(async () => (await client.status(parent.id)).execution === "idle", "Parent did not settle");
+  const child = (await client.list()).find(work => work.parentId === parent.id)!;
+
+  const opening = client.newSession(parent.id);
+  await waitFor(async () => (await client.status(parent.id)).activeInteraction?.method === "confirm", "Switch hook did not start");
+  const confirmation = (await client.status(parent.id)).activeInteraction!;
+  try { await other.stop(child.id); }
+  finally { await client.respondInteraction(parent.id, undefined, confirmation.id, { method: "confirm", confirmed: true }); }
+  assert.equal((await opening).cancelled, false);
+  assert.equal(coordinator.requests.length, 2, "The stop must not prompt the new conversation");
+  assert.ok(!(await client.history(parent.id)).entries.some(entry => entry.workMessage));
+
+  await client.prompt(parent.id, "Check for outstanding work.");
+  const check = await coordinator.request(2);
+  assert.match(JSON.stringify(check.body.messages?.at(-1)), /Check for outstanding work/u);
+  assert.doesNotMatch(JSON.stringify(check.body.messages), /Arrange a review|Reviewer/u);
+  check.tools({ id: "check", name: "dock_wait", arguments: { timeoutSeconds: 1 } });
+  const cleared = await coordinator.request(3);
+  assert.match(String(cleared.body.messages?.at(-1)?.content), /No child Work owes/u);
+  cleared.text("Nothing pending.");
+});
+
 // Real-model trial review 2026-11-03: in a Dock Goal, ending the turn to wait for a child Work
 // started the next round at once; three rounds were spent before the child Work said anything.
 test("a coordinator in a Goal hands a child Work its conversation, waits for it in the same round, and the user can still reach it", { timeout: 60_000 }, async (context) => {
@@ -630,6 +679,14 @@ test("a child Work's long result reaches its parent whole", { timeout: 60_000 },
   waiting.text("Waiting for the brainstorm.");
   const delivered = await coordinator.request(2);
   assert.ok(JSON.stringify(delivered.body.messages).includes(reply), "The parent hears the child's whole result");
+  const completion = (await client.read(parent.id)).page.events.find(event => event.type === "message.completed" && event.data.workMessage?.kind === "result");
+  assert.ok(completion?.type === "message.completed");
+  const saved = (await client.history(parent.id)).entries.find(entry => entry.workMessage?.kind === "result");
+  assert.ok(saved);
+  for (const message of [completion.data, saved]) {
+    const text = message.content.map(block => block.type === "text" ? block.text : "").join("");
+    assert.ok(text.endsWith(reply), "Both the live reader and the reopened transcript must include the conclusion");
+  }
   delivered.text("Read the whole brainstorm.");
   await waitFor(async () => (await client.status(parent.id)).execution === "idle", "The coordinator did not settle");
 });

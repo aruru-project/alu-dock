@@ -754,27 +754,49 @@ def main() -> int:
                 os.write(fd, b"\x1b[A\r")
                 time.sleep(0.1)
                 read_available(fd, output, 0.05)
-            elif action in ("model-search", "model-disconnect"):
+            elif action in ("model-search", "model-disconnect", "model-replaced"):
                 os.write(fd, b"/model\r")
                 picker_deadline = time.monotonic() + 4
                 while b"Search:" not in output and time.monotonic() < picker_deadline:
                     if read_available(fd, output, 0.05) < 0:
                         break
-                if action == "model-disconnect" and ready_file:
+                if action in ("model-disconnect", "model-replaced") and ready_file:
                     with open(ready_file + ".picker", "w", encoding="utf-8") as marker:
                         marker.write("picker\n")
+                    updated = b"Fresh conversation" if action == "model-replaced" else b"Live updates resumed"
                     disconnect_deadline = time.monotonic() + 8
-                    while b"fresh conversation view" not in output and time.monotonic() < disconnect_deadline:
+                    while updated not in output and time.monotonic() < disconnect_deadline:
                         if read_available(fd, output, 0.05) < 0:
                             break
                 os.write(fd, b"local\r")
                 selected_deadline = time.monotonic() + 4
-                selected_marker = b"Model changed to fixture/local"
+                selected_marker = b"session changed" if action == "model-replaced" else b"Model changed to fixture/local"
                 while selected_marker not in output and time.monotonic() < selected_deadline:
                     if read_available(fd, output, 0.05) < 0:
                         break
             elif action == "history-flow":
                 pass  # Eager history already flowed into native terminal scrollback.
+            elif action == "work-message-refresh":
+                # Force a fresh redraw after reconnect so the test checks the visible
+                # transcript rather than matching text left in terminal scrollback.
+                def wait_report_frame(start, marker):
+                    until = time.monotonic() + 6
+                    while not output_ready(output, start, marker):
+                        if time.monotonic() >= until or read_available(fd, output, 0.05) < 0:
+                            raise TimeoutError("Work did not show " + marker.decode())
+                wait_report_frame(0, b"Live updates resumed")
+                start = len(output)
+                set_size(fd, 24, 46)
+                os.kill(pid, signal.SIGWINCH)
+                wait_report_frame(start, b"Review findings")
+                for key, marker in [(b"/work-messages\r", b"newest first"), (b"\r", b"Original text"),
+                                    (b"\x1b[F", b"Final conclusion"), (b"\x1b", b"newest first"),
+                                    (b"dock_wait\r", b"Original text"), (b"\x1b[F", b"Wait conclusion"),
+                                    (b"\x1b", b"newest first")]:
+                    start = len(output)
+                    os.write(fd, key)
+                    wait_report_frame(start, marker)
+                write_input(fd, output, b"\x1b", 0.12)
             elif action == "context-changes":
                 os.write(fd, b"/context-changes\r")
                 picker_deadline = time.monotonic() + 5
