@@ -1,6 +1,6 @@
 import { resolvePiBaseSystem } from "./system-template-provider.js";
 import { persistentCommand, setPersistent } from "./persistent.js";
-import { checkDelegatedConversation } from "./pi-session-target.js";
+import { checkDelegatedConversation, isDurableSessionFile } from "./pi-session-target.js";
 import { resolvePiStartingModel } from "./pi-starting-model.js";
 import { workerToolSelection } from "./worker-tool-policy.js";
 import { ModelSpeedRuntime } from "../worker/model-speed-runtime.js";
@@ -1324,7 +1324,10 @@ export class PiAgentAdapter {
     this.processCwdValue = previousProcessCwd;
   }
 
-  private async commitRuntimeError(operationId: string, kind: ReplacementKind, error: unknown, recoverySessionFile?: string): Promise<void> {
+  private async commitRuntimeError(operationId: string, kind: ReplacementKind, error: unknown, previousSessionFile?: string): Promise<void> {
+    // Pi reserves a filename at creation. Check after teardown: the first mail
+    // may have made it durable while Reload was still loading resources.
+    const recoverySessionFile = previousSessionFile && isDurableSessionFile(previousSessionFile) ? previousSessionFile : undefined;
     await this.options.commitRuntimeError?.({ operationId, kind, error, recoverySessionFile });
     this.publish({ type: "dock_runtime_error", operationId, kind, error: boundedErrorMessage(error), recoverySessionFile });
   }

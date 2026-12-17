@@ -166,7 +166,14 @@ test("an extension can retry Reload after a busy reply; a missing system then re
   answer.text("Noted.");
   await waitFor(async () => (await client.status(work.id)).execution === "idle", "The original reply did not finish");
 
+  // A first command can also break an otherwise empty Work. Its reserved filename
+  // previously offered Continue, which always failed with "not a real non-symlink path".
+  const blank = await trustOnce(trust => client.create(team.cwd, "Blank", "blank", trust, undefined,
+    { systemSelection: { kind: "global-system", path: system } }));
   await rm(system);
+  await client.prompt(blank.id, "/local-reload", "auto", "first");
+  await waitFor(async () => (await client.status(blank.id)).lifecycle === "runtime_error", "Empty Work still appears active");
+  assert.equal((await client.status(blank.id)).reopenable, false);
   await client.prompt(work.id, "/local-reload", "auto", "broken");
   await waitFor(async () => (await client.status(work.id)).lifecycle === "runtime_error", "Broken Work still appears active");
   assert.ok(exited(pid), "The failed Worker released its conversation");

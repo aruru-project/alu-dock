@@ -449,7 +449,16 @@ export class AgentWorkerConnection implements AgentWorkerConnectionPort {
     for (const controller of this.uiAbort.values()) controller.abort();
     this.uiAbort.clear();
   }
-  private publishLoss(error: unknown): void { if (this.lossPublished) return; this.lossPublished = true; const event: AgentEvent = { type: "dock_runtime_lost", operationId: "runtime-worker", kind: "create", error: error instanceof Error ? error.message : String(error), recoverySessionFile: this.stateValue?.durableSessionFile ?? this.stateValue?.sessionFile }; for (const listener of this.listeners) { try { listener(event); } catch {} } }
+  private publishLoss(error: unknown): void {
+    if (this.lossPublished) return;
+    this.lossPublished = true;
+    const event: AgentEvent = {
+      type: "dock_runtime_lost", operationId: "runtime-worker", kind: "create",
+      error: error instanceof Error ? error.message : String(error),
+      recoverySessionFile: this.stateValue?.durableSessionFile,
+    };
+    for (const listener of this.listeners) { try { listener(event); } catch {} }
+  }
 }
 
 function isReplacementRequest(label: string): boolean { return label === "session.new" || label === "session.switch" || label === "session.fork" || label === "session.clone" || label === "session.reload"; }

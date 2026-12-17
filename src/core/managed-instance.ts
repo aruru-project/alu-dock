@@ -781,9 +781,7 @@ export class ManagedInstance {
         ));
       } catch (intentError) {
         const lastKnown = this.currentLastKnownState();
-        const recoverySessionFile = this.replacementIntent?.previousSessionFile
-          ?? this.recoverySessionFile
-          ?? this.durableSessionFileValue;
+        const recoverySessionFile = this.savedRecoveryPoint();
         try {
           await this.drainRuntimeWithoutCatalog();
         } catch (disposalError) {
@@ -835,9 +833,7 @@ export class ManagedInstance {
         || this.catalogAdmissionOperationId !== undefined
         || lastKnown.pendingCount > 0
         || this.replacementIntent !== undefined;
-      const recoverySessionFile = this.replacementIntent?.previousSessionFile
-        ?? this.recoverySessionFile
-        ?? this.durableSessionFileValue;
+      const recoverySessionFile = this.savedRecoveryPoint();
       await this.drainRuntimeWithoutCatalog();
       this.catalogAdmissionOperationId = undefined;
       this.replacementIntent = undefined;
@@ -2883,6 +2879,12 @@ export class ManagedInstance {
     this.timedExecutionValue = checkpoint.timedExecution;
   }
 
+  /** A new session may only have a reserved filename. Keep the previous
+   * saved conversation until the Worker confirms the new one is on disk. */
+  private savedRecoveryPoint(): string | undefined {
+    return this.replacementIntent?.previousSessionFile ?? this.recoverySessionFile ?? this.durableSessionFileValue;
+  }
+
   private runtimeDurableSessionFile(): string | undefined {
     const value = this.agentState().durableSessionFile;
     const projected = truncate(value, 16_384);
@@ -3013,9 +3015,7 @@ export class ManagedInstance {
       }
       const startedAt = this.timestamp();
       const currentDurableSessionFile = this.runtimeDurableSessionFile();
-      const previousRecoverySessionFile = currentDurableSessionFile
-        ?? this.recoverySessionFile
-        ?? this.durableSessionFileValue;
+      const previousRecoverySessionFile = currentDurableSessionFile ?? this.savedRecoveryPoint();
       const restoreCurrentSessionRecovery = (): void => {
         const durable = this.runtimeDurableSessionFile();
         this.durableSessionFileValue = durable;
@@ -3444,7 +3444,7 @@ export class ManagedInstance {
         const reason = this.replacementIntent?.kind === "clone"
           ? "clone"
           : event.reason === "resume" || event.reason === "reload" || event.reason === "fork" ? event.reason : "new";
-        const previousDurableSessionFile = this.replacementIntent?.previousSessionFile ?? previousSessionFile;
+        const previousDurableSessionFile = this.savedRecoveryPoint();
         const modelState = (event.modelState as AgentModelState | undefined) ?? this.agentState().modelState;
         const persistentChanged = this.persistentChanged(modelState.persistent);
         const operationId = this.resolveAgentEventOperationId(event);
@@ -3524,9 +3524,7 @@ export class ManagedInstance {
       case "dock_runtime_lost": {
         const runtimeLost = event.type === "dock_runtime_lost";
         const error = boundedRuntimeString(event.error, 2_048, runtimeLost ? "Runtime worker was lost" : "Runtime replacement failed");
-        const recoverySessionFile = optionalRuntimeString(event.recoverySessionFile, 16_384)
-          ?? this.replacementIntent?.previousSessionFile
-          ?? this.durableSessionFileValue;
+        const recoverySessionFile = optionalRuntimeString(event.recoverySessionFile, 16_384) ?? this.savedRecoveryPoint();
         const lastKnown = this.currentLastKnownState();
         return {
           kind: "session.runtime_error",
