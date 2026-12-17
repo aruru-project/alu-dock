@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { spawn, type ChildProcess } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { chmod, copyFile, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { createServer as createHttpServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { createServer as createNetServer, type Socket } from "node:net";
 import { tmpdir } from "node:os";
@@ -22,8 +22,8 @@ import { DOCK_TOOL_NAMES } from "../src/pi/dock-tools-extension.js";
 import { createPiInstance } from "../src/pi/create-pi-instance.js";
 import { DelayedAgentWorkerConnection } from "./support/delayed-agent-worker.js";
 import { isolatedProcessEnvironment } from "./support/isolated-process-environment.js";
-import { exited } from "./support/native-team.js";
-import { PlanGoalProvider } from "./support/plan-goal-provider.js";
+import { exited, launchHost, startNativeTeam } from "./support/native-team.js";
+import { PlanGoalProvider, waitFor as eventually } from "./support/plan-goal-provider.js";
 
 async function waitFor(predicate: () => boolean | Promise<boolean>, message: string): Promise<void> {
   for (let attempt = 0; attempt < 400; attempt += 1) {
@@ -407,7 +407,7 @@ test("the resident assistant's child Work runs on a SubHost, reports to her thro
     local: (instanceId) => mainRegistry.list().find((item) => item.id === instanceId),
     snapshots: () => mainHost.instanceDirectory().snapshots(),
     isResidentAssistant: (instanceId) => instanceId === assistant.id,
-    machineAvailable: async (machineId) => (await controller.machines()).some((machine) => machine.hostId === machineId && machine.available),
+    retire: (id) => controller.retireAssistantChildren(id),
     deliver: (parentId, message) => mainRegistry.get(parentId).deliverWorkMessage(message),
     stop: async (instanceId) => { await client.stop(instanceId, randomUUID()); },
     speedOf: (parentId) => mainRegistry.passedDownSpeed(parentId),
@@ -519,6 +519,114 @@ test("the resident assistant's child Work runs on a SubHost, reports to her thro
   await waitFor(() => exited(secondPid), "Her child Work on the SubHost outlived her");
   await waitFor(async () => !(await client.list()).some((work) => work.id === again.instance.id), "Her stopped child Work stayed in Main's list");
   assert.equal((await client.status(remote.id)).lifecycle, "active", "the SubHost's own Work is not hers");
+});
+
+// The two Hosts run in separate processes: killing one leaves the other's real Worker alive.
+test("the assistant keeps her remote reviewer through Reload and a lost connection, and resumes it by message after either Host crashes", { timeout: 90_000 }, async (context) => {
+  const team = await startNativeTeam(context, ["coordinator", "reviewer"], { prefix: "remote-review-" });
+  const { coordinator, reviewer } = team.providers;
+  const { root } = team;
+  const home = join(root, "sub");
+  const agentDir = join(home, "agent"), sessionDir = join(home, "sessions"), cwd = join(home, "workspace");
+  for (const path of [home, agentDir, sessionDir, cwd]) await mkdir(path);
+  for (const file of ["models.json", "settings.json"]) await copyFile(join(team.agentDir, file), join(agentDir, file));
+  const port = await reservePort();
+  const state = new MainMachineState(join(root, "machines"));
+  const settings = new MachineSettingsState(join(root, "listener"));
+  const listen = (enabled: boolean) => settings.writeMainConnections({ enabled, port });
+  await listen(true);
+  const joinPath = join(root, "join.json");
+  await writeMachineJoinFile(joinPath, await state.createJoin());
+  const main = () => launchHost(team, context.signal, "remote-assistant");
+  let host = main();
+  let sub: ChildProcess | undefined;
+  const startSub = async () => {
+    sub = spawn(process.execPath, [
+      new URL("./fixtures/subhost-machine.js", import.meta.url).pathname,
+      join(home, "catalog.json"), cwd, "::1", String(port), joinPath, "remote-recovery", agentDir, sessionDir, home,
+    ], { stdio: ["ignore", "pipe", "inherit"], env: isolatedProcessEnvironment(home, { PI_CODING_AGENT_DIR: agentDir }) });
+    let output = "";
+    sub.stdout!.on("data", (chunk: Buffer) => { output += chunk.toString("utf8"); });
+    await waitForFixtureReady(() => output);
+  };
+  const connected = async (available: boolean) => eventually(async () =>
+    (await host.client.machines()).machines.some(m => m.kind === "subhost" && m.available === available), "Unexpected SubHost availability");
+  try {
+    await host.ready;
+    await startSub();
+    const assistant = (await host.client.list()).find(work => work.assistant)!;
+    const settle = async (index: number) => {
+      (await coordinator.request(index)).text("Waiting.");
+      await eventually(async () => (await host.client.status(assistant.id)).execution === "idle", "The assistant did not finish her turn");
+    };
+    await host.client.prompt(assistant.id, "Start the review.");
+    (await coordinator.request(0)).tools({ id: "spawn", name: "dock_spawn", arguments: {
+      name: "Reviewer", task: "Investigate the missing bracket.", machine: "Fixture SubHost", cwd,
+      model: { provider: "reviewer", id: "fixture" }, allowedTools: ["read"],
+    } });
+    await settle(1);
+    const first = await reviewer.request(0);
+    const child = (await host.client.list()).find(work => work.parentId === assistant.id)!;
+    await host.client.reloadSession(assistant.id);
+    first.tools({ id: "note", name: "dock_send", arguments: { message: "CHECKED_LINE_42", done: false } });
+    const interrupted = await reviewer.request(1);
+    assert.ok(JSON.stringify((await coordinator.request(2)).body.messages).includes("CHECKED_LINE_42"));
+    await settle(2);
+
+    // The same Main coming back online is not a crash: the existing review is still in progress.
+    await listen(false);
+    await connected(false);
+    await listen(true);
+    await connected(true);
+    assert.equal((await host.client.status(child.id)).execution, "running");
+    assert.equal(interrupted.closed, false);
+    const original = (await host.client.status(child.id)).executor.sessionFile;
+    assert.ok(original);
+    await host.crash();
+    host = main();
+    await host.ready;
+    await connected(true);
+    await eventually(() => interrupted.closed, "The old reviewer kept running after Main restarted");
+    const continued = async (index: number, nextRequest: number) => {
+      await eventually(async () => (await host.client.list()).some(work => work.id === child.id && work.parentId === assistant.id
+        && work.lifecycle === "host_lost" && work.reopenable), "Her original reviewer is not listed as interrupted and continuable");
+      assert.equal(reviewer.requests.length, nextRequest, "Recovery itself must not run the review");
+      await host.client.prompt(assistant.id, "Continue the review.");
+      (await coordinator.request(index)).tools({ id: "resume-" + index, name: "dock_send", arguments: {
+        target: child.id, message: "FINISH_REVIEW_" + index,
+      } });
+      await settle(index + 1);
+      const resumed = await reviewer.request(nextRequest);
+      const messages = JSON.stringify(resumed.body.messages);
+      assert.ok(messages.includes("CHECKED_LINE_42") && messages.includes("FINISH_REVIEW_" + index));
+      assert.deepEqual(resumed.toolNames.sort(), ["dock_send", "read"]);
+      assert.equal((await host.client.status(child.id)).executor.sessionFile, original);
+      return resumed;
+    };
+    const again = await continued(3, 2);
+    sub!.kill("SIGKILL");
+    await eventually(() => again.closed, "The old reviewer did not leave with its SubHost");
+    await startSub();
+    const final = await continued(5, 3);
+    final.tools({ id: "result", name: "dock_send", arguments: { message: "RESTORE_THE_BRACKET", done: true } });
+    const delivered = await coordinator.request(7);
+    assert.ok(JSON.stringify(delivered.body.messages).includes("[来自子 Work「Reviewer」· 已完成]\\nRESTORE_THE_BRACKET"));
+    await settle(7);
+
+    // Even when the SubHost misses the clean shutdown, this child is retired on reconnect.
+    await listen(false);
+    await connected(false);
+    await host.stop();
+    host = main();
+    await host.ready;
+    assert.equal((await host.client.list()).some(work => work.id === child.id), false);
+    await listen(true);
+    await connected(true);
+    await eventually(async () => !(await host.client.list("all")).some(work => work.name === "Reviewer"), "Her collected reviewer returned");
+  } finally {
+    if (sub) await stopChild(sub);
+    await host.stop();
+  }
 });
 
 class DockListLoopbackProvider {

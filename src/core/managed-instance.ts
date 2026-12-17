@@ -745,7 +745,8 @@ export class ManagedInstance {
     await this.disposeRuntimeOnce();
   }
 
-  shutdownForHostDrain(): Promise<void> {
+  /** A SubHost also drains the assistant's branch when its Main has crashed. */
+  shutdownForHostDrain(reason: "host_shutdown" | "host_crash" = "host_shutdown"): Promise<void> {
     if (this.hostDrainPromise) return this.hostDrainPromise;
     this.hostDrainPromise = (async () => {
       if (!this.catalogPort) {
@@ -754,7 +755,8 @@ export class ManagedInstance {
       }
       const shutdownRequestedAt = this.timestamp();
       try {
-        await this.enqueueTransition(() => this.commitCatalogTransition(
+        // A second Host crash during this drain still leaves an interrupted child, not a clean shutdown.
+        if (reason === "host_shutdown") await this.enqueueTransition(() => this.commitCatalogTransition(
           { kind: "host.shutdown.intent", effect: "pre_effect", instanceId: this.id },
           () => {
             this.shutdownRequestedAt = shutdownRequestedAt;
@@ -825,7 +827,7 @@ export class ManagedInstance {
       this.replacementIntent = undefined;
       this.recoverySessionFile = recoverySessionFile;
       this.lastKnownValue = lastKnown;
-      this.interruptionValue = { reason: "host_shutdown", at: this.timestamp() };
+      this.interruptionValue = { reason, at: this.timestamp() };
       this.stopRequestedAt = undefined;
       this.shutdownRequestedAt = undefined;
       this.state.lifecycle = "host_lost";
@@ -837,7 +839,9 @@ export class ManagedInstance {
       this.state.activeCommandId = undefined;
       this.state.pendingSteering = 0;
       this.state.pendingFollowUp = 0;
-      this.state.lastError = "Alu Dock Host shut down; explicitly reopen to continue this session context";
+      this.state.lastError = reason === "host_crash"
+        ? (recoverySessionFile ? "Main 意外退出，子 Work 已中断。父 Work 可以发消息继续原对话。" : "子 Work 中断前没有保存可继续的会话。请让父 Work 重新分派任务。")
+        : "Alu Dock Host shut down; explicitly reopen to continue this session context";
       this.touch();
       await this.catalogPort.commit(this.catalogRecord(), {
         kind: "host.shutdown.complete",

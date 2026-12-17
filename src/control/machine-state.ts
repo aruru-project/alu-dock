@@ -29,6 +29,18 @@ export interface MachineRouteRecord {
   mainInstanceId: string;
   nativeInstanceId: string;
   snapshot: InstanceSnapshot;
+  /** Only Main can grant this, on its own successful creation for the resident assistant. */
+  assistantParentCreation?: string;
+}
+
+/** Replacing a reported Work, even with the same native ID, cannot inherit a grant. */
+export function reportedRoute(previous: MachineRouteRecord | undefined, nativeInstanceId: string, snapshot: InstanceSnapshot): MachineRouteRecord {
+  const route: MachineRouteRecord = { mainInstanceId: snapshot.id, nativeInstanceId, snapshot };
+  if (previous?.assistantParentCreation && previous.mainInstanceId === snapshot.id && previous.nativeInstanceId === nativeInstanceId
+    && previous.snapshot.creationOperationId === snapshot.creationOperationId && previous.snapshot.parentId === snapshot.parentId) {
+    route.assistantParentCreation = previous.assistantParentCreation;
+  }
+  return route;
 }
 
 export interface MachineRouteRetirement {
@@ -210,6 +222,22 @@ export class MainMachineState {
       // Persist even if inventory removed the row before the reply arrived.
       return index < 0 ? undefined : candidate.routes.splice(index, 1)[0];
     });
+  }
+
+  /** Revoke the parent's grants before Stop, including for machines that cannot yet receive it. */
+  async revokeAssistantChildren(parentId: string): Promise<Array<{ machineId: string; route: MachineRouteRecord }>> {
+    const retired: Array<{ machineId: string; route: MachineRouteRecord }> = [];
+    const belongs = (route: MachineRouteRecord) => route.snapshot.parentId === parentId && route.assistantParentCreation !== undefined;
+    for (const machine of await this.list()) {
+      if (!machine.routes.some(belongs)) continue;
+      await this.mutateRoute(machine.id, (file) => {
+        for (const route of file.routes.filter(belongs)) {
+          delete route.assistantParentCreation;
+          retired.push({ machineId: machine.id, route });
+        }
+      });
+    }
+    return retired;
   }
 
   async removeRoute(mainInstanceId: string): Promise<MachineRouteRecord | undefined> {
@@ -492,12 +520,14 @@ function assertMainRouteIdsAvailable(
 }
 
 function parseRoute(input: unknown): MachineRouteRecord {
-  const value = object(input, "SubHost instance route"); exact(value, ["mainInstanceId", "nativeInstanceId", "snapshot"]);
+  const value = object(input, "SubHost instance route"); exact(value, ["mainInstanceId", "nativeInstanceId", "snapshot", "assistantParentCreation"]);
   const mainInstanceId = checkedId(value.mainInstanceId, "Main instance ID");
   const nativeInstanceId = text(value.nativeInstanceId, "native instance ID", 128);
   const snapshot = parseInstanceSnapshot(value.snapshot);
   if (snapshot.id !== mainInstanceId) throw new Error("Stored SubHost snapshot does not use its Main instance identity");
-  return { mainInstanceId, nativeInstanceId, snapshot };
+  if (value.assistantParentCreation === undefined) return { mainInstanceId, nativeInstanceId, snapshot };
+  if (!snapshot.parentId) throw new Error("An assistant child route must have a parent");
+  return { mainInstanceId, nativeInstanceId, snapshot, assistantParentCreation: text(value.assistantParentCreation, "parent creation", 128) };
 }
 
 function parseSubHostFile(input: unknown): SubHostUpstreamRecord {

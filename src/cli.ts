@@ -369,6 +369,7 @@ async function serve(socketPath: string, socketExplicit: boolean, args: string[]
       hostEpoch: subHostEpoch,
       snapshots: () => registry.list(),
       acceptProtocolSocket: (socket) => host.acceptProtocolSocket(socket),
+      onMainRestarted: () => registry.mainRestarted(),
       onConnectionChanged: (connected) => {
         if (connected) registry.mainReconnected();
         return statusReporter.update(connected);
@@ -413,7 +414,7 @@ async function serve(socketPath: string, socketExplicit: boolean, args: string[]
       local: (instanceId) => registry.list().find((work) => work.id === instanceId),
       snapshots: () => host.instanceDirectory().snapshots(),
       isResidentAssistant: (instanceId) => registry.isResidentAssistant(instanceId),
-      machineAvailable: async (machineId) => (await (remoteInstances as MainMachineController).machines()).some((machine) => machine.hostId === machineId && machine.available),
+      retire: (parentId) => (remoteInstances as MainMachineController).retireAssistantChildren(parentId),
       deliver: (parentId, message) => registry.get(parentId).deliverWorkMessage(message),
       stop: async (instanceId) => { await localClient.stop(instanceId, randomUUID()); },
       speedOf: (parentId) => registry.passedDownSpeed(parentId),

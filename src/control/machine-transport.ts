@@ -23,7 +23,7 @@ import { MACHINE_PLATFORMS, MAX_CONTROL_CWD_CHARS, MAX_CONTROL_LINE_BYTES, MAX_I
 import { requestOptionCapabilities, capabilityForRequest, decodeResponseTransfer, parseControlResponse, parseEnsureResult, parseForgetResult, parseHelloReply, parseInstanceSnapshot, parseResponseTransferFrame, ProtocolHelloRejectedError, requiredCapabilities } from "./protocol.js";
 import { encodeJsonLine, JsonLineDecoder } from "./json-lines.js";
 import { boundedInstanceListPage } from "./instance-list-page.js";
-import { MainMachineState, SubHostMachineState, type MachineRouteRecord, type SubHostUpstreamRecord, type TrustedSubHostRecord } from "./machine-state.js";
+import { MainMachineState, reportedRoute, SubHostMachineState, type MachineRouteRecord, type SubHostUpstreamRecord, type TrustedSubHostRecord } from "./machine-state.js";
 import { MachineSettingsState, machineListenerConfiguration, sameMachineListenerConfiguration, type MachineListenerConfiguration, type MachineSettings } from "./machine-settings-state.js";
 import { dockResultForMain, recordForMainHost, requestForNativeHost, snapshotForMain, type MachineRouteIdentity } from "./machine-route-identity.js";
 import { type RemoteEndpointDecision, type RemoteInstanceDirectory, type RemoteProtocolEndpoint, type RoutedProtocolProxy } from "./instance-manager.js";
@@ -125,11 +125,12 @@ type MachineModelQuestion =
 
 /**
  * The resident assistant's child Works on SubHosts (card #676), kept by Main's Dock-tool authority. Main names
- * a parent on another Machine only for them, and only that authority knows which run of her each belongs to.
+ * a parent on another Machine only for them, and ties its approval to the route it assigns at creation.
  */
 export interface MainRemoteChildren {
-  /** Main is starting this child Work on that Machine for this parent. */
-  expected(machineId: string, creationOperationId: string, parentId: string): boolean;
+  /** The original parent's creation ID, while Main is creating this child for her. */
+  pendingParent(machineId: string, creationOperationId: string, parentId: string): string | undefined;
+  owns(machineId: string, child: MachineRouteRecord, parentId: string, includeRecovering?: boolean): boolean;
   /** A message from a child Work on that Machine to its parent here; `child` is its route under Main's ID. */
   deliver(machineId: string, child: MachineRouteRecord, parentId: string, message: WorkMessage): Promise<void>;
   /** What Main now knows runs on that Machine, after it reported its Works; `connected` the first time on a connection. */
@@ -248,6 +249,8 @@ interface MainConnection {
   candidateOrdinal: number;
   closed: boolean;
   inventory?: InventoryTransfer;
+  /** An older inventory can finish arriving after a successful create. */
+  awaitingFirstReport?: Set<string>;
   /** Model questions this SubHost asked that Main is still answering. */
   modelQuestions: Map<string, AbortController>;
   /**
@@ -499,6 +502,7 @@ export class MainMachineController implements RemoteInstanceDirectory {
         delivery.message = { ...input.message, from: { ...from, id: parent.route.nativeInstanceId } };
         return { kind: "machine_work_message", requestId, delivery, mainIdentity: { child: input.instanceId, parent: from.id } };
       }
+      if (from.relation === "parent") this.requireAssistantChild(binding, from.id);
       return { kind: "machine_work_message", requestId, delivery };
     });
     const expected = input.message.from.relation === "parent" ? "child" : "peer";
@@ -511,9 +515,35 @@ export class MainMachineController implements RemoteInstanceDirectory {
 
   /** The resident assistant messages, interrupts or stops her own child Work on a SubHost (card #676). */
   actOnRemoteChild(parent: WorkParent, childMainId: string, request: MainParentRequest): Promise<DockToolsResult> {
-    return this.workAction(childMainId, (binding, requestId) => ({
-      kind: "machine_child_action", requestId, childNativeId: binding.route.nativeInstanceId, request,
-      parent: { id: parent.id, name: parent.name.slice(0, MAX_DOCK_TOOL_NAME_CHARS) },
+    return this.workAction(childMainId, (binding, requestId) => {
+      this.requireAssistantChild(binding, parent.id);
+      return {
+        kind: "machine_child_action", requestId, childNativeId: binding.route.nativeInstanceId, request,
+        parent: { id: parent.id, name: parent.name.slice(0, MAX_DOCK_TOOL_NAME_CHARS) },
+      };
+    });
+  }
+
+  private requireAssistantChild(binding: RemoteInstanceBinding, parentId: string): void {
+    if (!this.options.remoteChildren?.owns(binding.machineId, binding.route, parentId)) {
+      throw new Error("That Work is not your child. Check dock_list before sending another request.");
+    }
+  }
+
+  /** During Host shutdown the local client listener is no longer accepting calls; use the same routed Stop directly. */
+  async retireAssistantChildren(parentId: string): Promise<void> {
+    // Retirement is also called for ordinary local Works. They have no remote children.
+    if (!this.options.localSnapshots().some(work => work.id === parentId && work.assistant)
+      && ![...this.instanceBindings.values()].some(({ route }) => route.snapshot.parentId === parentId && route.assistantParentCreation)) return;
+    const children = await this.serializeAuthority(async () => {
+      const retired = await this.options.state.revokeAssistantChildren(parentId);
+      if (retired.length) await this.refreshInstanceBindings();
+      return retired;
+    });
+    await Promise.allSettled(children.map(async binding => {
+      const request: ControlRequest = { kind: "request", version: 2, requestId: randomUUID(), type: "instance.stop",
+        params: { instanceId: binding.route.mainInstanceId, operationId: randomUUID() } };
+      await this.awaitRemoteResponse(request, (emit, ended) => this.dispatchResolvedInstance(binding, request, emit, ended));
     }));
   }
 
@@ -532,6 +562,12 @@ export class MainMachineController implements RemoteInstanceDirectory {
         reject(error instanceof Error ? error : new Error(String(error)));
       });
     });
+    if (record.kind === "machine_child_action" && record.request.type === "stop" && result.type === "stop"
+      && result.instance.lifecycle === "stopped" && result.instance.id === binding.route.nativeInstanceId) {
+      // The child can stop before ever appearing in an inventory. Retire its grant with its route.
+      const removed = await this.retireOnlineRoute(connection, binding.route.nativeInstanceId, result.instance.runtimeGeneration);
+      if (removed) for (const listener of this.disconnectListeners) listener([removed.mainInstanceId]);
+    }
     return dockResultForMain(result, this.routeWithParentIds({
       hostId: binding.machineId, mainInstanceId: instanceId, nativeInstanceId: binding.route.nativeInstanceId,
       mainHostEpoch: this.options.mainHostEpoch, nativeHostEpoch: connection.hostEpoch,
@@ -540,15 +576,16 @@ export class MainMachineController implements RemoteInstanceDirectory {
 
   /** A child Work on that SubHost tells its parent here, the resident assistant, something (card #676). */
   private async deliverToMainParent(connection: MainConnection, record: Extract<MachineWireRecord, { kind: "machine_parent_message" }>): Promise<void> {
-    const route = (await this.options.state.get(connection.machine.id))?.routes.find((item) => item.nativeInstanceId === record.message.from.id);
+    const route = [...this.instanceBindings.values()].find(item => item.machineId === connection.machine.id
+      && item.route.nativeInstanceId === record.message.from.id)?.route;
     if (!route || !this.options.remoteChildren) throw new Error("The Work that created you is no longer running, so nothing can reach it.");
     await this.options.remoteChildren.deliver(connection.machine.id, route, record.parentId, record.message);
   }
 
   /** That SubHost's Works as Main now knows them, for the resident assistant's child Works there. */
-  private async remoteChildrenReconciled(machineId: string, connected = false): Promise<void> {
+  private remoteChildrenReconciled(machineId: string, connected = false): void {
     if (!this.options.remoteChildren) return;
-    const routes = (await this.options.state.get(machineId))?.routes ?? [];
+    const routes = [...this.instanceBindings.values()].filter(item => item.machineId === machineId).map(item => item.route);
     this.options.remoteChildren.reconciled(machineId, routes, connected);
   }
 
@@ -747,6 +784,11 @@ export class MainMachineController implements RemoteInstanceDirectory {
     if (actualGeneration !== expectedGeneration) throw new StaleRuntimeGenerationError(expectedGeneration, actualGeneration);
     const route = current.route;
     const connection = this.liveConnection(current.machineId);
+    if (request.type === "instance.reopen" && route.snapshot.parentId
+      && this.options.localSnapshots().some(work => work.id === route.snapshot.parentId)
+      && !this.options.remoteChildren?.owns(current.machineId, route, route.snapshot.parentId)) {
+      throw new ProtocolValidationError("instance_not_reopenable", "原来的父 Work 还没准备好。请刷新列表，等父 Work 打开后再继续。");
+    }
     if (!connection) {
       if (request.type !== "instance.stop") throw new ProtocolValidationError("host_unavailable", "That machine is offline. Reconnect it and try again");
       const result = offlineStopResult(request.params.operationId, route.snapshot);
@@ -811,7 +853,7 @@ export class MainMachineController implements RemoteInstanceDirectory {
       const parent = [...this.parentIdsForMachine(machine.id)].find(([, mainId]) => mainId === child.parentId);
       if (parent) nativeRequest.params.child = { ...child, parentId: parent[0] };
       // The resident assistant's own child Work keeps her Main ID as its parent there (card #676).
-      else if (!this.options.remoteChildren?.expected(machine.id, nativeRequest.params.operationId, child.parentId)) {
+      else if (!this.options.remoteChildren?.pendingParent(machine.id, nativeRequest.params.operationId, child.parentId)) {
         throw new Error(this.options.localSnapshots().some((snapshot) => snapshot.id === child.parentId)
           ? "A child Work runs on its parent's Machine. Only the resident assistant's child Works, started with dock_spawn, may run on another Machine."
           : "The parent is no longer available on this machine.");
@@ -974,7 +1016,7 @@ export class MainMachineController implements RemoteInstanceDirectory {
             await writeMachine(socket, { kind: "machine_ready", mainHostEpoch: this.options.mainHostEpoch });
             this.markAcceptedSocketReady(socket);
             // After it is ready: what this may stop reaches the SubHost as routed requests.
-            await this.remoteChildrenReconciled(connection.machine.id, true);
+            this.remoteChildrenReconciled(connection.machine.id, true);
             continue;
           }
           await this.consumeMainRecord(connection, record);
@@ -1164,7 +1206,7 @@ export class MainMachineController implements RemoteInstanceDirectory {
         await this.reconcileInventoryFromConnection(connection, snapshots);
         if (this.currentConnection(connection)) {
           connection.hostEpoch = record.hostEpoch;
-          await this.remoteChildrenReconciled(connection.machine.id);
+          this.remoteChildrenReconciled(connection.machine.id);
         }
       }
       return;
@@ -1349,16 +1391,8 @@ export class MainMachineController implements RemoteInstanceDirectory {
       if (forgotten.receipt.forgottenId !== stream.route.nativeInstanceId || stream.forgetGeneration === undefined) throw new Error("Successful online forget response has an invalid target");
       retiredGeneration = stream.forgetGeneration;
     }
-    const removed = await this.serializeAuthority(async () => {
-      if (!this.currentConnection(stream.connection)) return;
-      const row = await this.options.state.retireRoute(stream.machineId, stream.route.nativeInstanceId, retiredGeneration);
-      stream.routeRetired = true;
-      if (row) {
-        this.instanceBindings.delete(row.mainInstanceId);
-        this.revision += 1;
-      }
-      return row;
-    });
+    const removed = await this.retireOnlineRoute(stream.connection, stream.route.nativeInstanceId, retiredGeneration);
+    stream.routeRetired = true;
     // Inventory already notified listeners if it removed this Work first.
     // The successful reply still goes to the original stream's Main identity.
     if (!removed) return;
@@ -1367,6 +1401,19 @@ export class MainMachineController implements RemoteInstanceDirectory {
       for (const listener of this.snapshotListeners.get(stream.route.mainInstanceId) ?? []) listener(structuredClone(stopped));
     }
     for (const listener of this.disconnectListeners) listener([removed.mainInstanceId]);
+  }
+
+  private retireOnlineRoute(connection: MainConnection, nativeId: string, generation: number): Promise<MachineRouteRecord | undefined> {
+    return this.serializeAuthority(async () => {
+      if (!this.currentConnection(connection)) return;
+      const row = await this.options.state.retireRoute(connection.machine.id, nativeId, generation);
+      if (row) {
+        connection.awaitingFirstReport?.delete(nativeId);
+        this.instanceBindings.delete(row.mainInstanceId);
+        this.revision += 1;
+      }
+      return row;
+    });
   }
 
   private async assignRouteFromResponse(stream: MainStream, raw: unknown): Promise<void> {
@@ -1380,34 +1427,39 @@ export class MainMachineController implements RemoteInstanceDirectory {
     const reservation = stream.keyReservation && this.keyReservations.get(stream.keyReservation.key) === stream.keyReservation
       ? stream.keyReservation
       : undefined;
-    stream.route = await this.ensureRoute(stream.connection, snapshot, stream.route.nativeHostEpoch, reservation);
-  }
-
-  private ensureRoute(connection: MainConnection, snapshot: InstanceSnapshot, nativeHostEpoch: string, reservation?: KeyReservation): Promise<MachineRouteIdentity> {
-    return this.serializeAuthority(async () => {
+    const connection = stream.connection;
+    stream.route = await this.serializeAuthority(async () => {
       if (!this.currentConnection(connection)) throw new Error("Machine connection was replaced before its route could be assigned");
-      return this.ensureRouteCurrentRoutes(connection.machine.id, snapshot, nativeHostEpoch, reservation);
+      const request = stream.nativeRequest;
+      // Never infer authorization from inventory. Tie the answer to Main's exact pending request.
+      const grant = request?.type === "instance.create" && request.params.child && request.params.child.parentId === snapshot.parentId
+        && request.params.operationId === snapshot.creationOperationId && envelope.requestId === stream.requestId
+        && envelope.hostEpoch === stream.route.nativeHostEpoch
+        ? this.options.remoteChildren?.pendingParent(connection.machine.id, request.params.operationId, request.params.child.parentId) : undefined;
+      return this.ensureRouteCurrentRoutes(connection, snapshot, stream.route.nativeHostEpoch, reservation, grant);
     });
   }
 
-  private async ensureRouteCurrentRoutes(machineId: string, snapshot: InstanceSnapshot, nativeHostEpoch: string, reservation?: KeyReservation): Promise<MachineRouteIdentity> {
+  private async ensureRouteCurrentRoutes(connection: MainConnection, snapshot: InstanceSnapshot, nativeHostEpoch: string,
+    reservation?: KeyReservation, grant?: string): Promise<MachineRouteIdentity> {
+    const machineId = connection.machine.id;
     const machines = await this.options.state.list();
     const claims = this.keyClaims(machines);
     let mainInstanceId = "";
-    let mapped!: InstanceSnapshot;
+    let assigned!: MachineRouteRecord;
     await this.options.state.updateMachine(machineId, (machine, { usedMainInstanceIds }) => {
       const existing = machine.routes.find((route) => route.nativeInstanceId === snapshot.id);
       mainInstanceId = existing?.mainInstanceId ?? uniqueMainInstanceId(usedMainInstanceIds);
-      mapped = this.normalizeRouteSnapshot(snapshot, machineId, mainInstanceId, claims, reservation?.key, reservation, new Map(machine.routes.map((route) => [route.nativeInstanceId, route.mainInstanceId])));
-      machine.routes = [
-        ...machine.routes.filter((route) => route.nativeInstanceId !== snapshot.id),
-        { mainInstanceId, nativeInstanceId: snapshot.id, snapshot: mapped },
-      ];
+      const mapped = this.normalizeRouteSnapshot(snapshot, machineId, mainInstanceId, claims, reservation?.key, reservation, new Map(machine.routes.map((route) => [route.nativeInstanceId, route.mainInstanceId])));
+      assigned = reportedRoute(existing, snapshot.id, mapped);
+      if (grant && mapped.parentId === snapshot.parentId) {
+        assigned.assistantParentCreation = grant;
+        if (!existing) (connection.awaitingFirstReport ??= new Set()).add(snapshot.id);
+      }
+      machine.routes = [...machine.routes.filter((route) => route.nativeInstanceId !== snapshot.id), assigned];
     });
-    this.instanceBindings.set(mainInstanceId, {
-      machineId,
-      route: { mainInstanceId, nativeInstanceId: snapshot.id, snapshot: structuredClone(mapped) },
-    });
+    const mapped = assigned.snapshot;
+    this.instanceBindings.set(mainInstanceId, { machineId, route: assigned });
     this.revision += 1;
     return {
       hostId: machineId,
@@ -1435,12 +1487,12 @@ export class MainMachineController implements RemoteInstanceDirectory {
   private async reconcileInventoryFromConnection(connection: MainConnection, snapshots: InstanceSnapshot[]): Promise<void> {
     const projection = await this.serializeAuthority(async () => {
       if (!this.currentConnection(connection)) return undefined;
-      return this.reconcileInventoryCurrentRoutes(connection.machine.id, snapshots);
+      return this.reconcileInventoryCurrentRoutes(connection.machine.id, snapshots, connection.awaitingFirstReport);
     });
     if (projection) this.publishRouteReconciliation(projection);
   }
 
-  private async reconcileInventoryCurrentRoutes(machineId: string, snapshots: InstanceSnapshot[]): Promise<RouteReconciliation> {
+  private async reconcileInventoryCurrentRoutes(machineId: string, snapshots: InstanceSnapshot[], awaiting?: Set<string>): Promise<RouteReconciliation> {
     assertUniqueNativeSnapshotIds(snapshots);
     const machines = await this.options.state.list();
     const current = machines.find((machine) => machine.id === machineId);
@@ -1475,9 +1527,26 @@ export class MainMachineController implements RemoteInstanceDirectory {
       }
       routes = admitted.map((snapshot) => {
         const mainInstanceId = parentIds.get(snapshot.id)!;
-        return { mainInstanceId, nativeInstanceId: snapshot.id,
-          snapshot: this.normalizeRouteSnapshot(snapshot, machineId, mainInstanceId, claims, snapshot.key, undefined, parentIds) };
+        awaiting?.delete(snapshot.id);
+        return reportedRoute(byNative.get(snapshot.id), snapshot.id,
+          this.normalizeRouteSnapshot(snapshot, machineId, mainInstanceId, claims, snapshot.key, undefined, parentIds));
       });
+      // The first inventory precedes machine_ready: the SubHost has not yet learned that Main
+      // restarted. Keep the interrupted display until its post-handshake inventory arrives.
+      if (!this.latestInstalledCandidate.has(machineId)) {
+        const interrupted = new Set(routes.filter(route => route.assistantParentCreation).map(route => route.mainInstanceId));
+        for (const route of routes) {
+          if (route.snapshot.lifecycle === "active" && (interrupted.has(route.mainInstanceId)
+            || (route.snapshot.parentId && interrupted.has(route.snapshot.parentId)))) {
+            route.snapshot = offlineSnapshot(route.snapshot, new Date().toISOString());
+          }
+        }
+      }
+      for (const id of awaiting ?? []) {
+        const route = byNative.get(id);
+        if (route?.assistantParentCreation) routes.push(route);
+        else awaiting?.delete(id);
+      }
       machine.routes = routes;
       machine.retiredRoutes = retiredRoutes;
     });
@@ -1493,7 +1562,7 @@ export class MainMachineController implements RemoteInstanceDirectory {
   }
 
   private async markOffline(machineId: string): Promise<void> {
-    const routes = await this.serializeAuthority(() => this.markOfflineCurrentRoutes(machineId));
+    const routes = await this.serializeAuthority(() => this.markOfflineCurrentRoutes(machineId, true));
     this.publishOfflineRoutes(routes);
   }
 
@@ -1507,10 +1576,19 @@ export class MainMachineController implements RemoteInstanceDirectory {
     if (routes) this.publishOfflineRoutes(routes);
   }
 
-  private async markOfflineCurrentRoutes(machineId: string): Promise<MachineRouteRecord[]> {
+  private async markOfflineCurrentRoutes(machineId: string, startup = false): Promise<MachineRouteRecord[]> {
     const now = new Date().toISOString();
     let routes: MachineRouteRecord[] = [];
     await this.options.state.updateMachine(machineId, (machine) => {
+      // A crash halfway through an explicit Stop must not restore that assistant's old grant.
+      if (startup) {
+        for (const route of machine.routes) {
+          const parent = route.snapshot.parentId;
+          if (route.assistantParentCreation && (!parent || !this.options.remoteChildren?.owns(machineId, route, parent, true))) {
+            delete route.assistantParentCreation;
+          }
+        }
+      }
       routes = machine.routes.map((route) => ({ ...route, snapshot: offlineSnapshot(route.snapshot, now) }));
       machine.routes = routes;
     });
@@ -1648,6 +1726,7 @@ export class SubHostMachineConnection {
   private readonly observationSinks = new Map<string, ObservationDeliverySink>();
   private record: SubHostUpstreamRecord | undefined;
   private lastInventory = "";
+  private mainHostEpoch: string | undefined;
   private initialRecovery: Promise<void> | undefined;
   private lastMainRecordAt = 0;
   private connecting = false;
@@ -1661,6 +1740,7 @@ export class SubHostMachineConnection {
     snapshots: () => InstanceSnapshot[] | Promise<InstanceSnapshot[]>;
     acceptProtocolSocket: (socket: Socket) => void;
     onConnectionChanged?: (connected: boolean) => void | Promise<void>;
+    onMainRestarted?: () => Promise<void>;
     /** Main has identified the sender; this Host owns the recipient and the delivery receipt. */
     workDelivery?: (input: WorkDelivery, mainIdentity?: MainIdentity) => Promise<WorkDeliveryReceipt>;
     /** What the resident assistant on Main asks of her own child Works here (card #676). */
@@ -1864,6 +1944,13 @@ export class SubHostMachineConnection {
           const machineRecord = parseMachineRecord(line);
           if (!ready) {
             if (machineRecord.kind !== "machine_ready") throw new Error("Main did not accept the machine connection");
+            if (this.socket !== socket || socket.destroyed) return;
+            // A reconnect alone never interrupts work. A fresh SubHost already reconciled its own catalog.
+            if (this.mainHostEpoch !== undefined && machineRecord.mainHostEpoch !== this.mainHostEpoch) {
+              await this.options.onMainRestarted?.();
+              if (this.socket !== socket || socket.destroyed) return;
+            }
+            this.mainHostEpoch = machineRecord.mainHostEpoch;
             ready = true;
             this.ready = true;
             this.lastMainRecordAt = Date.now();

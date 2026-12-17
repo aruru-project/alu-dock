@@ -94,12 +94,8 @@ export class MainMachineDockToolsAuthority {
       return spawnDockWorker(source, request, {
         create: async (input) => {
           elsewhere?.starting(hostId, input.operationId, source);
-          let created = false;
-          try {
-            const result = await createDockSystem(this.options.localClient, input, hostId);
-            created = true;
-            return result;
-          } finally { elsewhere?.started(input.operationId, created); }
+          try { return await createDockSystem(this.options.localClient, input, hostId); }
+          finally { elsewhere?.started(input.operationId); }
         },
         send,
       }, resident);

@@ -36,6 +36,7 @@ import { isNativeAbsoluteLocalPath, isPortableAbsoluteLocalPath, MISSING_WORKING
 import type { JsonObject } from "../core/json-value.js";
 import { cloneWorkerConfig } from "../core/worker-config.js";
 import { InstanceBusyError, InstanceNotActiveError, type InstanceLifecycle, type ManagedInstance, type InstanceSnapshot, type StopReceipt } from "../core/managed-instance.js";
+import { catalogBranches } from "./catalog-family.js";
 import { CatalogTransactionCoordinator, type CatalogFault, type CatalogHealth } from "./catalog-transactions.js";
 import type { CreateInstanceMutation } from "./instance-manager.js";
 import { controlledByOwnChild, InstanceObservationService, observationStatus } from "./instance-observation-service.js";
@@ -525,6 +526,11 @@ export class DockRegistry implements LocalDockToolsHostPort {
 
   /** The speed a Work passes to its child Works, as it passes it now (card #676). */
   passedDownSpeed(instanceId: string): ModelSpeedTier {
+    // A SubHost can reconnect before the assistant's own Worker finishes reopening.
+    if (!this.instances.has(instanceId)) {
+      const saved = this.catalogRecord(instanceId);
+      if (saved.assistant) return saved.modelSpeed ? inheritedModelSpeed(saved.modelSpeed) : "standard";
+    }
     return this.speedPassedDown(this.get(instanceId));
   }
 
@@ -873,10 +879,14 @@ export class DockRegistry implements LocalDockToolsHostPort {
 
   /** Shutdown cancels her restart timer before waiting for admitted operations and stopping Workers. */
   async stopAssistantRecovery(): Promise<void> {
+    const retiring = this.assistantRecoveryEnabled && this.catalog.health === "healthy" && this.remoteChildren
+      ? this.catalog.current().instances.find(work => work.assistant) : undefined;
     this.assistantRecoveryEnabled = false;
     clearTimeout(this.assistantRecoveryTimer);
     this.assistantRecoveryTimer = undefined;
     await this.assistantRecovery?.catch(() => {});
+    // Stop remote children before closing the machine listener. A catalog fault instead interrupts them.
+    if (retiring) await this.remoteChildren!.retire(retiring.id);
   }
 
   private scheduleAssistantRecovery(delayMs: number): void {
@@ -1106,6 +1116,22 @@ export class DockRegistry implements LocalDockToolsHostPort {
     return this.takeBack(child, request, mutations);
   }
 
+  /** Only a new Main interrupts its branch here. Local Works and their helpers stay live.
+   * Leave the original grants, message numbers and saved sessions in the catalog, as on a local crash. */
+  async mainRestarted(): Promise<void> {
+    const records = this.catalog.current().instances;
+    const branch = catalogBranches(records.filter(record => record.childGrant?.mainParent), records);
+    await Promise.all(branch.map(async ({ id }) => {
+      await this.reopenInFlight.get(id)?.catch(() => {});
+      const work = this.instances.get(id);
+      if (!work || work.lifecycle !== "active") return;
+      await work.shutdownForHostDrain("host_crash");
+      if (this.instances.get(id) !== work) return;
+      this.instances.delete(id);
+      this.detachObservation(id);
+    }));
+  }
+
   /**
    * On a SubHost whose connection to Main is back: a child Work of the resident assistant that crashed
    * meanwhile owes her the notice that could not reach her then (card #676).
@@ -1177,13 +1203,15 @@ export class DockRegistry implements LocalDockToolsHostPort {
     }));
   }
 
+  private detachObservation(id: string): void {
+    this.instanceObservationSubscriptions.get(id)?.();
+    this.instanceObservationSubscriptions.delete(id);
+    this.instanceObservationSinkDetachments.get(id)?.();
+    this.instanceObservationSinkDetachments.delete(id);
+  }
+
   private async cleanupObservationForForgottenTargets(instanceIds: readonly string[]): Promise<void> {
-    for (const id of instanceIds) {
-      this.instanceObservationSubscriptions.get(id)?.();
-      this.instanceObservationSubscriptions.delete(id);
-      this.instanceObservationSinkDetachments.get(id)?.();
-      this.instanceObservationSinkDetachments.delete(id);
-    }
+    for (const id of instanceIds) this.detachObservation(id);
     this.workMessages.forget(instanceIds);
     await this.observationService.forgetInstances(instanceIds);
   }
