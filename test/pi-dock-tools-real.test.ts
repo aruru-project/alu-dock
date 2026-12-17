@@ -598,9 +598,15 @@ test("the resident assistant's child Work runs on a SubHost, reports to her thro
   await eventually(async () => (await controller.machines()).some(m => m.kind === "subhost" && m.available), "Machine did not return");
   const returned = await findHelper();
   assert.ok(returned && returned.id !== original);
+  // Main publishes its list before the SubHost has applied the new addresses.
+  // A routed read reaches the owner after that handover. Reports sent earlier
+  // between two local Workers legitimately retain the previous sender.
+  assert.equal((await client.read(returned.id)).instance.parentId, parentId);
   working.tools({ id: "checked-again", name: "dock_send", arguments: { message: "SECOND_REPORT", done: true } });
   const waited = (await leadProvider.request(10)).body.messages?.at(-1);
-  assert.ok(waited?.role === "tool" && JSON.stringify(waited).includes("SECOND_REPORT") && JSON.stringify(waited).includes(returned.id));
+  assert.equal(waited?.role, "tool");
+  assert.match(JSON.stringify(waited), /SECOND_REPORT/u);
+  assert.ok(JSON.stringify(waited).includes(returned.id), JSON.stringify(waited));
   await client.stop(returned.id);
   assert.equal(await savedSender(), original);
   await mainRegistry.stop(assistant.id, "assistant-stop");
