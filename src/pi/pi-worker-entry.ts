@@ -95,7 +95,7 @@ async function createPiWorkerAgent(init: PiWorkerInitOptions, host: WorkerHost):
     control: (control) => runtime.control(control),
     hostCall: (capability, args) => dispatchHostUi(ui, capability, args),
     subscribe: (listener) => runtime.subscribe(listener),
-    state: () => captureState(runtime),
+    state: () => captureState(runtime, dockToolsBridge),
     dispose: () => runtime.dispose(),
     diagnostics: runtime.diagnostics,
     recoveredChildReceipts,
@@ -113,7 +113,7 @@ function dispatchHostUi(ui: WorkerExtensionUiEndpoint, capability: UiCapability,
   }
 }
 
-function captureState(runtime: PiAgentAdapter): AgentWorkerState {
+function captureState(runtime: PiAgentAdapter, bridge: DockToolsBridge): AgentWorkerState {
   const sessionFile = runtime.sessionFile;
   return {
     sessionId: runtime.sessionId,
@@ -121,6 +121,7 @@ function captureState(runtime: PiAgentAdapter): AgentWorkerState {
     ...(sessionFile !== undefined && isDurableSessionFile(sessionFile) ? { durableSessionFile: sessionFile } : {}),
     isStreaming: runtime.isStreaming,
     ...(runtime.isPreparing ? { isPreparing: true } : {}),
+    ...(bridge.hasPendingMail ? { hasPendingMail: true } : {}),
     isCompacting: runtime.isCompacting,
     ...(runtime.getGitBranch() === undefined ? {} : { gitBranch: runtime.getGitBranch() }),
     modelState: runtime.getModelState(),

@@ -351,6 +351,8 @@ export interface AgentWorkerState {
   isStreaming: boolean;
   /** Busy, but extensions still prepare the run before its first request (Pi 1.2+). */
   isPreparing?: boolean;
+  /** Owner observation only: Work mail still waiting to join the conversation, not user Queue input. */
+  hasPendingMail?: boolean;
   isCompacting: boolean;
   gitBranch?: string;
   modelState: AgentModelState;

@@ -49,6 +49,47 @@ test("a watch reports a child's own final reply, not a reply from the copied con
   received.text("Review received.");
 });
 
+// During an async input hook, Dock had already received the peer's message but still answered "idle".
+test("a watch after dock_send waits for mail held behind the user's input hook", { timeout: 45_000 }, async context => {
+  const team = await startNativeTeam(context, ["writer", "peer"], { prefix: "alu-watch-input-", mainDockTools: true });
+  const { writer, peer } = team.providers;
+  const extensions = join(team.agentDir, "extensions");
+  await mkdir(extensions);
+  await writeFile(join(extensions, "hold-input.ts"), `
+export default function(pi) {
+  pi.on("input", async (event, ctx) => {
+    if (event.text === "USER_FIRST") await ctx.ui.confirm("Ready?", "Continue with the user's input.");
+  });
+}
+`);
+  const client = await team.startHost();
+  const target = await trustOnce(trust => client.create(team.cwd, "Writer", "writer", trust));
+  const sender = await trustOnce(trust => client.create(team.cwd, "Peer", "peer", trust, undefined, { model: { provider: "peer", id: "fixture" } }));
+  const submitted = client.prompt(target.id, "USER_FIRST", "auto", "owner");
+  await waitFor(async () => (await client.status(target.id)).activeInteraction?.method === "confirm", "Input hook did not start");
+  await client.prompt(sender.id, "Tell the writer and watch for the result.");
+  (await peer.request(0)).tools({ id: "deliver", name: "dock_send", arguments: { target: target.id, message: "PEER_MAIL" } });
+  (await peer.request(1)).tools({ id: "watch", name: "dock_watch", arguments: { target: target.id } });
+  const watching = await peer.request(2);
+  const held = await client.status(target.id);
+  await client.respondInteraction(target.id, undefined, held.activeInteraction!.id, { method: "confirm", confirmed: true });
+  assert.equal((await submitted).receipt.delivery, "prompt");
+  assert.equal(held.pending.total, 0);
+  assert.match(String(watching.body.messages?.at(-1)?.content), /Watching Writer/u);
+  watching.text("Waiting.");
+  const first = await writer.request(0);
+  assert.match(JSON.stringify(first.body.messages?.at(-1)), /USER_FIRST/u);
+  first.text("First step.");
+  const second = await writer.request(1);
+  assert.match(JSON.stringify(second.body.messages?.at(-1)), /PEER_MAIL/u);
+  second.text("MAIL_ANSWER");
+  const complete = await peer.request(3);
+  assert.match(JSON.stringify(complete.body.messages?.at(-1)), /Dock watch completed[\s\S]*MAIL_ANSWER/u);
+  complete.text("Received.");
+  await waitFor(async () => (await client.status(sender.id)).execution === "idle", "Watcher did not finish");
+  assert.equal((await client.history(sender.id)).entries.filter(item => item.customType === "dock-tools-watch").length, 1);
+});
+
 // On an idle Work the send receipt can precede agent_start. Keep that gap open with a real extension.
 test("a watch registered while a peer prepares its reply waits through deferred mail for the last answer", { timeout: 45_000 }, async context => {
   const team = await startNativeTeam(context, ["author", "reviewer"], { prefix: "alu-watch-mail-", mainDockTools: true });

@@ -222,6 +222,12 @@ export class DockToolsBridge {
 
   get enabled(): boolean { return this.enabledValue; }
 
+  /** Watching must cover accepted mail even before Pi starts preparing the user's
+   * prompt. Deferred mail counts too, but mail kept only for reading after Abort does not. */
+  get hasPendingMail(): boolean {
+    return !this.stoppedByUser && this.inbox.some(item => item.kind === "work");
+  }
+
   /** A deferred follow-up must not keep interrupting a wait it cannot yet join. */
   get inputWaiting(): boolean {
     return this.endAfterReport || this.inbox.some(dueAtNextStep);

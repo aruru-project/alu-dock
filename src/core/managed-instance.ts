@@ -580,7 +580,7 @@ export class ManagedInstance {
   /** A private delivery can already be starting a reply before run.started reaches the committed snapshot. */
   workerBusy(): boolean {
     const state = this.agentState();
-    return state.isStreaming || state.isPreparing === true;
+    return state.isStreaming || state.isPreparing === true || state.hasPendingMail === true;
   }
 
   private invokeAgent<T>(type: AgentRequest["type"], params: Record<string, unknown>, options?: AgentInvokeOptions): Promise<T> {
