@@ -30,13 +30,17 @@ pub enum ContentUpdate {
         #[serde(skip)]
         body: Arc<str>,
         entry_id: String,
+        content_complete: bool,
         before_entry_id: Option<String>,
     },
     RecordChunk {
         entry_id: String,
         text: String,
         first: bool,
+        /// End of this JSON record, which may itself still be a preview.
         complete: bool,
+        /// The reader has the full body, not just the initial record or a preview.
+        content_complete: bool,
         before_entry_id: Option<String>,
     },
     /// The display keeps its records up to and including `retained_through`
@@ -1651,6 +1655,7 @@ fn record_update(record: &RecordVersion, before_entry_id: Option<String>) -> Con
     ContentUpdate::MemoryRecord {
         body: record.body.clone(),
         entry_id: record.entry_id.clone(),
+        content_complete: record.complete,
         before_entry_id,
     }
 }

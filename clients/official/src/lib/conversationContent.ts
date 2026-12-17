@@ -21,7 +21,7 @@ interface ConversationContentOptions {
 }
 
 export type ConversationContentChange =
-  | { kind: 'record_chunk'; entryId: string; text: string; first: boolean; complete: boolean; beforeEntryId?: string }
+  | { kind: 'record_chunk'; entryId: string; text: string; first: boolean; complete: boolean; contentComplete?: boolean; beforeEntryId?: string }
   /** The view keeps its records up to and including `retainedThrough` (none: no record), then receives the checkpoint's records. */
   | { kind: 'checkpoint_begin'; bootstrap: ConversationBootstrap; replay?: boolean; retainedThrough?: string | null }
   | { kind: 'checkpoint_end' }
@@ -364,6 +364,7 @@ export function useConversationContent(options: ConversationContentOptions) {
     recordText += change.text
     if (!change.complete) return
     const record = JSON.parse(recordText) as ConversationRecord
+    if (change.contentComplete !== undefined) record.contentComplete = change.contentComplete
     recordText = ''
     const index = positionOf(current, change.entryId)
     if (checkpointOrder) {

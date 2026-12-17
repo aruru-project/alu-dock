@@ -6,10 +6,12 @@ import type { Work } from '../lib/types'
 import { persistentTime } from '../lib/uiBoundaries'
 import { userErrorMessage } from '../lib/userError'
 import { useAppStore } from '../stores/app'
+import { useObservationStore } from '../stores/observation'
 
 // Keyed to one Work on one connection, in either Thinking or project status.
 const props = defineProps<{ work: Work }>()
 const app = useAppStore()
+const observation = useObservationStore()
 const mode = computed(() => props.work.executor.persistent)
 const sending = ref(false)
 const pending = computed(() => sending.value || [...app.nativeOperations.values()].some(operation =>
@@ -49,7 +51,8 @@ async function toggle() {
         <span role="status">{{ pending ? '正在切换…' : confirmedThrough > work.eventCursor.sequence ? '正在同步…' : mode.enabled ? '已开启' : '已关闭' }}</span>
         <span class="alu-toggle-track" :class="{ 'is-on': mode.enabled }" aria-hidden="true"><i /></span>
       </button>
-      <div v-if="!mode.enabled">适合长任务。模型可以等结果、收到消息后继续，完成后结束。</div>
+      <div v-if="!observation.connected">尚未同步，显示上次的设置。</div>
+      <div v-else-if="!mode.enabled">适合长任务。模型可以等结果、收到消息后继续，完成后结束。</div>
       <template v-else>
         <div v-if="mode.waitingUntil" class="timing">等待至 {{ persistentTime(mode.waitingUntil) }} · 有消息可提前唤醒</div>
         <div v-if="mode.deadline" class="timing">本轮预算至 {{ persistentTime(mode.deadline) }}</div>
@@ -57,7 +60,7 @@ async function toggle() {
       <span v-if="mode.overridesThinking">{{ mode.enabled ? '持续模式优先' : '开启后由持续模式决定思考强度' }} · 普通模式：{{ work.executor.thinkingLevel || '—' }}</span>
       <span v-else>持续模式不改变思考档位。</span>
     </template>
-    <span v-else>当前模型不支持持续模式。可从顶栏换一个模型。</span>
+    <span v-else>当前工作不支持持续模式。请换一个模型，或更新这台机器上的 Dock。</span>
     <div v-if="error" class="alu-dialog-error" role="alert">{{ error }}</div>
   </div>
 </template>

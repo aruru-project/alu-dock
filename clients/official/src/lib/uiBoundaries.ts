@@ -5,9 +5,10 @@ export function isResidentAssistant(work: Pick<Work, 'executor'> | null | undefi
   return work?.executor.kind === 'dock-assistant'
 }
 
-export function thinkingLabel(executor?: Work['executor']): string {
-  return executor?.persistent?.enabled && executor.persistent.overridesThinking
-    ? '持续模式' : executor?.thinkingLevel || '—'
+export function thinkingLabel(work?: Work | null): string {
+  if (work?.lifecycle !== 'active') return '—'
+  const { persistent, thinkingLevel } = work.executor
+  return persistent?.enabled && persistent.overridesThinking ? '持续模式' : thinkingLevel || '—'
 }
 
 const clock = new Intl.DateTimeFormat('zh-CN', { hour: '2-digit', minute: '2-digit', hour12: false })

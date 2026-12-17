@@ -33,6 +33,7 @@ struct RecordReplay {
     entry_id: String,
     before_entry_id: Option<String>,
     body: Arc<str>,
+    content_complete: bool,
     offset: usize,
 }
 impl RecordReplay {
@@ -53,6 +54,7 @@ impl RecordReplay {
                     text,
                     first,
                     complete: end == self.body.len(),
+                    content_complete: self.content_complete,
                     before_entry_id: self.before_entry_id.clone(),
                 },
             },
@@ -176,6 +178,7 @@ impl SessionBinding {
                     update:
                         ContentUpdate::MemoryRecord {
                             body,
+                            content_complete,
                             entry_id,
                             before_entry_id,
                         },
@@ -187,6 +190,7 @@ impl SessionBinding {
                         entry_id,
                         before_entry_id,
                         body,
+                        content_complete,
                         offset: 0,
                     });
                     continue;
@@ -265,11 +269,7 @@ fn record_seed(
             revision: snapshot.revision,
             update: SessionUpdate::Content {
                 token: token.clone(),
-                update: ContentUpdate::MemoryRecord {
-                    body: record.body.clone(),
-                    entry_id: record.entry_id.clone(),
-                    before_entry_id: None,
-                },
+                update: super::record_update(record, None),
             },
         })
         .collect();

@@ -15,7 +15,14 @@ export function assistantMarkdownSource(parts: readonly ConversationProcessItem[
 export function conversationRows(items: readonly ConversationItem[]): ConversationRow[] {
   const rows: ConversationRow[] = []
   const groups = new Map<string, AssistantGroupRow>()
+  const senders = new Map<string, Map<string, number>>()
   for (const item of items) {
+    if (item.kind === 'record' && item.sender) {
+      const { name, id } = item.sender
+      const named = senders.get(name) ?? new Map<string, number>()
+      if (!named.has(id)) named.set(id, named.size + 1)
+      senders.set(name, named)
+    }
     if (isGroupedProcessItem(item)) {
       let group = groups.get(item.groupId)
       if (!group) {
@@ -30,6 +37,12 @@ export function conversationRows(items: readonly ConversationItem[]): Conversati
       rows.push(item as StandaloneConversationRow)
     }
   }
+  // Distinguish same-name senders in this conversation, including retired Works.
+  if (senders.size) rows.forEach((row, i) => {
+    if (row.kind !== 'record' || !row.sender) return
+    const named = senders.get(row.sender.name)!
+    if (named.size > 1) rows[i] = { ...row, title: `${row.title} · 同名来源 ${named.get(row.sender.id)}` }
+  })
   return rows
 }
 

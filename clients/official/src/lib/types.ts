@@ -342,9 +342,12 @@ export interface WorkMessage {
   kind: 'task' | 'message' | 'progress' | 'result' | 'stopped'
   from: { relation: 'parent' | 'child' | 'peer'; id: string; name: string }
   stillOwed?: true
+  preview?: true
 }
 
 export interface ConversationRecord {
+  /** Whether the native reader has the complete record body. */
+  contentComplete?: boolean
   recordId: string
   entryId: string
   kind: string
@@ -734,7 +737,8 @@ export type ConversationItem = (
   | ConversationProcessItem
   /** `readOnOpen`: the record's text is long and read only once the reader opens the panel; `entryId` names the record to read. */
   /** `keep`: a message from another Work, shown even when its turn is collapsed. */
-  | { id: string; kind: 'record'; title: string; panelClass: string; folded: boolean; parts: ConversationProcessItem[]; readOnOpen?: boolean; entryId?: string; keep?: boolean }
+  | { id: string; kind: 'record'; title: string; panelClass: string; folded: boolean; parts: ConversationProcessItem[]
+      readOnOpen?: boolean; entryId?: string; keep?: boolean; sender?: WorkMessage['from']; preview?: boolean }
   | ShellRunItem
 
 ) & { sourceEntryIds?: string[]; turnId?: string }

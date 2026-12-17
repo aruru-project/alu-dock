@@ -303,6 +303,12 @@ const { label: connectionLabel } = storeToRefs(useObservationStore())
   bottom: max(var(--aludock-inset-bottom), var(--aludock-ime-bottom));
   left: var(--aludock-inset-left);
 }
+/* In a short window, scroll settings with the Works instead of squeezing the list to zero. */
+@media (max-height: 640px) {
+  .alu-sidebar { overflow-y: auto; }
+  .alu-instance-list { flex: none; overflow: visible; }
+  .alu-sidebar-head { position: sticky; top: 0; z-index: 1; background: var(--alu-bg); }
+}
 @media (max-width: 1000px) {
   .alu-sidebar {
     width: min(390px, 100%);

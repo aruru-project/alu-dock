@@ -248,7 +248,12 @@ pub(crate) async fn set_persistent(
     operations
         .execute(association, async move {
             client
-                .set_persistent(&instance_id, enabled, Some(&operation_id))
+                .set_persistent(
+                    &instance_id,
+                    enabled,
+                    expected_runtime_generation,
+                    Some(&operation_id),
+                )
                 .await
                 .map_err(CommandError::from)
         })

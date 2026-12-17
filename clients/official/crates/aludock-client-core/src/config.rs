@@ -600,6 +600,7 @@ impl DockClient {
         &self,
         instance_id: &str,
         enabled: bool,
+        expected_runtime_generation: u64,
         operation_id: Option<&str>,
     ) -> Result<InstanceSnapshot> {
         let generated = Uuid::new_v4().to_string();
@@ -611,6 +612,7 @@ impl DockClient {
                     "instanceId": instance_id,
                     "operationId": operation_id,
                     "enabled": enabled,
+                    "expectedRuntimeGeneration": expected_runtime_generation,
                 }),
                 PERSISTENT,
                 Some(operation_id),

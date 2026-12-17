@@ -760,11 +760,18 @@ function historyTurnOpeners(groups: RecordGroup[]) {
   return { openers, pending, wakePossible: readyForWake() }
 }
 
-/** The turn's last record is a child Work's final result reaching its parent, which ends the turn by design. */
+/** Delivery anywhere in the final batch ends this turn, regardless of the order
+ * in which sibling tools completed. An earlier assistant step cannot finish it. */
 function endsWithFinalResult(records: ConversationRecord[]): boolean {
-  const last = records.at(-1)
-  const facts = last?.source === 'tool' && !last.isError && isRecord(last.metadata) ? last.metadata : undefined
-  return facts?.type === 'work_message' && facts.to === 'parent' && facts.done === true
+  for (let i = records.length - 1; i >= 0; i--) {
+    const record = records[i]!
+    if (record.source === 'assistant') break
+    if (record.source !== 'tool' || !isRecord(record.metadata)) continue
+    const facts = record.metadata
+    if (facts.workResultDelivered === true
+      || (!record.isError && facts.type === 'work_message' && facts.to === 'parent' && facts.done === true)) return true
+  }
+  return false
 }
 
 function lastWhere<T>(values: T[], predicate: (value: T) => boolean): T | undefined {
@@ -826,7 +833,7 @@ function projectGroup(group: RecordGroup, output: ConversationItem[], byEntryId:
   }
   if (first.kind === 'custom_message') {
     output.push(first.customType === WORK_MESSAGE_TYPE
-      ? projectWorkMessage(group.key, projectRecordContent(group), first.workMessage, first.metadata)
+      ? projectWorkMessage(group.key, projectRecordContent(group), first.workMessage, first)
       : projectPanel(group, '扩展消息', 'alu-record-extension', false))
     return
   }
@@ -925,7 +932,7 @@ function contextEditTarget(target?: ConversationRecord) {
 
 /** Both live and saved messages retain the compatibility heading in their text.
  * Use it only for a legacy Work card, never to identify who sent a message. */
-function projectWorkMessage(id: string, parts: ConversationProcessItem[], message?: WorkMessage, metadata?: unknown): Extract<ConversationItem, { kind: 'record' }> {
+function projectWorkMessage(id: string, parts: ConversationProcessItem[], message?: WorkMessage, record?: ConversationRecord): Extract<ConversationItem, { kind: 'record' }> {
   const head = parts.find(part => part.kind === 'assistant')
   let title = '来自另一个 Work 的消息'
   if (head) {
@@ -938,11 +945,15 @@ function projectWorkMessage(id: string, parts: ConversationProcessItem[], messag
     const kind = { task: '任务', message: '消息', progress: '进展', result: '最终结果', stopped: '异常停止' }[message.kind] ?? '消息'
     title = `来自${source}「${message.from.name}」 · ${kind}${message.stillOwed ? '，你后来发的消息它还没回' : ''}`
   }
-  const legacy = isRecord(metadata) ? metadata : {}
+  const legacy = isRecord(record?.metadata) ? record.metadata : {}
   const stopped = message ? message.kind === 'stopped' : legacy.stopped === true
   const done = message ? message.kind === 'result' : legacy.done === true
   const state = stopped ? ' is-stopped' : done ? ' is-done' : ''
-  return { id, kind: 'record', title, panelClass: `alu-record-work-message${state}`, folded: false, keep: true, parts: parts.filter(part => part !== head || head.text) }
+  return {
+    id, kind: 'record', title, panelClass: `alu-record-work-message${state}`, folded: false, keep: true,
+    sender: message?.from, entryId: record?.entryId, preview: record ? record.contentComplete === false : message?.preview,
+    parts: parts.filter(part => part !== head || head.text),
+  }
 }
 
 function projectPanel(group: RecordGroup, title: string, panelClass: string, folded: boolean): Extract<ConversationItem, { kind: 'record' }> {

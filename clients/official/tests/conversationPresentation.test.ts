@@ -425,4 +425,23 @@ test('其他 Work 唤醒对话，实时、重连和历史显示同一个来源�
   assert.equal(turnEndedBy({ type: 'work_message', to: 'parent' })?.status, 'interrupted', '只发了中途消息就停住的一轮仍是未完成')
 }
 
+test('子 Work 在同一批工具里先交付再读取，重开对话仍是已完成；新一批另算', () => {
+  const batch = (metadata: Record<string, unknown>, name = 'dock_send') => [
+    said('task', 'user', '检查文件', 1),
+    record('batch', 'assistant', [
+      { type: 'tool_call', toolCallId: 'send', toolName: name, args: {} },
+      { type: 'tool_call', toolCallId: 'read', toolName: 'read', args: {} },
+    ], { stopReason: 'toolUse' }),
+    record('sent', 'tool', [{ type: 'tool_result', toolCallId: 'send', toolName: name, text: 'ok', isError: false }], { metadata }),
+    record('read', 'tool', [{ type: 'tool_result', toolCallId: 'read', toolName: 'read', text: 'ok', isError: false }]),
+  ]
+  const status = (records: HistoryRecord[]) => projectRecordGroups(records).find(item => item.kind === 'turn')?.status
+  const direct = batch({ type: 'work_message', to: 'parent', done: true })
+  assert.equal(status(direct), 'completed')
+  assert.equal(status(batch({ workResultDelivered: true }, 'codemode')), 'completed')
+  assert.equal(status([...direct, record('next', 'assistant', [
+    { type: 'tool_call', toolCallId: 'more', toolName: 'read', args: {} },
+  ], { stopReason: 'toolUse' })]), 'interrupted')
+})
+
 console.log('conversation presentation tests passed')

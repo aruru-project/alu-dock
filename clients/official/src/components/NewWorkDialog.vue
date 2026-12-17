@@ -538,10 +538,14 @@ function handleMutationFailure(cause: unknown, attempt: Pick<TrustAttempt, 'kind
     error.value = { message: 'Dock 返回的信任确认与当前操作对不上。请重新选择后再试。' }
     return
   }
-  if (failure?.code === 'persistent_unsupported' && attempt.kind === 'create') {
-    // A model rejection ends any trust confirmation. Let the owner return to change the choice.
+  const missing = failure?.details?.missing
+  const needsUpdate = failure?.code === 'capability_missing' && Array.isArray(missing) && missing.includes('persistent.v1')
+  if (attempt.kind === 'create' && (needsUpdate || failure?.code === 'persistent_unsupported')) {
+    // A machine or model rejection ends any trust confirmation. The choice can be changed.
     trust.value = null
-    error.value = { message: '这个模型不支持持续模式。请返回新建 Work，换一个模型或取消勾选「开启持续模式」。' }
+    error.value = { message: needsUpdate
+      ? '这台机器上的 Dock 不支持持续模式。请更新 Dock，或返回新建 Work 取消勾选「开启持续模式」。'
+      : '这个模型不支持持续模式。请返回新建 Work，换一个模型或取消勾选「开启持续模式」。' }
     app.failureShown(cause)
     return
   }
@@ -619,8 +623,8 @@ function continueWithTrust(decision: CreateWorkContinuation['projectTrustDecisio
         <label v-if="supportsPersistent" class="new-work-choose-first">
           <input v-model="persistent" type="checkbox" aria-label="开启持续模式" :disabled="actionBusy || modelUnsupported" />
           <span>
-            <strong>开启持续模式</strong>
-            <small v-if="modelUnsupported">这个模型不支持持续模式。可在上方换一个模型。</small>
+            <strong>开启持续模式（仅新对话）</strong>
+            <small v-if="modelUnsupported">当前选择不支持持续模式。请换一个模型，或更新这台机器上的 Dock。</small>
             <small v-else-if="!modelChoice">按默认模型创建；不支持时会提示你换模型。</small>
             <small v-else>适合长任务。{{ modelSupport?.overridesThinking ? '开启后由持续模式决定思考强度。' : '不改变思考档位。' }}</small>
           </span>
@@ -644,7 +648,7 @@ function continueWithTrust(decision: CreateWorkContinuation['projectTrustDecisio
           </button>
           <button type="button" class="ui-dialog-option" :disabled="actionBusy || !machine.available" @click="loadInventory">
             <span class="ui-dialog-option-marker"><RotateCcw :size="16" /></span>
-            <span class="ui-dialog-option-content"><span class="ui-dialog-option-label">恢复保存的 Pi Session…</span><span class="ui-dialog-option-detail"><span>从已有 Session 创建新的 Work</span></span></span>
+            <span class="ui-dialog-option-content"><span class="ui-dialog-option-label">恢复保存的 Pi Session…</span><span class="ui-dialog-option-detail"><span>{{ supportsPersistent ? '恢复时沿用原会话的持续模式设置' : '从已有 Session 创建新的 Work' }}</span></span></span>
           </button>
         </div>
       </section>

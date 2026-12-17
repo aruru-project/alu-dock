@@ -38,15 +38,17 @@ const modelLabel = computed(() => {
   const model = selected.value?.executor.model
   return model ? `${model.provider}/${model.id}` : '—'
 })
-const mode = computed(() => selected.value?.executor.persistent)
+const mode = computed(() => selected.value?.lifecycle === 'active' ? selected.value.executor.persistent : undefined)
 const modeHint = computed(() => {
   if (!mode.value?.enabled) return ''
+  if (!observation.connected) return '上次状态'
   if (mode.value.waitingUntil) return `等待至 ${persistentTime(mode.value.waitingUntil, true)}`
   if (mode.value.deadline) return `预算至 ${persistentTime(mode.value.deadline, true)}`
   return mode.value.overridesThinking ? '' : '持续模式'
 })
 const thinkingTitle = computed(() => {
   if (!mode.value) return '设置 Thinking'
+  if (!observation.connected) return '尚未同步，显示上次的思考设置'
   if (!mode.value.enabled) return '设置 Thinking 或开启持续模式'
   return ['持续模式已开启', mode.value.waitingUntil && `等待至 ${persistentTime(mode.value.waitingUntil)}`,
     mode.value.deadline && `本轮预算至 ${persistentTime(mode.value.deadline)}`].filter(Boolean).join(' · ')
@@ -83,7 +85,7 @@ const cacheHitRate = computed(() => formatCacheHitRate(selected.value?.metrics?.
           <InfinityIcon v-if="mode?.enabled" :size="15" class="persistent-icon" aria-label="持续模式已开启" />
           <span v-else class="alu-nav-selector-icon">⌁</span>
           <span class="alu-nav-selector-label">{{ mode && !mode.enabled ? '思考 / 持续' : 'thinking:' }}</span>
-          <span class="alu-nav-selector-value">{{ thinkingLabel(selected?.executor) }}<small v-if="modeHint">{{ modeHint }}</small></span>
+          <span class="alu-nav-selector-value">{{ thinkingLabel(selected) }}<small v-if="modeHint">{{ modeHint }}</small></span>
           <span class="alu-nav-selector-arrow">▾</span>
         </button>
         <button v-if="panel.speedAvailable" class="alu-nav-selector alu-nav-selector-speed" aria-label="设置模型速度" :disabled="!selected || selected.lifecycle !== 'active'" @click="openControlCenter('speed')">
