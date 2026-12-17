@@ -123,14 +123,20 @@ test("a Work gets mail on the branch it navigates to and reopening a rewind does
   const client = await team.startHost();
   const target = await trustOnce(trust => client.create(team.cwd, "Writer", "writer", trust));
   const sender = await trustOnce(trust => client.create(team.cwd, "Reviewer", "sender", trust));
-  const idle = () => waitFor(async () => (await client.status(target.id)).execution === "idle", "Writer did not settle");
+  // The first idle snapshot after private delivery can still belong to the
+  // previous turn. Rewind only after the answer has reached the transcript.
+  const answered = (text: string) => waitFor(async () => {
+    const history = await client.history(target.id);
+    return history.instance.execution === "idle" && history.entries.some(entry => entry.source === "assistant"
+      && entry.content.some(block => block.type === "text" && block.text === text));
+  }, `Writer did not finish: ${text}`);
   const send = (message: string) => team.registry!.invokeDockTool(sender.id, {
     type: "send", target: target.id, operationId: message, message,
   });
   for (const index of [0, 1]) {
     await client.prompt(target.id, `Question ${index}`);
     (await writer.request(index)).text(`Answer ${index}`);
-    await idle();
+    await answered(`Answer ${index}`);
   }
   const first = (await client.tree(target.id)).nodes.find(node => node.role === "assistant")!;
   const moving = client.navigateSession(target.id, first.entryId, { summarize: true });
@@ -143,15 +149,15 @@ test("a Work gets mail on the branch it navigates to and reopening a rewind does
   assert.match(messages, /BRANCH_SUMMARY/);
   assert.equal(messages.split("WHILE_SUMMARIZING").length, 2);
   woken.text("Read.");
-  await idle();
+  await answered("Read.");
   await send("ALREADY_READ");
   (await writer.request(4)).text("Read again.");
-  await idle();
+  await answered("Read again.");
   const receipt = (await client.history(target.id)).entries.findLast(entry => entry.customType === "dock-work-received")!;
   await client.navigateSession(target.id, receipt.entryId);
   await client.prompt(target.id, "Take a different path.");
   (await writer.request(5)).text("New path.");
-  await idle();
+  await answered("New path.");
   process.kill(team.workerPids[0]!, "SIGKILL");
   await waitFor(async () => (await client.status(target.id)).lifecycle === "runtime_error", "Host did not notice the crash");
   await client.reopen(target.id);

@@ -120,11 +120,11 @@ test("change the next model and Thinking while the current compaction continues"
 });
 
 function assertTemplates(templates: Awaited<ReturnType<DockClient["compactionPrompts"]>>): void {
-  // Frozen from the upstream release text, not recomputed with the getter under test;
-  // Pi 0.99.2 rewrote only the turn-prefix prompt.
+  // Frozen from the reviewed template text, not the getter under test.
+  // pi-dock's system template keeps delegated tasks separate from user permission.
   // Both Protocol and Agent bash must read the complete native text, not a preview or assembled payload.
   assert.deepEqual(Object.fromEntries(Object.entries(templates).map(([key, text]) => [key, createHash("sha256").update(text).digest("hex")])), {
-    system: "c464889dcfa60441e642f291445b49523f263e6fb2725d0c25075543a2ec3f8f",
+    system: "0afb9daecab4d152fbc4bc0535583049f163f3755459b4e29c066b4b2761ae33",
     summarize: "9b00aa68df1a64279bc36e9093367f638701d48ec82e3d08436f65092a515f9b",
     update: "240c52982209146eae47d73c7172f6ba1dab60f44520bcb6a6ec1a883fef2ec7",
     turnPrefix: "7b0a15be5e0fdcce338ce7c1ef1fdd386faed258cc25d03915a05b05e7a6a183",

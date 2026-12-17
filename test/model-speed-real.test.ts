@@ -116,10 +116,18 @@ test("Work speed can be shared with children, overridden individually and extend
   try {
     await client.updateSetting(parent.id, { key: "modelSpeed", value: { tier: "standard", scope: "all" } });
   } finally { summary.text("The memo was read; the child is ready for the next task."); }
+  // A cut inside a turn needs a separate prefix summary. It is a new
+  // request, so it already uses the speed selected during the first one.
+  const prefix = await Promise.race([compacting.then(() => undefined), worker.request(6)]);
+  if (prefix) {
+    prefix.text("The beginning of the turn is saved.");
+    assert.equal(tier(prefix), "default");
+  }
   await compacting;
   assert.equal(tier(summary), "ultrafast", "Pi compaction uses the Work's speed too; an already-sent request keeps its choice");
+  let next = worker.requests.length;
   await client.prompt(child.instance.id, "Continue after compaction.");
-  const afterCompaction = await worker.request(6);
+  const afterCompaction = await worker.request(next++);
   assert.equal(tier(afterCompaction), "default", "A child busy compacting still follows the parent's change at its next request");
   afterCompaction.text("Ready again.");
   await idle(child.instance.id);
@@ -147,19 +155,19 @@ test("Work speed can be shared with children, overridden individually and extend
   await client.updateSetting(assistant.id, { key: "modelSpeed", value: { tier: "fast", scope: "all" } });
   const lead = await team.registry!.invokeDockTool(assistant.id, { type: "spawn", operationId: "her-lead", task: "Have a helper read the memo.", name: "lead", model: { provider: "worker", id: "fixture" } });
   assert.ok(lead.type === "spawn");
-  const leadFirst = await worker.request(7);
+  const leadFirst = await worker.request(next++);
   assert.equal(tier(leadFirst), "priority");
   leadFirst.tools({ id: "lead-spawn", name: "dock_spawn", arguments: { name: "helper", task: "Read the memo.", model: { provider: "helper", id: "fixture" } } });
   const helperFirst = await helper.request(0);
   assert.equal(tier(helperFirst), "priority", "A child of her child Work follows her shared speed through it");
-  (await worker.request(8)).text("Waiting for the helper.");
+  (await worker.request(next++)).text("Waiting for the helper.");
   await idle(lead.instance.id);
   await client.updateSetting(assistant.id, { key: "modelSpeed", value: { tier: "ultrafast", scope: "all" } });
   helperFirst.tools({ id: "helper-read", name: "read", arguments: { path: memo } });
   const helperNext = await helper.request(1);
   assert.equal(tier(helperNext), "ultrafast", "Her change reaches it through its parent, which still follows her");
   helperNext.tools({ id: "helper-done", name: "dock_send", arguments: { message: "Memo read.", done: true } });
-  (await worker.request(9)).tools({ id: "lead-done", name: "dock_send", arguments: { message: "Done.", done: true } });
+  (await worker.request(next++)).tools({ id: "lead-done", name: "dock_send", arguments: { message: "Done.", done: true } });
   (await coordinator.request(3)).text("收到。");
   await idle(assistant.id);
   assert.equal((await client.assistantSettings()).extractionSpeed, "fast", "Background memory has a separate selection");
