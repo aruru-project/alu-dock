@@ -32,7 +32,7 @@ export class WorkMessageReceipts {
    * a parent copied into a newly spawned child. Append to the conversation; do not schedule a turn. */
   restore(recovery: WorkRecovery, children: ChildMessages, notes?: {
     /** The assistant already saved her notes for every receipt up to this entry. */
-    checkpoint?: string; note(message: WorkMessage): void;
+    checkpoint?: string; note(message: WorkMessage, receiptId: string): void;
   }): { parentRead: number; corrections: RecoveredChildReceipt[] } {
     let afterCheckpoint = notes?.checkpoint === undefined;
     const atHost = new Map(recovery.children.map((child) => [child.id, child]));
@@ -55,7 +55,7 @@ export class WorkMessageReceipts {
           // The assistant also knows remote children by the receipts she saved on Main.
           const lastIssued = child ? child.next - 1 : children.progress(id)?.handed;
           if (lastIssued !== undefined) {
-            if (afterCheckpoint) notes?.note(message);
+            if (afterCheckpoint) notes?.note(message, entry.id);
             const through = message.settlesThrough;
             if (through !== undefined && through <= lastIssued) {
               children.settleKnown(id, through);

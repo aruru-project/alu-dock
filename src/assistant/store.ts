@@ -13,6 +13,7 @@ import {
   type AssistantContextResult,
   type AssistantEntry,
   type AssistantEntryKind,
+  type AssistantRecordedEntry,
   type AssistantRecordSession,
   type AssistantSearchHit,
   type AssistantSearchRequest,
@@ -73,6 +74,13 @@ CREATE TABLE IF NOT EXISTS entries (
 );
 CREATE INDEX IF NOT EXISTS entries_parent ON entries (session_id, parent_id, id);
 CREATE INDEX IF NOT EXISTS entries_session ON entries (session_id, id);
+-- Only where the answer continued across an interruption or summary. The ordinary parent
+-- remains the preceding entry, including any Work report, for reading the conversation.
+CREATE TABLE IF NOT EXISTS continued_answers (
+  question INTEGER NOT NULL REFERENCES entries(id),
+  answer INTEGER NOT NULL REFERENCES entries(id),
+  PRIMARY KEY (question, answer)
+) WITHOUT ROWID;
 CREATE VIRTUAL TABLE IF NOT EXISTS entries_fts USING fts5 (search_text, content = 'entries', content_rowid = 'id', tokenize = 'trigram');
 CREATE TRIGGER IF NOT EXISTS entries_insert AFTER INSERT ON entries BEGIN
   INSERT INTO entries_fts (rowid, search_text) VALUES (new.id, new.search_text);
@@ -171,7 +179,8 @@ export const SPOKEN = `kind IN (${ASSISTANT_SPOKEN_KINDS.map((kind) => `'${kind}
  * What is said or done in answer within an exchange, as an SQL condition on `entries`: her words, what
  * her tools returned and the notices between them. They follow the words they answer: while those are
  * forgotten, the answers are not found either, since they tell the same thing. The owner's next
- * words, another Work's, or a command the owner ran start a new exchange.
+ * words, another Work's, or a command the owner ran start a new exchange. If she still had
+ * a question to answer when a Work interrupted, continued_answers also links that answer.
  */
 export const ANSWER = "kind IN ('assistant', 'tool_result', 'notice')";
 const ANSWER_KINDS = new Set<AssistantEntryKind>(["assistant", "tool_result", "notice"]);
@@ -219,6 +228,8 @@ export interface EntryRow {
   search_text: string;
   forgotten: number;
 }
+
+type AnsweredEntry = Pick<EntryRow, "id" | "forgotten" | "kind">;
 
 export interface SessionRow {
   session_id: string;
@@ -287,7 +298,7 @@ export class AssistantStore {
   }
 
   /** Keeps a batch; an entry already kept stays as it was, so a batch sent twice changes nothing. */
-  record(session: AssistantRecordSession, entries: readonly AssistantEntry[], throughEntryId: string, source: AssistantSource): { lastEntryId: string } {
+  record(session: AssistantRecordSession, entries: readonly AssistantRecordedEntry[], throughEntryId: string, source: AssistantSource): { lastEntryId: string } {
     const now = new Date().toISOString();
     const times = entries.map((entry) => ({ at: entry.at, ms: Date.parse(entry.at) }));
     const first = times.reduce((earliest, time) => (time.ms < earliest.ms ? time : earliest), times[0] ?? { at: now, ms: Date.parse(now) });
@@ -313,6 +324,8 @@ export class AssistantStore {
       `).run(session.sessionId, session.sessionFile ?? null, session.cwd, session.name ?? null, source.workId ?? null, source.machine ?? null,
         first.at, first.ms, last.at, last.ms, throughEntryId);
       const known = this.db.prepare("SELECT id, forgotten, kind FROM entries WHERE session_id = ? AND entry_id = ?");
+      const earlier = (entryId?: string) => entryId === undefined ? undefined : known.get(session.sessionId, entryId) as AnsweredEntry | undefined;
+      const continued = this.db.prepare("INSERT INTO continued_answers (question, answer) VALUES (?, ?)");
       const latestIn = this.db.prepare("SELECT max(id) AS id FROM entries WHERE id >= ? AND id < ?");
       const insert = this.db.prepare(`
         INSERT INTO entries (id, session_id, entry_id, parent_id, at, at_ms, work_id, machine, kind, text, tool_name, tool_calls, truncated, search_text, forgotten, work_message)
@@ -325,16 +338,18 @@ export class AssistantStore {
       for (const entry of entries) {
         if (known.get(session.sessionId, entry.entryId)) continue;
         // A parent this session has not kept, such as history before a resume, is not named.
-        const parent = entry.parentId === undefined ? undefined : known.get(session.sessionId, entry.parentId) as { id: number; forgotten: number; kind: string } | undefined;
+        const parent = earlier(entry.parentId);
+        const question = entry.kind === "assistant" ? earlier(entry.answering) : undefined;
         const ms = Date.parse(entry.at);
         const id = this.nextId(latestIn, ms);
         shift = Math.max(shift, Math.floor(id / ENTRY_IDS_PER_MS) - ms);
         const searched = searchText(entry);
-        const hiding = this.hidingMemories(session.sessionId, entry, parent);
+        const hiding = this.hidingMemories(session.sessionId, entry, parent, question);
         if (ASSISTANT_SPOKEN_KINDS.includes(entry.kind) && entry.text.length > 0) waiting += entry.text.length;
         inserted += 1;
         insert.run(id, session.sessionId, entry.entryId, parent ? entry.parentId! : null, entry.at, ms, source.workId ?? null, source.machine ?? null,
           entry.kind, entry.text, entry.toolName ?? null, entry.toolCalls === undefined ? null : JSON.stringify(entry.toolCalls), entry.truncated ? 1 : 0, searched, hiding.length, entry.workMessage ? JSON.stringify(entry.workMessage) : null);
+        if (question) continued.run(question.id, id);
         for (const memoryId of hiding) hide.run(memoryId, id);
       }
       // Anything said or done keeps the conversation going; only words said wait to be read.
@@ -356,11 +371,15 @@ export class AssistantStore {
    * repeats whatever its conversation said before it; and the exchange the owner asked in, named
    * before it was recorded, is hidden now.
    */
-  private hidingMemories(sessionId: string, entry: AssistantEntry, parent: { id: number; forgotten: number; kind: string } | undefined): number[] {
+  private hidingMemories(sessionId: string, entry: AssistantEntry, ...answered: Array<AnsweredEntry | undefined>): number[] {
     let rows: Array<{ id: number }> = [];
-    if (ANSWER_KINDS.has(entry.kind) && parent !== undefined && parent.forgotten > 0 && parent.kind !== "summary") {
-      rows = this.db.prepare(`SELECT s.memory_id AS id FROM memory_sources s JOIN memories m ON m.id = s.memory_id WHERE s.entry_row = ?1 AND m.state = 'forgotten'
-        UNION SELECT memory_id FROM memory_hides WHERE entry_row = ?1`).all(parent.id) as Array<{ id: number }>;
+    if (ANSWER_KINDS.has(entry.kind)) {
+      for (const parent of answered) {
+        if (!parent?.forgotten || parent.kind === "summary") continue;
+        const hidden = this.db.prepare(`SELECT s.memory_id AS id FROM memory_sources s JOIN memories m ON m.id = s.memory_id WHERE s.entry_row = ?1 AND m.state = 'forgotten'
+          UNION SELECT memory_id FROM memory_hides WHERE entry_row = ?1`).all(parent.id) as Array<{ id: number }>;
+        rows.push(...hidden);
+      }
     } else if (entry.kind === "summary" && this.db.prepare("SELECT 1 FROM entries WHERE session_id = ? AND forgotten > 0 LIMIT 1").get(sessionId)) {
       rows = this.db.prepare(`SELECT s.memory_id AS id FROM memory_sources s JOIN memories m ON m.id = s.memory_id JOIN entries e ON e.id = s.entry_row
           WHERE e.session_id = ?1 AND m.state = 'forgotten'

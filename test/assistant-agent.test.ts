@@ -36,7 +36,7 @@ test("a reminder's time is read as minutes from now, a local time, or an ISO tim
 test("her status lists the Works she handed things to and only counts her owner's other Works", () => {
   const at = (minutesAgo: number) => new Date(2026, 10, 13, 16, 5 - minutesAgo).toISOString();
   const base = { cwd: "/w", lifecycle: "active" as const, compacting: false, runtimeGeneration: 1 };
-  const text = renderStatus({
+  const { content: text } = renderStatus({
     dockTools: true,
     now: new Date(2026, 10, 13, 16, 5),
     wokenBy: "主人的消息",

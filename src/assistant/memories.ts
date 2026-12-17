@@ -145,10 +145,11 @@ export class AssistantMemories {
     if (askedRow !== undefined) note.run(memoryId, askedRow);
     type Place = { id: number; session_id: string; entry_id: string };
     const places = this.db.prepare(`SELECT id, session_id, entry_id FROM entries WHERE id IN (${HIDDEN_WITH}) AND kind <> 'summary'`).all(memoryId) as unknown as Place[];
-    const answers = this.db.prepare(`SELECT id, session_id, entry_id FROM entries WHERE session_id = ? AND parent_id = ? AND ${ANSWER}`);
+    const answers = this.db.prepare(`SELECT id, session_id, entry_id FROM entries WHERE session_id = ? AND parent_id = ? AND ${ANSWER}
+      UNION ALL SELECT id, session_id, entry_id FROM entries JOIN continued_answers ON answer = id WHERE question = ?`);
     const seen = new Set(places.map((place) => place.id));
     for (let place = places.pop(); place !== undefined; place = places.pop()) {
-      for (const answer of answers.all(place.session_id, place.entry_id) as unknown as Place[]) {
+      for (const answer of answers.all(place.session_id, place.entry_id, place.id) as unknown as Place[]) {
         if (seen.has(answer.id)) continue;
         seen.add(answer.id);
         note.run(memoryId, answer.id);

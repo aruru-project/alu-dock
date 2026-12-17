@@ -1,5 +1,5 @@
 import type { AgentTool } from "@earendil-works/pi-agent-core";
-import type { ModelRuntime, SessionManager } from "@earendil-works/pi-coding-agent";
+import type { ModelRuntime } from "@earendil-works/pi-coding-agent";
 
 import {
   ASSISTANT_CONTEXT_DEFAULT_SPAN,
@@ -33,7 +33,7 @@ import {
 } from "../core/assistant.js";
 import { localSpan } from "../core/local-time.js";
 import { MODEL_SPEED_TIERS, type ModelSpeedTier } from "../core/model-speed.js";
-import { latestOwnerInput, type AssistantCallPort, type SessionRecorder } from "./recorder.js";
+import type { AssistantCallPort, SessionRecorder } from "./recorder.js";
 
 /*
  * Her own tools: search her memories, her timeline and her conversations, read around a hit, change
@@ -116,15 +116,13 @@ const DOCUMENT_SCHEMA = {
 
 export interface MemoryToolsContext {
   port: AssistantCallPort;
-  session: Pick<SessionManager, "getBranch" | "getSessionId">;
   recorder: SessionRecorder;
   models: Pick<ModelRuntime, "getModel">;
-  attachmentContextKey: Uint8Array;
   /** Asks the owner in whichever client is open; false when they decline or nobody answers. */
   confirm(title: string, message: string): Promise<boolean>;
 }
 
-export function memoryTools({ port, session, recorder, models, attachmentContextKey, confirm }: MemoryToolsContext): AgentTool[] {
+export function memoryTools({ port, recorder, models, confirm }: MemoryToolsContext): AgentTool[] {
   return [
     {
       name: "assistant_search",
@@ -190,12 +188,6 @@ export function memoryTools({ port, session, recorder, models, attachmentContext
       description: "Your memories of your owner and the two of you. add: remember something new. rewrite: correct what a memory says. retire: set aside one that is no longer true; the background will not record it again from what was said before. forget: forget one when your owner asks; the words it came from, what was said in answer to them and the request to forget it are not found by searches either, the timeline lines covering them are forgotten with it, and the background will not record it again. Other places that happen to mention the same thing stay as they are. restore: bring back a retired or forgotten one, with everything that went with it. resident: whether it is loaded at the start of every session. get: one memory with where it came from and how it changed. list: memories by topic, state or keywords, newest first. settings: which model and speed keep your memories in the background and how that is going. set_model: change that model when your owner asks. set_speed: change the background speed only when your owner asks; never raise it on your own. It does not change chat speed. reorganize: start over with the chosen model when your owner asks: what the background made and nobody touched is set aside (each can be restored), the timeline it wrote is cleared, and every conversation is read again; your owner is asked to confirm first. Use this tool when your owner asks you to remember or forget something, or when something is clearly worth remembering. What you start from is loaded anew when this Work is reopened or reloaded and when an older part of this conversation is handed over; until then you know what you changed from this conversation.",
       parameters: MEMORY_SCHEMA,
       execute: async (_id: string, params: { action: string; id?: string; topic?: AssistantMemoryTopic; text?: string; resident?: boolean; sources?: Array<{ sessionId: string; entryId: string }>; state?: AssistantMemoryState; query?: string; cursor?: string; model?: string; speed?: ModelSpeedTier }) => {
-        /** The owner's latest words in this session, once they reached Main: where a memory said here came from, or where he asked for a change. */
-        const saidHere = async (): Promise<{ sessionId: string; entryId: string } | undefined> => {
-          await recorder.sync();
-          const entryId = latestOwnerInput(session.getBranch(), attachmentContextKey);
-          return entryId === undefined ? undefined : { sessionId: session.getSessionId(), entryId };
-        };
         const needId = (): string => {
           if (params.id === undefined) throw new Error(`${params.action} needs the memory's id.`);
           return params.id.replace(/^#/u, "");
@@ -256,8 +248,7 @@ export function memoryTools({ port, session, recorder, models, attachmentContext
           const add = { op: "memory_add" as const, topic: params.topic, text: params.text, resident: params.resident ?? false };
           if (params.sources?.length) memory = await port.call({ ...add, sources: params.sources });
           else {
-            // Said here: the owner's latest words in this session are where it came from.
-            const said = await saidHere();
+            const said = await recorder.ownerInput();
             memory = said === undefined
               ? await port.call(add)
               : await port.call({ ...add, sources: [said] }).catch(() => port.call(add));
@@ -273,7 +264,7 @@ export function memoryTools({ port, session, recorder, models, attachmentContext
           if (change === undefined) throw new Error(`Unknown action ${params.action}.`);
           if (Object.keys(change).length === 0) throw new Error(params.action === "rewrite" ? "rewrite needs text or topic." : "resident needs resident: true or false.");
           // Forgetting also forgets the exchange it was asked in, which tells the same thing.
-          const askedAt = params.action === "forget" ? await saidHere() : undefined;
+          const askedAt = params.action === "forget" ? await recorder.ownerInput() : undefined;
           memory = await port.call({ op: "memory_update", id: before.id, revision: before.revision, ...change, ...(askedAt ? { askedAt } : {}) });
         }
         return { content: [{ type: "text", text: `Done: ${renderMemory(memory)}\nWhat you start from shows it this way the next time it is loaded; in this conversation you already know.` }], details: memory };

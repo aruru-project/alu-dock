@@ -1,8 +1,10 @@
+import { ASSISTANT_STATUS_NOTE, type SessionManager } from "@earendil-works/pi-coding-agent";
 import type { DockToolsRequest, DockToolsResult, WorkMessage } from "../core/dock-tools.js";
 import type { ObservationNotification, ObservedInstanceStatus } from "../core/instance-observation.js";
 import type { WorkRecovery } from "../core/work-progress.js";
 import type { WorkMessageReceipts } from "../pi/work-message-receipts.js";
 import { ChildMessages } from "../worker/child-messages.js";
+import { WORK_MESSAGE_TYPE, WATCH_NOTICE_TYPE } from "../worker/dock-tools-client.js";
 import type { WorkerHost } from "../worker/worker-shell.js";
 import { firstLine, type WorkNote } from "./status.js";
 
@@ -11,6 +13,10 @@ export const WORKS_STATE_TYPE = "assistant-works";
 
 interface KnownWork extends WorkNote { name: string; onNamedMachine?: boolean; handed?: number; settled?: number }
 interface SavedWorks { works: Record<string, KnownWork>; followed: string[] }
+
+// The wake-up status is written before the report has a conversation entry ID.
+const receiptSource = (receiptId: string) => `mail:${receiptId}`;
+const watchSource = (watchId: string) => `watch:${watchId}`;
 
 /**
  * The Works she deals with: the child Works she handed work to, the Works she opened for her owner
@@ -24,6 +30,8 @@ export class WorkDesk {
   private readonly watchTargets = new Map<string, string>();
   /** Children actually retired with the previous run. A Host crash alone no longer ends them. */
   private lost: string[] = [];
+  private readonly forgottenReports = new Set<string>();
+  private readonly forgottenStatuses = new Set<string>();
 
   constructor(private readonly host: WorkerHost, private readonly save: (state: SavedWorks) => void) {}
 
@@ -45,7 +53,7 @@ export class WorkDesk {
   }
 
   restoreReceipts(recovery: WorkRecovery, receipts: WorkMessageReceipts, checkpoint?: string) {
-    const { corrections } = receipts.restore(recovery, this.children, { checkpoint, note: (message) => this.noteMessage(message) });
+    const { corrections } = receipts.restore(recovery, this.children, { checkpoint, note: (message, receiptId) => this.noteMessage(message, receiptId) });
     // These facts are already in the opened session. Keep the next status accurate, without
     // making a new assistant-works entry every time she is opened.
     this.updateOwed();
@@ -108,17 +116,18 @@ export class WorkDesk {
   }
 
   /** A message from a child Work, or Dock's notice that one stopped. */
-  heard(message: WorkMessage): void {
+  heard(message: WorkMessage, receiptId: string | undefined): void {
     this.children.receive(message);
     if (message.from.relation !== "child") return;
-    this.noteMessage(message);
+    this.noteMessage(message, receiptId);
     this.syncOwed();
   }
 
-  private noteMessage(message: WorkMessage): void {
+  private noteMessage(message: WorkMessage, receiptId: string | undefined): void {
     const known = this.works.get(message.from.id) ?? { name: message.from.name };
     known.name = message.from.name;
     known.lastSaid = message.type === "message" ? firstLine(message.text) : "（没交结果就停下了）";
+    known.lastSaidSource = receiptId === undefined ? undefined : receiptSource(receiptId);
     this.works.set(message.from.id, known);
   }
 
@@ -128,8 +137,47 @@ export class WorkDesk {
     this.watchTargets.delete(notification.watchId);
     this.followed.delete(target.id);
     this.know(target);
-    if (target.reply !== undefined) this.works.get(target.id)!.lastSaid = firstLine(target.reply);
+    if (target.reply !== undefined) {
+      const known = this.works.get(target.id)!;
+      known.lastSaid = firstLine(target.reply);
+      known.lastSaidSource = watchSource(notification.watchId);
+    }
     this.persist();
+  }
+
+  /** Main never receives status notes. Find copies of forgotten reports here, both cached
+   * and already in her context. Older quotes have no receipts; don't replay those on trust. */
+  forgetQuotes(session: SessionManager, entryIds: string[]): string[] {
+    const sources = new Set<string>();
+    let changed = false;
+    for (const id of entryIds) {
+      if (this.forgottenReports.has(id)) continue;
+      const entry = session.getEntry(id);
+      const mail = entry?.type === "custom_message" ? entry : entry?.type === "message" && entry.message.role === "custom" ? entry.message : undefined;
+      if (mail?.customType !== WORK_MESSAGE_TYPE && mail?.customType !== WATCH_NOTICE_TYPE) continue;
+      this.forgottenReports.add(id);
+      changed = true;
+      const details = mail.details as { receiptId?: string; watchId?: string } | undefined;
+      if (mail.customType === WORK_MESSAGE_TYPE && details?.receiptId) sources.add(receiptSource(details.receiptId));
+      if (mail.customType === WATCH_NOTICE_TYPE && details?.watchId) sources.add(watchSource(details.watchId));
+    }
+    if (changed) {
+      const forgotten = (source?: string | null) => !source || sources.has(source);
+      let save = false;
+      for (const [id, work] of this.works) {
+        if (!work.lastSaid || !forgotten(work.lastSaidSource)) continue;
+        const { lastSaid, lastSaidSource, ...rest } = work;
+        this.works.set(id, rest);
+        save = true;
+      }
+      if (save) this.persist();
+      for (const entry of session.buildContextEntries()) {
+        if (entry.type !== "custom_message" || entry.customType !== ASSISTANT_STATUS_NOTE) continue;
+        const quotes = (entry.details as { workQuotes?: Array<string | null> } | undefined)?.workQuotes;
+        if (!Array.isArray(quotes) || quotes.some(forgotten)) this.forgottenStatuses.add(entry.id);
+      }
+    }
+    return this.forgottenStatuses.size ? [...entryIds, ...this.forgottenStatuses] : entryIds;
   }
 
   private know(status: ObservedInstanceStatus): void {

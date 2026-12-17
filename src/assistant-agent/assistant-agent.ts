@@ -221,7 +221,7 @@ class AssistantAgent implements WorkerAgent {
       tools: [
         ...(host.attachments === undefined ? [] : dockAttachmentTools(host.attachments) as AgentTool[]),
         ...memoryTools({
-          port, session, recorder: this.recorder, models, attachmentContextKey,
+          port, recorder: this.recorder, models,
           confirm: async (title, message) => await host.call("ui.confirm", { title, message }, this.engine.signal) === true,
         }),
         this.reminderTool(),
@@ -235,7 +235,10 @@ class AssistantAgent implements WorkerAgent {
       refreshOpening: () => this.opening.refresh(),
       status: reason => this.noteStatus(reason),
       sync: () => this.recorder.sync(),
-      forgotten: () => port.call({ op: "forgotten", sessionId: session.getSessionId() }),
+      forgotten: async () => {
+        const { revision, entryIds } = await port.call({ op: "forgotten", sessionId: session.getSessionId() });
+        return { revision, entryIds: this.desk.forgetQuotes(session, entryIds) };
+      },
       forgottenSince: since => this.forgottenSince(since),
       handoff: {
         settings: async () => (await port.call({ op: "settings_get" })).handoff,
@@ -561,13 +564,14 @@ class AssistantAgent implements WorkerAgent {
       throw new AgentInvalidDeliveryModeError("steer", false);
     }
     this.workReceipts.receive(message);
-    this.desk.heard(message);
+    const receiptId = this.workReceipts.id(message);
+    this.desk.heard(message, receiptId);
     const name = `「${firstLine(message.from.name, 60)}」`;
     const wokenBy = message.type === "child_stopped" ? `子 Work${name}没交结果就停下了`
       : message.from.relation === "peer" ? `别的 Work${name}发来的消息`
         : message.from.relation === "parent" ? `父 Work${name}的消息`
           : `子 Work${name}${message.done ? "交来的结果" : "的消息"}`;
-    const entry = workMessageEntry(message, this.desk.owes(message.from.id), this.workReceipts.workId, this.workReceipts.id(message));
+    const entry = workMessageEntry(message, this.desk.owes(message.from.id), this.workReceipts.workId, receiptId);
     this.arrive(entry, wokenBy, message.type === "message" && message.delivery === "followUp" ? "followUp" : "steer");
   }
 
@@ -720,15 +724,17 @@ class AssistantAgent implements WorkerAgent {
    * what the Works she handed things to are doing. It is saved with the conversation, hidden from
    * clients, and stays where it was written so the model's cached prefix does not change.
    */
-  private async noteStatus(wokenBy: string): Promise<string> {
+  private async noteStatus(wokenBy: string) {
     const lost = this.desk.takeLost();
-    return [
-      renderStatus({
-        now: new Date(), wokenBy, dockTools: this.host.dockToolsEnabled(), works: this.host.dockToolsEnabled() ? await this.desk.list() : [], selfId: this.host.identity.instanceId,
-        notes: this.desk.notes, followed: this.desk.following, reminders: this.reminders.list(),
-      }),
+    const status = renderStatus({
+      now: new Date(), wokenBy, dockTools: this.host.dockToolsEnabled(), works: this.host.dockToolsEnabled() ? await this.desk.list() : [], selfId: this.host.identity.instanceId,
+      notes: this.desk.notes, followed: this.desk.following, reminders: this.reminders.list(),
+    });
+    const content = [
+      status.content,
       ...(lost.length === 0 ? [] : [`这个 Work 重新打开过，下面这些你派出去的子 Work 已经不在了，它们没交的结果不会再来：${lost.map((name) => `「${name}」`).join("、")}。有事叫醒你时再跟主人说，需要的话重新派。`]),
     ].join("\n");
+    return status.details ? { content, details: status.details } : content;
   }
 
   private observe(event: AssistantSessionEvent): void {

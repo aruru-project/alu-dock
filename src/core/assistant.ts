@@ -310,6 +310,9 @@ export interface AssistantSearchHit { session: AssistantSessionInfo; entryId: st
 export interface AssistantSearchResult { hits: AssistantSearchHit[]; nextCursor?: string }
 export interface AssistantContextResult { session: AssistantSessionInfo; entries: AssistantEntry[]; hasBefore: boolean; hasAfter: boolean }
 
+/** Private to recording: her answer can continue a question across intervening Work mail or a handoff. */
+export interface AssistantRecordedEntry extends AssistantEntry { answering?: string }
+
 /** The session an assistant Work records into; the Host adds the Work and machine. */
 export interface AssistantRecordSession { sessionId: string; sessionFile?: string; cwd: string; name?: string }
 /**
@@ -337,7 +340,7 @@ export type AssistantRequest =
    * batch without entries only moves that mark, as when a session opened as the assistant starts
    * from history that was not hers.
    */
-  | { op: "record"; session: AssistantRecordSession; entries: AssistantEntry[]; throughEntryId: string }
+  | { op: "record"; session: AssistantRecordSession; entries: AssistantRecordedEntry[]; throughEntryId: string }
   | ({ op: "search" } & AssistantSearchRequest)
   | ({ op: "context" } & AssistantContextRequest)
   | { op: "document_get"; document: AssistantDocumentName }
@@ -579,9 +582,9 @@ function parseSettingsSet(value: Record<string, unknown>, field: string): Assist
 }
 
 /** `closed` refuses unknown fields, as in a question; an answer ignores them. */
-function parseEntry(input: unknown, field: string, closed: boolean): AssistantEntry {
+function parseEntry(input: unknown, field: string, closed: boolean): AssistantRecordedEntry {
   const value = record(input, field);
-  if (closed) only(value, ["entryId", "parentId", "at", "kind", "text", "workMessage", "toolName", "toolCalls", "truncated"], field);
+  if (closed) only(value, ["entryId", "parentId", "answering", "at", "kind", "text", "workMessage", "toolName", "toolCalls", "truncated"], field);
   const parentId = value.parentId === undefined ? undefined : id(value.parentId, `${field}.parentId`);
   const toolName = optionalText(value.toolName, `${field}.toolName`, MAX_ASSISTANT_NAME_CHARS, 1);
   let toolCalls: AssistantToolCall[] | undefined;
@@ -602,6 +605,7 @@ function parseEntry(input: unknown, field: string, closed: boolean): AssistantEn
   return {
     entryId: id(value.entryId, `${field}.entryId`),
     ...(parentId === undefined ? {} : { parentId }),
+    ...(closed && value.answering !== undefined ? { answering: id(value.answering, `${field}.answering`) } : {}),
     at,
     kind,
     text: text(value.text, `${field}.text`, assistantEntryTextLimit(kind)),

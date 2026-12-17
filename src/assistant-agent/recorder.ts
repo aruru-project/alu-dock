@@ -8,6 +8,7 @@ import {
   MAX_ASSISTANT_TOOL_CALLS,
   assistantEntryTextLimit,
   type AssistantEntry,
+  type AssistantRecordedEntry,
   type AssistantRequest,
   type AssistantResultFor,
 } from "../core/assistant.js";
@@ -21,7 +22,7 @@ export interface AssistantCallPort {
 }
 
 type Notify = (message: string) => void;
-type RecordedSession = Pick<SessionManager, "getSessionId" | "getEntries" | "getSessionFile" | "getSessionName" | "getCwd">;
+type RecordedSession = Pick<SessionManager, "getSessionId" | "getEntries" | "getSessionFile" | "getSessionName" | "getCwd" | "getEntry" | "getLeafEntry">;
 
 const OWN_TOOLS = new Set<string>(ASSISTANT_TOOL_NAMES);
 /** Tool arguments kept of an entry that would not fit one batch otherwise. */
@@ -41,6 +42,14 @@ export class SessionRecorder {
     private readonly attachmentContextKey: Uint8Array,
     private readonly notify: Notify,
   ) {}
+
+  /** An add without a source, or the request to forget, refers to the question still being answered. */
+  async ownerInput(): Promise<{ sessionId: string; entryId: string } | undefined> {
+    const entryId = ownerInputAt(this.session, this.session.getLeafEntry());
+    if (entryId === undefined) return undefined;
+    await this.sync();
+    return { sessionId: this.session.getSessionId(), entryId };
+  }
 
   sync(): Promise<void> {
     if (this.running) { this.again = true; return this.running; }
@@ -67,21 +76,20 @@ export class SessionRecorder {
     const pending = entries.slice(recordedAt + 1);
     if (pending.length === 0) return;
     const byId = new Map(entries.map((entry) => [entry.id, entry] as const));
-    const kept = new Map<string, boolean>();
-    const keeps = (entry: SessionEntry): boolean => {
-      let value = kept.get(entry.id);
-      if (value === undefined) { value = assistantEntryOf(entry, this.attachmentContextKey) !== undefined; kept.set(entry.id, value); }
-      return value;
-    };
+    const kept = new Map<string, AssistantEntry["kind"] | undefined>();
     // The nearest earlier entry of the branch that Main keeps too, so reading back follows the branch.
-    const parentOf = (entry: SessionEntry): string | undefined => {
+    const parentOf = (entry: SessionEntry): SessionEntry | undefined => {
       let parent = entry.parentId === null ? undefined : byId.get(entry.parentId);
-      while (parent && !keeps(parent)) parent = parent.parentId === null ? undefined : byId.get(parent.parentId);
-      return parent?.id;
+      while (parent) {
+        if (!kept.has(parent.id)) kept.set(parent.id, assistantEntryOf(parent, this.attachmentContextKey)?.kind);
+        if (kept.get(parent.id)) return parent;
+        parent = parent.parentId === null ? undefined : byId.get(parent.parentId);
+      }
+      return undefined;
     };
     const session = this.sessionInfo(sessionId);
     // The batch is a JSON array: its brackets, and a comma before every entry but the first.
-    let batch: AssistantEntry[] = [];
+    let batch: AssistantRecordedEntry[] = [];
     let bytes = 2;
     const send = async (throughEntryId: string) => {
       await this.port.call({ op: "record", session, entries: batch, throughEntryId });
@@ -90,10 +98,16 @@ export class SessionRecorder {
       bytes = 2;
     };
     for (const [index, entry] of pending.entries()) {
-      const mapped = keeps(entry) ? assistantEntryOf(entry, this.attachmentContextKey) : undefined;
+      const mapped = assistantEntryOf(entry, this.attachmentContextKey);
+      kept.set(entry.id, mapped?.kind);
       if (!mapped) continue;
-      const parentId = parentOf(entry);
-      const item = fitBatch(parentId === undefined ? mapped : { ...mapped, parentId });
+      const parent = parentOf(entry);
+      const prior = parent && kept.get(parent.id);
+      // Keep the actual previous line for reading. Forgetting the question must also reach
+      // the answer beyond an interruption, not the unrelated report that arrived in between.
+      const answering = mapped.kind === "assistant" && (prior === "work" || prior === "summary" || prior === "notice")
+        ? ownerInputAt(this.session, parent) : undefined;
+      const item = fitBatch({ ...mapped, parentId: parent?.id, answering });
       const size = Buffer.byteLength(JSON.stringify(item), "utf8") + (batch.length > 0 ? 1 : 0);
       if (batch.length > 0 && bytes + size > MAX_ASSISTANT_RECORD_BATCH_BYTES) await send(pending[index - 1]!.id);
       bytes += Buffer.byteLength(JSON.stringify(item), "utf8") + (batch.length > 0 ? 1 : 0);
@@ -113,10 +127,10 @@ export class SessionRecorder {
  * An entry with many long tool calls keeps a shorter part of each, so it fits one batch alone; text
  * so full of characters JSON must escape that it still does not fit keeps what does.
  */
-function fitBatch(entry: AssistantEntry): AssistantEntry {
-  const fits = (item: AssistantEntry) => Buffer.byteLength(JSON.stringify(item), "utf8") + 2 <= MAX_ASSISTANT_RECORD_BATCH_BYTES;
+function fitBatch(entry: AssistantRecordedEntry): AssistantRecordedEntry {
+  const fits = (item: AssistantRecordedEntry) => Buffer.byteLength(JSON.stringify(item), "utf8") + 2 <= MAX_ASSISTANT_RECORD_BATCH_BYTES;
   if (fits(entry)) return entry;
-  let fitted: AssistantEntry = entry.toolCalls === undefined ? entry
+  let fitted: AssistantRecordedEntry = entry.toolCalls === undefined ? entry
     : { ...entry, toolCalls: entry.toolCalls.map((call) => ({ name: cut(call.name, SQUEEZED_ARGUMENT_CHARS).text, arguments: cut(call.arguments, SQUEEZED_ARGUMENT_CHARS).text })), truncated: true };
   while (!fits(fitted) && fitted.text.length > 0) fitted = { ...fitted, text: cut(fitted.text, Math.floor(fitted.text.length * 0.9)).text, truncated: true };
   return fitted;
@@ -153,6 +167,9 @@ export function assistantEntryOf(entry: SessionEntry, attachmentContextKey: Uint
   switch (message.role) {
     case "user": {
       const raw = contentText(message.content as string | Block[]);
+      if (entry.message.role === "user" && entry.message.origin !== undefined) {
+        return withText({ ...base, kind: entry.message.origin.type === "agent" ? "work" : "notice" }, raw);
+      }
       const { text, attachments } = extractDockAttachmentContext(raw, attachmentContextKey);
       const files = attachments?.length ? `\n[attachments: ${attachments.map((attachment) => attachment.name).join(", ")}]` : "";
       return withText({ ...base, kind: "user" }, `${text}${files}`);
@@ -180,14 +197,24 @@ export function assistantEntryOf(entry: SessionEntry, attachmentContextKey: Uint
   }
 }
 
-/** An unrelated earlier user prompt must not become the source of a new Work report or reminder. */
-export function latestOwnerInput(branch: SessionEntry[], attachmentContextKey: Uint8Array): string | undefined {
-  for (let index = branch.length - 1; index >= 0; index--) {
-    const entry = branch[index]!;
-    if (entry.type === "message" && entry.message.role === "user") return entry.id;
-    if (entry.type !== "custom_message" && !(entry.type === "message" && entry.message.role === "custom")) continue;
-    const kind = assistantEntryOf(entry, attachmentContextKey)?.kind;
-    if (kind === "work" || kind === "notice") break;
+/**
+ * A status opens each new reply. A queued follow-up can also start after a final answer
+ * inside the same run. Neither borrows the previous owner's question. Work mail and
+ * handoffs between tool steps, on the other hand, do not finish the answer.
+ */
+function ownerInputAt(session: RecordedSession, entry: SessionEntry | undefined): string | undefined {
+  const omitted = new Set<string>();
+  while (entry) {
+    if (entry.type === "context_edit" && entry.replacement === null) omitted.add(entry.targetId);
+    const message = entry.type === "message" ? entry.message : undefined;
+    if (message?.role === "user" && message.origin === undefined) return entry.id;
+    // A failed attempt omitted for a retry is not a final answer.
+    if (message?.role === "assistant" && !omitted.has(entry.id)) {
+      if (message.stopReason === "aborted" || message.stopReason === "error" || !message.content?.some(block => block.type === "toolCall")) break;
+    }
+    const custom = entry.type === "custom_message" ? entry : message?.role === "custom" ? message : undefined;
+    if (custom?.customType === ASSISTANT_STATUS_NOTE || custom?.customType === WORK_WAKE_TYPE) break;
+    entry = entry.parentId === null ? undefined : session.getEntry(entry.parentId);
   }
   return undefined;
 }
