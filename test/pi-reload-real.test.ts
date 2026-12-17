@@ -143,6 +143,38 @@ test("a broken Reload releases the old Worker and lets the user reopen the same 
   next.text("I still have it.");
 });
 
+// Review: ctx.reload() lost the selected SYSTEM.md after detaching the inbox. The Work still
+// appeared active and acknowledged peer messages it could no longer answer.
+test("an extension can retry Reload after a busy reply; a missing system then releases the Worker for recovery", { timeout: 25_000 }, async context => {
+  const team = await startNativeTeam(context, ["receiver"], { prefix: "alu-ctx-reload-" });
+  const system = join(team.agentDir, "SYSTEM.md");
+  await writeFile(system, "Answer directly.");
+  await mkdir(join(team.agentDir, "extensions"));
+  await writeFile(join(team.agentDir, "extensions", "reload.js"), `
+    export default pi => pi.registerCommand("local-reload", { handler: async (_, ctx) => ctx.reload() });`);
+  const client = await team.startHost();
+  const work = await trustOnce(trust => client.create(team.cwd, "Receiver", "receiver", trust, undefined,
+    { systemSelection: { kind: "global-system", path: system } }));
+  const receiver = team.registry!.get(work.id), pid = team.workerPids[0]!;
+  context.after(async () => { if (!exited(pid)) await receiver.disposeUnpublished(); });
+
+  await client.prompt(work.id, "BEFORE_EXTENSION_RELOAD");
+  const answer = await team.providers.receiver.request(0);
+  await client.prompt(work.id, "/local-reload", "auto", "busy");
+  await waitFor(async () => (await client.read(work.id)).page.events.some(event =>
+    event.type === "command.handled" && event.data.operationId === "busy"), "Busy command did not return");
+  answer.text("Noted.");
+  await waitFor(async () => (await client.status(work.id)).execution === "idle", "The original reply did not finish");
+
+  await rm(system);
+  await client.prompt(work.id, "/local-reload", "auto", "broken");
+  await waitFor(async () => (await client.status(work.id)).lifecycle === "runtime_error", "Broken Work still appears active");
+  assert.ok(exited(pid), "The failed Worker released its conversation");
+  await writeFile(system, "Answer directly.");
+  await client.reopen(work.id, "reopen");
+  assert.match(JSON.stringify((await client.history(work.id)).entries), /BEFORE_EXTENSION_RELOAD/u);
+});
+
 test("package-managed Pi extensions remain loaded across new and reload", { timeout: 15_000 }, async (context) => {
   const root = await mkdtemp(join(tmpdir(), "alu-dock-package-lifecycle-"));
   const cwd = join(root, "cwd");

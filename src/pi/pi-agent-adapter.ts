@@ -1195,15 +1195,7 @@ export class PiAgentAdapter {
           for (const event of buffered) this.publish(event);
           throw error;
         }
-        binding.token.active = false;
-        releaseSettledWaiters(binding);
-        binding.unsubscribe();
-        binding.gitBranchObserver?.dispose();
-        this.active = undefined;
-        await this.disposeRuntimeOnce().catch(() => {});
-        this.unavailable = true;
-        await this.options.extensionUiBroker?.failGenerationChange();
-        await this.commitRuntimeError(operationId, "reload", error, previousSessionFile);
+        await this.failReload(binding, operationId, previousSessionFile, error);
         throw error;
       } finally {
         finishChange?.(reloaded);
@@ -1213,6 +1205,18 @@ export class PiAgentAdapter {
         release?.();
       }
     });
+  }
+
+  /** Pi catches command errors, but after session_shutdown the old extensions can no
+   * longer receive mail. Tell the Host to retire this Worker just as for Dock Reload. */
+  private async failReload(binding: Binding, operationId: string, previousSessionFile: string | undefined, error: unknown): Promise<void> {
+    // A late extension command must not tear down the session that replaced it.
+    if (this.active !== binding) return;
+    this.invalidateBindingsSynchronously();
+    this.unavailable = true;
+    await this.disposeRuntimeOnce().catch(() => {});
+    await this.options.extensionUiBroker?.failGenerationChange();
+    await this.commitRuntimeError(operationId, "reload", error, previousSessionFile);
   }
 
   /** Both Reload and an extension's ctx.reload() reuse the live session. A reply can
@@ -1403,7 +1407,7 @@ export class PiAgentAdapter {
           editor: (title, prefill) => (uiContext.editor as PiExtensionUiPort["editor"])(title, prefill, { signal: session.agent.signal }),
         },
         mode: uiContext ? "rpc" : "print",
-        commandContextActions: this.extensionCommandContextActions(session, binding.services),
+        commandContextActions: this.extensionCommandContextActions(binding),
         onError: (error) => {
           if (!token.active) return;
           const event = { type: "dock_extension_error", error: boundedErrorMessage(error) };
@@ -1432,7 +1436,8 @@ export class PiAgentAdapter {
     }
   }
 
-  private extensionCommandContextActions(session: AgentSession, services: AgentSessionServices): ExtensionCommandContextActions {
+  private extensionCommandContextActions(binding: Binding): ExtensionCommandContextActions {
+    const { session, services } = binding;
     const unavailable = async (): Promise<never> => {
       throw new Error("This extension session-management action is unavailable through Dock");
     };
@@ -1443,16 +1448,18 @@ export class PiAgentAdapter {
       navigateTree: unavailable,
       switchSession: unavailable,
       reload: async () => {
+        const operationId = this.extensionCommandOperationId ?? randomUUID();
+        const previousSessionFile = session.sessionFile;
         const release = this.options.dockToolsBridge?.holdDelivery();
         let started = false;
         try {
           await this.reloadResources(session, services, () => { started = true; });
           await this.options.extensionUiBroker?.completeGenerationChange();
         } catch (error) {
-          if (started) await this.options.extensionUiBroker?.failGenerationChange();
+          if (started) await this.failReload(binding, operationId, previousSessionFile, error);
           throw error;
         } finally {
-          if (this.disposed) this.options.dockToolsBridge?.holdAfterStop();
+          if (this.disposed || this.unavailable) this.options.dockToolsBridge?.holdAfterStop();
           release?.();
         }
       },
