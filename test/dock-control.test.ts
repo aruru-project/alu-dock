@@ -1607,7 +1607,10 @@ test("SSH TUI shows a report once after reconnect and opens its full conclusion 
   await waitForPath(ready);
   reconnect.hold();
   (host as unknown as { closeStaleAttachStreams(id: string): void }).closeStaleAttachStreams(created.id);
+  // A report received by dock_wait lives only in that tool's result. Its text is opaque.
+  const waitResult = { type: "tool_result", toolName: "dock_wait", toolCallId: "wait", isError: false } as const;
   session.history = [
+    agentRecord("wait", "tool", [{ ...waitResult, text: "Wait result" }], { toolName: "dock_wait", toolCallId: "wait" }),
     agentRecord("earlier", "extension", [{ type: "text", text: "Another report" }], {
       kind: "custom_message", customType: "dock-work-message",
       workMessage: { kind: "result", from: { relation: "child", id: "namesake", name: "Editor" } },
@@ -1615,6 +1618,11 @@ test("SSH TUI shows a report once after reconnect and opens its full conclusion 
     agentRecord("saved", "extension", content, { kind: "custom_message", customType: "dock-work-message", workMessage }),
   ];
   const details = "Review findings\n" + "Details\n".repeat(1500);
+  const waitText = "Wait result\n" + "Notes\n".repeat(1500);
+  session.conversationContent.set("fixture-wait", [
+    { ...waitResult, blockIndex: 0, text: waitText, offset: 0, blockComplete: false },
+    { ...waitResult, blockIndex: 0, text: "Wait conclusion", offset: waitText.length, blockComplete: true },
+  ]);
   session.conversationContent.set("fixture-saved", [
     { blockIndex: 0, type: "text", text: details, offset: 0, blockComplete: false },
     { blockIndex: 0, type: "text", text: "Final conclusion", offset: details.length, blockComplete: true },
@@ -1633,6 +1641,7 @@ test("SSH TUI shows a report once after reconnect and opens its full conclusion 
   assert.match(screen, /\/work-messages/u);
   assert.match(output, /Editor #2[\s\S]*Editor #1/u);
   assert.match(output, /Final conclusion/u);
+  assert.match(output, /dock_wait.*tool result[\s\S]*Wait conclusion/u);
 });
 
 test("SSH TUI shows what a system prompt record changed and reads it in full from /context-changes (card #347)", async (context) => {

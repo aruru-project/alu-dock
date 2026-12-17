@@ -70,7 +70,7 @@ import {
 } from "./settings-controls.js";
 import { editorTheme, paint } from "./theme.js";
 import { FixedActionDialog, WorkModalFrame } from "./work-modal.js";
-import { isWorkMessage, workMessageChoices } from "./work-messages.js";
+import { isChildWaitResult, isWorkMessage, workMessageChoices } from "./work-messages.js";
 import localControlCommandNames from "../shared/local-control-command-names.json" with { type: "json" };
 
 const SUBMITTING_FEEDBACK_DELAY_MS = 200;
@@ -1821,7 +1821,7 @@ export async function runDockTui(
   async function showRecordedText(kind: "context" | "messages"): Promise<void> {
     const generation = instance.runtimeGeneration;
     const messages = kind === "messages";
-    const subject = messages ? "Work message" : "context change";
+    const subject = messages ? "Work record" : "context change";
     const command = messages ? localCommands.work_messages : localCommands.context_changes;
     blockEditorSubmit();
     showStatus(`reading ${subject}s`);
@@ -1839,7 +1839,7 @@ export async function runDockTui(
         if (!stillInSession(generation, command)) return;
         for (const item of [...page.entries].reverse()) {
           if (messages) {
-            if (isWorkMessage(item.entry)) matches.push(item);
+            if (isWorkMessage(item.entry) || isChildWaitResult(item.entry)) matches.push(item);
           } else {
             records.set(item.entry.entryId, { ...item.entry, content: [] });
             if (item.entry.systemPrompt !== undefined || item.entry.contextEdit === "replace") matches.push(item);
@@ -1851,7 +1851,7 @@ export async function runDockTui(
       } while (cursor !== undefined);
       if (matches.length === 0) {
         showStatus(messages
-          ? "No Work messages are saved in this conversation yet. If one just arrived, try /work-messages again shortly."
+          ? "No Work messages or dock_wait results are saved yet. If one just arrived, try /work-messages again shortly."
           : "This conversation has no system prompt or model context changes yet.");
         return;
       }
@@ -1899,7 +1899,9 @@ export async function runDockTui(
    * text under what it is.
    */
   async function readRecordText(item: ConversationHistoryEntryDto, view: ConversationReadContext, signal: AbortSignal): Promise<{ text: string }> {
-    const blocks = item.entry.content.map((block) => block.type === "text" || block.type === "thinking" ? block.text : "");
+    const waitResult = isChildWaitResult(item.entry);
+    const blocks = item.entry.content.map(block =>
+      block.type === "text" || block.type === "thinking" || (waitResult && block.type === "tool_result") ? block.text : "");
     if (!item.contentComplete) {
       blocks.length = 0;
       let cursor: string | undefined;
@@ -1907,12 +1909,14 @@ export async function runDockTui(
         signal.throwIfAborted();
         const page = await client.conversationContent(instance.id, item.contentRef, cursor, view);
         for (const chunk of page.chunks) {
-          if (chunk.type === "text" || chunk.type === "thinking") blocks[chunk.blockIndex] = `${blocks[chunk.blockIndex] ?? ""}${chunk.text}`;
+          if (chunk.type === "text" || chunk.type === "thinking" || (waitResult && chunk.type === "tool_result")) {
+            blocks[chunk.blockIndex] = `${blocks[chunk.blockIndex] ?? ""}${chunk.text}`;
+          }
         }
         cursor = page.complete ? undefined : page.nextCursor;
       } while (cursor !== undefined);
     }
-    if (isWorkMessage(item.entry)) return { text: blocks.join("") };
+    if (isWorkMessage(item.entry) || waitResult) return { text: blocks.join("") };
     const change = item.entry.systemPrompt;
     if (change === undefined) return { text: blocks.filter((block) => block.length > 0).join("\n\n") };
     const texts = blocks.flatMap((block, index) => block.length > 0 ? [`${systemPromptBlockLabel(change.blocks[index])}\n${"─".repeat(24)}\n${block}`] : []);
@@ -2693,7 +2697,7 @@ export function workHelpText(hasPersistentCommand = false): string {
     "  /resources                inspect loaded Pi files and warnings",
     "  /context-changes          read system prompt and model context changes",
     "WORK",
-    "  /work-messages            read incoming Work messages in full",
+    "  /work-messages            read Work messages and dock_wait results",
     "  /speed [TIER [all]]       standard / fast / ultrafast; all: children",
     "  /speed inherit           follow parent, otherwise standard",
     "  /steer MESSAGE            redirect the current response",
@@ -2739,7 +2743,7 @@ export function commandCatalog(commands: CommandDto[]): Array<{ name: string; de
     { name: localControlCommandNames.compact, description: "shorten conversation context", argumentHint: "INSTRUCTIONS" },
     { name: localControlCommandNames.config, description: "show the separate Pi CLI command" },
     { name: localControlCommandNames.context_changes, description: "read system prompt and model context changes" },
-    { name: localControlCommandNames.work_messages, description: "read incoming Work messages in full" },
+    { name: localControlCommandNames.work_messages, description: "read Work messages and dock_wait results in full" },
     { name: localControlCommandNames.detach, description: "leave Work while the work keeps running" },
     { name: localControlCommandNames.follow, description: "send a message after the current response", argumentHint: "MESSAGE" },
     { name: localControlCommandNames.fork, description: "choose an earlier prompt and return it to the editor" },

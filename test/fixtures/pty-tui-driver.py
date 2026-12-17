@@ -790,7 +790,9 @@ def main() -> int:
                 os.kill(pid, signal.SIGWINCH)
                 wait_report_frame(start, b"Review findings")
                 for key, marker in [(b"/work-messages\r", b"newest first"), (b"\r", b"Original text"),
-                                    (b"\x1b[F", b"Final conclusion"), (b"\x1b", b"newest first")]:
+                                    (b"\x1b[F", b"Final conclusion"), (b"\x1b", b"newest first"),
+                                    (b"dock_wait\r", b"Original text"), (b"\x1b[F", b"Wait conclusion"),
+                                    (b"\x1b", b"newest first")]:
                     start = len(output)
                     os.write(fd, key)
                     wait_report_frame(start, marker)
