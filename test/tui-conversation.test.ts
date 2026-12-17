@@ -171,7 +171,10 @@ test("Work separates Persistent replies from the thinking level still used for c
   current = projectSnapshot(current, event(2, "persistent.changed", {
     persistent: { enabled: true, overridesThinking: true, deadline: "2026-07-14T23:56:00.000Z", waitingUntil: "2026-07-14T23:40:00.000Z" },
   }));
-  assert.match(metadata.render(43).join(""), /Persistent/u);
+  // On a narrow SSH terminal the label used to stop at "Persistent · co...".
+  const narrow = metadata.render(40).join("");
+  assert.match(narrow, /Persistent.*compact high/u);
+  assert.ok(visibleWidth(narrow) <= 40);
   const waiting = activityFromReplay(current, [
     event(1, "message.completed", { role: "assistant", messageId: "assistant", content: [], stopReason: "toolUse" }),
     event(2, "tool.started", { toolCallId: "sleep", toolName: "sleep", args: {} }),

@@ -918,16 +918,16 @@ export class DockWorkMetadata implements Component {
       ? snapshot.executor.kind === "pi-sdk" ? "compact" : "regular"
       : compact ? "" : "think";
     const effort = paint.thinking(label ? `${label} ${thinking}` : thinking);
-    const parts = mode?.enabled
-      ? [paint.bold(paint.accent("Persistent")), effort, modelLabel]
-      : [modelLabel, effort];
-    const right = parts.join(paint.faint(" · "));
+    const separator = paint.faint(" · ");
+    const modeAndLevel = mode?.enabled ? [paint.bold(paint.accent("Persistent")), effort].join(separator) : undefined;
+    const right = modeAndLevel ? [modeAndLevel, modelLabel].join(separator) : [modelLabel, effort].join(separator);
     return [fitOpposedLine(
       boundedWidth,
       paint.bold(paint.primary(name)),
       cwd,
       right,
       branch,
+      modeAndLevel,
     )];
   }
 }
@@ -1339,21 +1339,27 @@ function toolStatePainter(state: ToolState | undefined): (text: string) => strin
   return paint.running;
 }
 
-function fitOpposedLine(width: number, name: string, cwd: string, right: string, branch?: string): string {
+function fitOpposedLine(width: number, name: string, cwd: string, right: string, branch?: string, modeAndLevel?: string): string {
   const boundedWidth = Math.max(1, width);
   if (boundedWidth <= 4) return truncateToWidth(name, boundedWidth);
   const innerWidth = boundedWidth - 2;
   const gap = 3;
-  const rightWidth = Math.min(visibleWidth(right), Math.max(10, Math.floor(innerWidth * 0.48)));
-  const leftWidth = Math.max(1, innerWidth - gap - rightWidth);
   const separator = paint.faint(" · ");
+  const rightWidth = Math.max(10, Math.floor(innerWidth * 0.48));
+  // At phone-sized SSH widths, keep "Persistent · compact high" together.
+  // Give space back to the Work name instead of showing a fragment of the model.
+  const fittedRight = modeAndLevel && visibleWidth(modeAndLevel + separator) > rightWidth
+    ? truncateToWidth(modeAndLevel, Math.max(1, innerWidth - gap - 4))
+    : truncateToWidth(right, rightWidth);
+  const leftWidth = Math.max(1, innerWidth - gap - visibleWidth(fittedRight));
   const leftContentWidth = Math.max(1, leftWidth - visibleWidth(separator));
   const minimumNameWidth = Math.min(12, Math.max(4, Math.floor(leftContentWidth * 0.4)));
   const workspaceWidth = visibleWidth(cwd) + (branch === undefined ? 0 : visibleWidth(branch) + 3);
   const cwdWidth = Math.min(workspaceWidth, Math.max(1, leftContentWidth - minimumNameWidth));
   const nameWidth = Math.max(1, leftContentWidth - cwdWidth);
-  const fittedLeft = `${truncateToWidth(name, nameWidth)}${separator}${fitWorkspaceContext(cwd, branch, cwdWidth)}`;
-  const fittedRight = truncateToWidth(right, rightWidth);
+  const fittedLeft = cwdWidth <= 3 && workspaceWidth > cwdWidth
+    ? truncateToWidth(name, leftWidth)
+    : `${truncateToWidth(name, nameWidth)}${separator}${fitWorkspaceContext(cwd, branch, cwdWidth)}`;
   const spacing = Math.max(1, innerWidth - visibleWidth(fittedLeft) - visibleWidth(fittedRight));
   return truncateToWidth(` ${fittedLeft}${" ".repeat(spacing)}${fittedRight}`, boundedWidth);
 }
