@@ -98,7 +98,7 @@ test("a peer on another Machine can reply to its creator and recognize a child t
   const child = await away.invokeDockTool(reviewer.id, { type: "spawn", operationId: "check", name: "Helper", task: "/extension-write" });
   assert.ok(child.type === "spawn" && child.taskStatus === "accepted");
   assert.deepEqual(workers.get("Helper")!.workMessages, [
-    { type: "message", from: { relation: "parent", id: reviewer.id, name: "Reviewer" }, text: "/extension-write", task: true, number: 0 },
+    { type: "message", from: { relation: "parent", id: result.instance.id, name: "Reviewer" }, text: "/extension-write", task: true, number: 0 },
   ]);
   assert.deepEqual(workers.get("Reviewer")!.workMessages.at(-1), {
     type: "message", from: { relation: "child", id: child.instance.id, name: "Helper" }, text: "Done", done: true, settlesThrough: 0,
@@ -109,4 +109,9 @@ test("a peer on another Machine can reply to its creator and recognize a child t
   assert.equal(next.target.id, child.instance.id);
   assert.deepEqual(await away.invokeDockTool(reviewer.id, follow), next);
   assert.equal(workers.get("Helper")!.workMessages.length, 2);
+  assert.equal(workers.get("Helper")!.workMessages[1]!.from.id, result.instance.id);
+  const mode = await away.invokeDockTool(reviewer.id, { type: "persistent", target: child.instance.id, operationId: "mode" });
+  assert.ok(mode.type === "persistent");
+  assert.equal(mode.instance.id, child.instance.id);
+  assert.equal(mode.instance.parentId, result.instance.id);
 });

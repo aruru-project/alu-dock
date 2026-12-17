@@ -103,6 +103,7 @@ export interface ModelFacts {
 export interface RenderContext {
   facts?: ModelFacts;
   thinkingAsked?: string;
+  self?: boolean;
   assistantDelegation?: boolean;
 }
 
@@ -111,8 +112,9 @@ export function renderDockToolsResult(result: DockToolsResult, context: RenderCo
   if (result.type === "models") return renderChildModels(result, context.facts ?? { describe: () => undefined }, context.assistantDelegation === true);
   if (result.type === "persistent") {
     const status = result.instance;
-    if (status.lifecycle !== "active") return `${identity(status)} is not active. Resume it to check persistent mode.`;
-    return `${identity(status)}${modelSettings(status)}${status.persistent ? "" : " · persistent mode unavailable for this model or Host"}`;
+    const subject = context.self ? "This Work" : identity(status);
+    if (status.lifecycle !== "active") return `${subject} is not active. Resume it to check persistent mode.`;
+    return `${subject}${modelSettings(status)}${status.persistent ? "" : " · persistent mode unavailable for this model or Host"}`;
   }
   if (result.type === "speed") {
     const value = result.setting.value as import("../core/model-speed.js").ModelSpeedSelection | null;

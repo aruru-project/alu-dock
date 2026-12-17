@@ -115,6 +115,7 @@ export class MainMachineDockToolsAuthority {
         throw new Error("Use persistent mode on your own Work or one of your own child Works.");
       }
       const target = requireHumanTarget(snapshots.filter(item => item.parentId === source.id), request.target);
+      controller.requireAssistantChild(target.id, source.id);
       const current = request.enabled === undefined
         ? await this.options.localClient.status(target.id)
         : (await this.options.localClient.setPersistent(target.id, request.enabled, request.operationId)).instance;

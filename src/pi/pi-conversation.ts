@@ -1415,8 +1415,12 @@ function boundConversationPreviewBlocks(blocks: ContentBlockDto[]): ContentBlock
 
 function projectCustomMessage(customType: unknown, details: unknown, content: unknown, publishedFiles?: TransientFileRegistry) {
   const { workMessage } = workMessageFields(customType, details);
-  return workMessage ? projectWorkContent(content, workMessage)
-    : { content: projectDockContent(content, undefined, publishedFiles), ...projectRecordMetadata(details) };
+  if (!workMessage) return { content: projectDockContent(content, undefined, publishedFiles), ...projectRecordMetadata(details) };
+  // Older Clients colour completed/stopped cards using these flags. Keep just those
+  // display facts, never a private receipt, recipient or original unedited body.
+  const metadata: JsonValue | undefined = workMessage.kind === "result" ? { done: true }
+    : workMessage.kind === "stopped" ? { stopped: true } : undefined;
+  return { ...projectWorkContent(content, workMessage), ...(metadata ? { metadata } : {}) };
 }
 
 /** A Work result is one message, not one text block. Keep the end as well as the beginning

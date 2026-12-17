@@ -324,6 +324,14 @@ test("real Pi Workers discover, delegate and exchange findings through SubHost a
   assert.ok(sawNote && sawStop && inspected, "The routed parent must receive its child Work's message and stop notice, and read the whole reply");
   const followup = await reviewerProvider.request(3);
   assert.ok(JSON.stringify(followup.body.messages).includes("[来自父 Work「Remote work」]\\nROUTED_FOLLOWUP"));
+  assert.ok(JSON.stringify(followup.body.messages).includes(remote.id));
+  // A Client following the child must be able to open its sender using that same Main ID.
+  const live = (await client.read(reviewer.id)).page.events.flatMap(event =>
+    event.type === "message.completed" && event.data.workMessage ? [event.data.workMessage.from.id] : []);
+  const saved = (await client.conversationHistory(reviewer.id)).entries.flatMap(({ entry }) =>
+    entry.workMessage ? [entry.workMessage.from.id] : []);
+  assert.deepEqual(live, [remote.id, remote.id]);
+  assert.deepEqual(saved, live);
   followup.tools({ id: "routed-done", name: "dock_send", arguments: { message: "ROUTED_DONE", done: true } });
   await waitFor(async () => {
     while (coordinatorProvider.requests.length > next) {

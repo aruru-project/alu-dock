@@ -133,7 +133,10 @@ export class WorkMessages {
       // Save the number and Main's IDs before a fast child can answer, even before spawn returns.
       await this.save(child.id, ledger, "pre_effect", initial?.mainIdentity);
       if (initial?.mainIdentity) this.rememberMainIdentity(child.id, initial.mainIdentity);
-      return { type: "message", from: { relation: "parent", id: parent.id, name: parent.name }, text, number, ...(initial ? { task: true } : {}) };
+      // Check ownership with the local ID above, but quote the same address that Main's
+      // list and the parent's other messages use, including on the very first request.
+      const id = this.mainIdentities.get(child.id)?.parent ?? parent.id;
+      return { type: "message", from: { relation: "parent", id, name: parent.name }, text, number, ...(initial ? { task: true } : {}) };
     }, () => {
       ledger.handed = Math.max(ledger.handed, number);
       return this.save(child.id, ledger);
@@ -240,8 +243,7 @@ export class WorkMessages {
   }
 
   /** A child Work's status as its parent knows it, under the IDs Main gave them. */
-  forParent(child: InstanceSnapshot): ObservedInstanceStatus {
-    const status = observationStatus(child);
+  forParent(child: InstanceSnapshot, status = observationStatus(child)): ObservedInstanceStatus {
     const main = this.mainIdentities.get(child.id);
     return main === undefined ? status : { ...status, id: main.child, ...(main.parent === undefined ? {} : { parentId: main.parent }) };
   }

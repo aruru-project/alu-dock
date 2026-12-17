@@ -237,7 +237,7 @@ export function topLevelDockTools(options: DockToolOptions = {}): Array<DockTool
       }, additionalProperties: false },
       execute: async (params: { target?: string; enabled?: boolean }, runtime) => dockToolOutput(await runtime.invoke({
         ...params, type: "persistent", operationId: randomUUID(),
-      })),
+      }), { self: params.target === undefined }),
     },
     {
       name: "dock_speed", label: "Work model speed",

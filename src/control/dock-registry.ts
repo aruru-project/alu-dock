@@ -1044,10 +1044,9 @@ export class DockRegistry implements LocalDockToolsHostPort {
     if (request.type === "persistent") {
       const target = request.target === undefined ? source : this.ownChild(source, request.target);
       if (!target) throw new Error("Omit target for yourself, or name one of your own child Works from dock_list.");
-      const instance = request.enabled === undefined
-        ? observationStatus(target)
+      const updated = request.enabled === undefined ? undefined
         : await mutations.setPersistent(target.id, request.enabled, request.operationId);
-      return { type: "persistent", instance };
+      return { type: "persistent", instance: this.workMessages.forParent(target, updated) };
     }
     if (request.type === "speed") {
       const target = request.target === undefined ? source : this.ownChild(source, request.target) ?? this.controlTarget(source, request.target);

@@ -504,7 +504,7 @@ export class MainMachineController implements RemoteInstanceDirectory {
         delivery.message = { ...input.message, from: { ...from, id: parent.route.nativeInstanceId } };
         return { kind: "machine_work_message", requestId, delivery, mainIdentity: { child: input.instanceId, parent: from.id } };
       }
-      if (from.relation === "parent") this.requireAssistantChild(binding, from.id);
+      if (from.relation === "parent") this.requireAssistantChild(input.instanceId, from.id);
       return { kind: "machine_work_message", requestId, delivery };
     });
     const expected = input.message.from.relation === "parent" ? "child" : "peer";
@@ -518,7 +518,7 @@ export class MainMachineController implements RemoteInstanceDirectory {
   /** The resident assistant messages, interrupts or stops her own child Work on a SubHost (card #676). */
   actOnRemoteChild(parent: WorkParent, childMainId: string, request: MainParentRequest): Promise<DockToolsResult> {
     return this.workAction(childMainId, (binding, requestId) => {
-      this.requireAssistantChild(binding, parent.id);
+      this.requireAssistantChild(childMainId, parent.id);
       return {
         kind: "machine_child_action", requestId, childNativeId: binding.route.nativeInstanceId, request,
         parent: { id: parent.id, name: parent.name.slice(0, MAX_DOCK_TOOL_NAME_CHARS) },
@@ -526,8 +526,9 @@ export class MainMachineController implements RemoteInstanceDirectory {
     });
   }
 
-  private requireAssistantChild(binding: RemoteInstanceBinding, parentId: string): void {
-    if (!this.options.remoteChildren?.owns(binding.machineId, binding.route, parentId)) {
+  requireAssistantChild(childMainId: string, parentId: string): void {
+    const binding = this.instanceBindings.get(childMainId);
+    if (!binding || !this.options.remoteChildren?.owns(binding.machineId, binding.route, parentId)) {
       throw new Error("That Work is not your child. Check dock_list before sending another request.");
     }
   }
