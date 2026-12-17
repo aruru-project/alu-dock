@@ -88,12 +88,7 @@ async function createPiWorkerAgent(init: PiWorkerInitOptions, host: WorkerHost):
         ? ui.withCommandNotificationOrigin(request.params.operationId, dispatch)
         : dispatch();
     },
-    control: async (control) => {
-      if (control.type === "observation_delivery") { dockToolsBridge.deliver(control.notification); return null; }
-      if (control.type === "child_receipts_checked") { dockToolsBridge.children.checked(control.id, control.handed); return null; }
-      if (control.type === "work_message") { dockToolsBridge.receive(control.message); return null; }
-      return runtime.control(control);
-    },
+    control: (control) => runtime.control(control),
     hostCall: (capability, args) => dispatchHostUi(ui, capability, args),
     subscribe: (listener) => runtime.subscribe(listener),
     state: () => captureState(runtime),

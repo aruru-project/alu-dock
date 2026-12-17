@@ -317,12 +317,15 @@ export class DockToolsBridge {
       .catch(() => { /* Dock tools are off or the Host is gone: no one can be told. */ });
     // Pi's abort leaves no automatic continuation after the user stops a turn, and these messages join
     // that rule. Otherwise what came after the last step, or went unanswered, starts the next turn.
-    if (aborted) {
-      this.stoppedByUser = true;
-      this.awaitingReply = false;
-    }
+    if (aborted) this.holdAfterStop();
     // Pi defers what is sent while it settles; deliver once it is done.
     this.deliverWorkMessagesSoon();
+  }
+
+  /** Already accepted mail remains readable, but only new input should start another request. */
+  holdAfterStop(): void {
+    this.stoppedByUser = true;
+    this.awaitingReply = false;
   }
 
   /** Pi defers what is sent while it settles or binds a runtime; deliver once it is done. */

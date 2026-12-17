@@ -17,7 +17,9 @@ export class WorkMessageReceipts {
   constructor(readonly workId: string, private readonly session: () => SessionManager) {}
 
   receive(message: WorkMessage): void {
-    this.ids.set(message, this.session().appendCustomEntry(WORK_RECEIPT_TYPE, { workId: this.workId, message }, { durable: true }));
+    const session = this.session();
+    const receipt = { workId: this.workId, sessionId: session.getSessionId(), message };
+    this.ids.set(message, session.appendCustomEntry(WORK_RECEIPT_TYPE, receipt, { durable: true }));
   }
 
   id(message: WorkMessage): string | undefined { return this.ids.get(message); }
@@ -28,8 +30,8 @@ export class WorkMessageReceipts {
     if (ids.length > 0) this.session().appendCustomEntry(IN_WAIT, { toolCallId, ids });
   }
 
-  /** Before the Worker builds its context: only the opened branch of this Work, never the history of
-   * a parent copied into a newly spawned child. Append to the conversation; do not schedule a turn. */
+  /** Receiving and consuming mail are facts of this Work's original session, not its current leaf.
+   * A branch can split between those two records. Recover only outstanding receipts; never schedule a turn. */
   restore(recovery: WorkRecovery, children: ChildMessages, notes?: {
     /** The assistant already saved her notes for every receipt up to this entry. */
     checkpoint?: string; note(message: WorkMessage, receiptId: string): void;
@@ -41,13 +43,14 @@ export class WorkMessageReceipts {
     const pending = new Map<string, WorkMessage>();
     const waits = new Map<string, string[]>();
     let parentRead = -1;
-    for (const entry of session.getBranch()) {
+    const sessionId = session.getSessionId();
+    for (const entry of session.getEntries()) {
       if (entry.id === notes?.checkpoint) afterCheckpoint = true;
       if (entry.type === "custom" && entry.customType === TASK_RECEIVED && (entry.data as { workId?: string })?.workId === this.workId
         && recovery.own && recovery.own.next > 0) parentRead = Math.max(parentRead, 0);
       if (entry.type === "custom" && entry.customType === WORK_RECEIPT_TYPE) {
-        const data = entry.data as { workId?: unknown; message?: unknown } | undefined;
-        if (data?.workId !== this.workId) continue;
+        const data = entry.data as { workId?: unknown; sessionId?: unknown; message?: unknown } | undefined;
+        if (data?.workId !== this.workId || (data.sessionId !== undefined && data.sessionId !== sessionId)) continue;
         const message = parseWorkMessage(data.message);
         pending.set(entry.id, message);
         if (message.from.relation === "child") {

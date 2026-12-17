@@ -113,6 +113,52 @@ test("a child that reports from inside another tool ends with a confirmed delive
   assert.equal(child.requests.length, 1);
 });
 
+// A receipt used to be on the abandoned branch and the message stayed asleep; rewinding
+// to a receipt from before a consumed message also made it reappear after reopening.
+test("a Work gets mail on the branch it navigates to and reopening a rewind does not redeliver it", { timeout: 60_000 }, async context => {
+  const team = await startNativeTeam(context, ["writer"], { prefix: "alu-branch-mail-" });
+  const { writer } = team.providers;
+  const client = await team.startHost();
+  const target = await trustOnce(trust => client.create(team.cwd, "Writer", "writer", trust));
+  const sender = await trustOnce(trust => client.create(team.cwd, "Reviewer", "sender", trust));
+  const idle = () => waitFor(async () => (await client.status(target.id)).execution === "idle", "Writer did not settle");
+  const send = (message: string) => team.registry!.invokeDockTool(sender.id, {
+    type: "send", target: target.id, operationId: message, message,
+  });
+  for (const index of [0, 1]) {
+    await client.prompt(target.id, `Question ${index}`);
+    (await writer.request(index)).text(`Answer ${index}`);
+    await idle();
+  }
+  const first = (await client.tree(target.id)).nodes.find(node => node.role === "assistant")!;
+  const moving = client.navigateSession(target.id, first.entryId, { summarize: true });
+  const summary = await writer.request(2);
+  await send("WHILE_SUMMARIZING");
+  summary.text("BRANCH_SUMMARY");
+  assert.equal((await moving).cancelled, false);
+  const woken = await writer.request(3);
+  const messages = JSON.stringify(woken.body.messages);
+  assert.match(messages, /BRANCH_SUMMARY/);
+  assert.equal(messages.split("WHILE_SUMMARIZING").length, 2);
+  woken.text("Read.");
+  await idle();
+  await send("ALREADY_READ");
+  (await writer.request(4)).text("Read again.");
+  await idle();
+  const receipt = (await client.history(target.id)).entries.findLast(entry => entry.customType === "dock-work-received")!;
+  await client.navigateSession(target.id, receipt.entryId);
+  await client.prompt(target.id, "Take a different path.");
+  (await writer.request(5)).text("New path.");
+  await idle();
+  process.kill(team.workerPids[0]!, "SIGKILL");
+  await waitFor(async () => (await client.status(target.id)).lifecycle === "runtime_error", "Host did not notice the crash");
+  await client.reopen(target.id);
+  const mail = (await client.history(target.id)).entries.filter(entry => entry.workMessage);
+  assert.equal(mail.length, 1);
+  assert.match(JSON.stringify(mail[0]!.content), /WHILE_SUMMARIZING/);
+  assert.equal(writer.requests.length, 6);
+});
+
 // 2026-11-13: the owner's other top-level Work sent a finding, but it waited until this
 // Work's whole turn ended. Default send must reach the next step; explicit followUp still waits.
 test("dock_send reaches a busy top-level Work at its next step unless the sender explicitly asks for followUp", { timeout: 60_000 }, async (context) => {

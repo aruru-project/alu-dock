@@ -185,6 +185,7 @@ export interface PiAgentAdapterOptions {
   modelSpeed?: ModelSpeedRuntime;
   planGoalPort?: PlanGoalPort;
   runtime: RuntimeOwner;
+  dockToolsBridge?: DockToolsBridge;
   sessionCatalog?: PiSessionCatalog;
   /** Stage the target's decision for construction; return a rollback for cancellation/failure. */
   setProjectTrust?: (cwd: string, trusted: boolean) => () => void;
@@ -570,8 +571,21 @@ export class PiAgentAdapter {
       case "resolve_session_target": return this.resolveSessionTarget(request.sessionFile);
       case "resolve_file_source": return resolveFileSource(request, this.options.publishedFiles, () => this.getDocumentResources());
       case "wait_for_idle": await this.waitForIdle(); return null;
-      case "observation_delivery": throw new Error("Observation delivery must be handled by the Worker bridge");
-      case "work_message": throw new Error("Work messages must be handled by the Worker bridge");
+      case "observation_delivery":
+      case "child_receipts_checked":
+      case "work_message": {
+        const bridge = this.options.dockToolsBridge;
+        if (!bridge) throw new Error("This Work is not connected to Dock tools.");
+        if (request.type === "observation_delivery") bridge.deliver(request.notification);
+        else if (request.type === "child_receipts_checked") bridge.children.checked(request.id, request.handed);
+        else {
+          // Switching files would acknowledge in one conversation and wake another.
+          // Reload and tree navigation keep the file, so their inbox stays open.
+          if (this.replacementRunning) throw new Error("This Work is changing conversations. It did not receive your message. Check the target before sending it again.");
+          bridge.receive(request.message);
+        }
+        return null;
+      }
       case "branch_for_child": return this.branchForChild(request.cwd);
       case "dispose": return this.dispose();
     }
@@ -865,6 +879,8 @@ export class PiAgentAdapter {
     });
     const tracked = navigation.finally(() => {
       if (this.treeNavigation === tracked) this.treeNavigation = undefined;
+      // Navigation has no agent_settled, even if its summary failed or was cancelled.
+      this.options.dockToolsBridge?.deliverWorkMessagesSoon();
     });
     this.treeNavigation = tracked;
     return tracked;
@@ -923,6 +939,7 @@ export class PiAgentAdapter {
     if (!binding) return;
     const { session } = binding;
     const navigation = this.treeNavigation;
+    if (navigation || this.manualCompactionOperationId !== undefined) this.options.dockToolsBridge?.holdAfterStop();
     if (navigation) {
       session.abortBranchSummary();
       await navigation.then(() => {}, (error) => { throw error; });
@@ -2121,6 +2138,7 @@ export async function createPiAgentAdapter(options: CreatePiAgentAdapterOptions)
     modelSpeed,
     planGoalPort,
     runtime,
+    dockToolsBridge: options.dockToolsBridge,
     extensionUiBroker: options.extensionUiBroker,
     uiContext,
     uiContextFactory: createUiContext,
