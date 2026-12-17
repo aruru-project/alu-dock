@@ -169,7 +169,7 @@ export class DockToolsBridge {
   /** Watches whose notice went into the inbox: at most one notice per watch. */
   private readonly deliveredWatchIds = new Set<string>();
   private readonly suppressedWatchIds = new Set<string>();
-  /** While a cancel or off waits for the Host, nothing from the inbox goes into the conversation. */
+  /** While choosing the opening user input or cancelling a watch, the inbox still accepts mail. */
   private deliveryFenceDepth = 0;
   /**
    * What reached this Worker and is not in the conversation yet, oldest first: Work messages and watch
@@ -307,7 +307,7 @@ export class DockToolsBridge {
   atStepEnd(settling = false): BoundaryResult | undefined {
     const api = this.api;
     if (!api) return undefined;
-    try { this.handOver(api, settling); } catch { return undefined; }
+    try { this.handOver(api, settling ? "settled" : "step"); } catch { return undefined; }
     return this.awaitingReply ? { continue: true } : undefined;
   }
 
@@ -364,27 +364,33 @@ export class DockToolsBridge {
   /** An idle Work takes waiting messages now and starts a turn for them; a busy one takes them at the end of its step. */
   private deliverWorkMessages(): void {
     const api = this.api, context = this.context;
-    if (!api || !context) return;
+    if (!api || !context || this.deliveryFenceDepth > 0) return;
     try {
       if (!context.isIdle()) return;
-      this.handOver(api, true);
+      this.handOver(api, "settled");
       if (this.stoppedByUser || !this.awaitingReply || this.turnRequested) return;
       api.sendMessage({ customType: WORK_WAKE_TYPE, content: "", display: false }, { triggerTurn: true });
       this.turnRequested = true;
     } catch { /* The runtime is being replaced; the next one delivers them. */ }
   }
 
-  /** Hands waiting items to Pi in arrival order: written at once while idle, after the current step while busy. */
-  private handOver(api: ExtensionAPI, includeFollowUp: boolean): void {
+  afterCompaction(): void {
+    // An automatic summary can run *after* turn_end. Pi reads steering again
+    // immediately after preparing the next request, before calling the model.
+    if (this.api) this.handOver(this.api, "compacted");
+  }
+
+  /** Only a settled or idle Work takes explicit follow-ups. */
+  private handOver(api: ExtensionAPI, boundary: "step" | "settled" | "compacted"): void {
     // A cancel or off waiting for the Host decides first which watch notices may still go in.
     if (this.deliveryFenceDepth > 0) return;
     for (let i = 0; i < this.inbox.length;) {
       const item = this.inbox[i]!;
-      if (!includeFollowUp && !dueAtNextStep(item)) { i++; continue; }
+      if (boundary !== "settled" && !dueAtNextStep(item)) { i++; continue; }
       const entry = item.kind === "work"
         ? workMessageEntry(item.message, this.children.owes(item.message.from.id), this.receipts?.workId, this.receipts?.id(item.message))
         : watchNoticeEntry(item.notification);
-      api.sendMessage<unknown>(entry, { triggerTurn: false });
+      api.sendMessage<unknown>(entry, boundary === "compacted" ? { deliverAs: "steer" } : { triggerTurn: false });
       this.inbox.splice(i, 1);
       this.awaitingReply = true;
       if (item.kind !== "work") continue;
@@ -465,6 +471,18 @@ export class DockToolsBridge {
     this.inbox.push({ kind: "watch", notification });
     if (this.deliveryFenceDepth === 0) this.port.wake?.();
     this.deliverWorkMessages();
+  }
+
+  /** A user prompt that already owns the idle turn may still be reading attachments or
+   * running input hooks. Mail must not start a rival run with the user's operation ID. */
+  reservePrompt(): () => void {
+    this.beginDeliveryFence();
+    let released = false;
+    return () => {
+      if (released) return;
+      released = true;
+      this.endDeliveryFence();
+    };
   }
 
   private beginDeliveryFence(): void { this.deliveryFenceDepth += 1; }
@@ -567,8 +585,8 @@ function registerWorkMessages(pi: ExtensionAPI, bridge: DockToolsBridge): void {
   pi.on("turn_end", () => bridge.atStepEnd());
   pi.on("agent_before_settle", () => bridge.atStepEnd(true));
   pi.on("agent_settled", (event) => bridge.settled(event.aborted));
-  pi.on("session_compact", () => bridge.deliverWorkMessagesSoon());
-  pi.on("session_compact_failed", () => bridge.deliverWorkMessagesSoon());
+  pi.on("session_compact", event => event.reason === "manual" ? bridge.deliverWorkMessagesSoon() : bridge.afterCompaction());
+  pi.on("session_compact_failed", event => event.reason === "manual" || event.aborted ? bridge.deliverWorkMessagesSoon() : bridge.afterCompaction());
   pi.on("before_agent_start", () => bridge.runStarting());
   pi.on("message_start", (event) => bridge.messageStarted(event.message as ObservedMessage));
   pi.on("message_end", (event) => { bridge.messageEnded(event.message as ObservedMessage); });

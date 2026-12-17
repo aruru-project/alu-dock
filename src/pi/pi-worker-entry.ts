@@ -84,9 +84,13 @@ async function createPiWorkerAgent(init: PiWorkerInitOptions, host: WorkerHost):
   return {
     dispatch: (request, context, preflight) => {
       const dispatch = (): Promise<unknown> => runtime.dispatch(request, context, preflight);
-      return request.type === "command.submit" && runtime.classifyInput(request.params.message) === "extension_command"
-        ? ui.withCommandNotificationOrigin(request.params.operationId, dispatch)
-        : dispatch();
+      if (request.type !== "command.submit") return dispatch();
+      if (runtime.classifyInput(request.params.message) === "extension_command") {
+        return ui.withCommandNotificationOrigin(request.params.operationId, dispatch);
+      }
+      if (runtime.isStreaming || context?.type === "defer_to_host") return dispatch();
+      const release = dockToolsBridge.reservePrompt();
+      return runtime.dispatch(request, context, result => { preflight(result); release(); }).finally(release);
     },
     control: (control) => runtime.control(control),
     hostCall: (capability, args) => dispatchHostUi(ui, capability, args),
