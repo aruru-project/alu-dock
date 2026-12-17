@@ -198,7 +198,21 @@ test("private Worker Dock tools keep source identity and accept supported result
   validateUiCapabilityArgs("dock.tools", { request: { type: "deliver", path: "/work/result.bin" } });
   validateUiCapabilityArgs("dock.tools", { request: { type: "create", operationId: "create-one", cwd: "/work/new", name: "Fresh Work" } });
   assert.throws(() => validateUiCapabilityArgs("dock.tools", { request: { type: "create", operationId: "create-one", cwd: "relative" } }));
-  validateUiCapabilityArgs("dock.tools", { request: { type: "send", operationId: "send-one", target: "sol", message: "Please report." } });
+  const send = { type: "send", operationId: "send-one", target: "sol", message: "Please report." };
+  validateUiCapabilityArgs("dock.tools", { request: send });
+  // Only the Host names the sender. A tool cannot present an ordinary message as its first assignment.
+  const from = { relation: "peer", id: "peer", name: "Reviewer" };
+  assert.throws(() => validateUiCapabilityArgs("dock.tools", { request: { ...send, from } }));
+  assert.throws(() => validateUiCapabilityArgs("dock.tools", { request: { ...send, task: true } }));
+  validateUiCapabilityArgs("dock.tools", { request: { type: "create", operationId: "create-two", cwd: "/work/new", task: "Read this" } });
+  for (const message of [
+    { type: "message", from, text: "Please report.", delivery: "followUp" },
+    { type: "message", from, text: "Review.", task: true },
+    { type: "message", from: { ...from, relation: "parent" }, text: "Review.", task: true, number: 0 },
+  ]) {
+    const envelope = { kind: "agent_control", callId: "work-message", control: { type: "work_message", message } };
+    assert.deepEqual(parseWorkerEnvelope(envelope), envelope);
+  }
 
   validateDockCapabilityResult("dock.tools", {
     type: "list",
@@ -227,9 +241,7 @@ test("private Worker Dock tools keep source identity and accept supported result
     deliverable: { deliveryRef: "delivery-one", name: "result.bin", sizeBytes: 7 },
   });
   validateDockCapabilityResult("dock.tools", {
-    type: "send",
-    target,
-    receipt: { delivery: "prompt", queued: false, acceptedAt: "2026-07-28T20:00:00.000Z" },
+    type: "work_message", to: "peer", target, acceptedAt: "2026-07-28T20:00:00.000Z",
   });
   validateDockCapabilityResult("dock.tools", {
     type: "inspect",

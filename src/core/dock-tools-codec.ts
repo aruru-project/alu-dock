@@ -90,7 +90,7 @@ export function parseDockToolsRequest(raw: unknown): DockToolsRequest {
     return { type: "system", ...input, ...(machine === undefined ? {} : { machine }) };
   }
   if (value.type === "create") {
-    exactKeys(value, ["type", "operationId", "cwd", "name", "machine", "systemId", "saveDefault", "model", "assistant", "createDirectory"], "Dock create request");
+    exactKeys(value, ["type", "operationId", "cwd", "name", "machine", "systemId", "saveDefault", "model", "assistant", "createDirectory", "task"], "Dock create request");
     if (value.createDirectory !== undefined && typeof value.createDirectory !== "boolean") throw new Error("createDirectory must be boolean");
     if (value.assistant !== undefined && typeof value.assistant !== "boolean") throw new Error("assistant must be boolean");
     const cwd = boundedString(value.cwd, MAX_DOCK_TOOL_CWD_CHARS, "Dock create cwd");
@@ -103,6 +103,7 @@ export function parseDockToolsRequest(raw: unknown): DockToolsRequest {
     const model = value.model === undefined ? undefined : parseModelRef(value.model, "Dock create model", "invalid_request");
     return {
       type: "create",
+      ...(value.task === undefined ? {} : { task: boundedString(value.task, MAX_DOCK_TOOL_MESSAGE_CHARS, "Task") }),
       ...(value.createDirectory ? { createDirectory: true } : {}),
       ...(systemId === undefined ? {} : { systemId }),
       ...(value.saveDefault === undefined ? {} : { saveDefault: value.saveDefault }),
@@ -143,13 +144,19 @@ export function parseWorkMessage(raw: unknown): WorkMessage {
   const value = record(raw, "Work message");
   const from = parseWorkMessageSender(value.from);
   if (value.type === "message") {
-    exactKeys(value, ["type", "from", "text", "done", "number", "settlesThrough"], "Work message");
-    if (value.done !== undefined && value.done !== true) throw new Error("Work message done flag is invalid");
+    exactKeys(value, ["type", "from", "text", "task", "delivery", "done", "number", "settlesThrough"], "Work message");
+    if (value.task !== undefined && (value.task !== true || from.relation === "child")) throw new Error("Work message task flag is invalid");
+    if (value.delivery !== undefined && from.relation !== "peer") throw new Error("Only peers choose message delivery");
+    if (value.done !== undefined && (value.done !== true || from.relation !== "child")) throw new Error("Work message done flag is invalid");
+    if (value.number !== undefined && from.relation !== "parent") throw new Error("Only parent messages have numbers");
+    if (from.relation === "parent" && value.task && value.number !== 0) throw new Error("A child Work's task is message zero");
     if (value.settlesThrough !== undefined && value.done !== true) throw new Error("Only a final result settles messages");
     return {
       type: "message", from, text: boundedString(value.text, MAX_DOCK_TOOL_MESSAGE_CHARS, "Work message text"),
-      ...(value.done === true ? { done: true as const } : {}),
-      ...(value.number === undefined ? {} : { number: positiveInteger(value.number, "Work message number") }),
+      ...(value.task === true ? { task: true } : {}),
+      ...(value.delivery === undefined ? {} : { delivery: oneOf(value.delivery, ["auto", "steer", "followUp"] as const, "Work message delivery") }),
+      ...(value.done === true ? { done: true } : {}),
+      ...(value.number === undefined ? {} : { number: value.task ? 0 : positiveInteger(value.number, "Work message number") }),
       ...(value.settlesThrough === undefined ? {} : { settlesThrough: settledNumber(value.settlesThrough, "Messages settled") }),
     };
   }
@@ -168,7 +175,7 @@ function parseWorkMessageSender(raw: unknown): WorkMessageSender {
   const value = record(raw, "Work message sender");
   exactKeys(value, ["relation", "id", "name"], "Work message sender");
   return {
-    relation: oneOf(value.relation, ["parent", "child"] as const, "Work message sender relation"),
+    relation: oneOf(value.relation, ["parent", "child", "peer"] as const, "Work message sender relation"),
     id: boundedString(value.id, 128, "Work message sender ID"),
     name: boundedString(value.name, MAX_DOCK_TOOL_NAME_CHARS, "Work message sender name"),
   };
@@ -252,20 +259,22 @@ export function parseDockToolsResult(raw: unknown): void {
     return;
   }
   if (value.type === "create") {
-    exactKeys(value, ["type", "instance", "defaultSaved"], "Dock create result");
+    exactKeys(value, ["type", "instance", "defaultSaved", "taskStatus", "error"], "Dock create result");
+    if (value.taskStatus !== undefined) oneOf(value.taskStatus, ["accepted", "failed"] as const, "Task status");
+    if (value.error !== undefined && typeof value.error !== "string") throw new Error("Task error must be text");
     if (value.defaultSaved !== undefined && typeof value.defaultSaved !== "boolean") throw new Error("Invalid defaultSaved");
     validateObservedStatus(value.instance);
     return;
   }
   if (value.type === "work_message") {
-    const to = oneOf(value.to, ["parent", "child"] as const, "Work message recipient");
+    const to = oneOf(value.to, ["parent", "child", "peer"] as const, "Work message recipient");
     if (to === "parent") {
       exactKeys(value, ["type", "to", "acceptedAt", "done"], "Work message result");
       if (value.done !== undefined && value.done !== true) throw new Error("Work message done flag is invalid");
     } else {
-      exactKeys(value, ["type", "to", "target", "acceptedAt", "number"], "Work message result");
+      exactKeys(value, ["type", "to", "target", "acceptedAt", ...(to === "child" ? ["number"] : [])], "Work message result");
       validateObservedStatus(value.target);
-      positiveInteger(value.number, "Work message number");
+      if (to === "child") nonNegativeInteger(value.number, "Work message number");
     }
     timestampString(value.acceptedAt, "Work message acceptance time");
     return;
@@ -275,15 +284,7 @@ export function parseDockToolsResult(raw: unknown): void {
     if (typeof value.notified !== "boolean") throw new Error("Unreported stop result is invalid");
     return;
   }
-  exactKeys(value, ["type", "target", "receipt", "error"], "Dock send result");
-  if (value.type !== "send") throw new Error("Dock tools result type is invalid");
-  validateObservedStatus(value.target);
-  if (value.error !== undefined && typeof value.error !== "string") throw new Error("Dock send error must be text");
-  const receipt = record(value.receipt, "Dock send receipt");
-  exactKeys(receipt, ["delivery", "queued", "acceptedAt"], "Dock send receipt");
-  oneOf(receipt.delivery, ["prompt", "steer", "followUp"], "Dock send delivery");
-  if (typeof receipt.queued !== "boolean") throw new Error("Dock send queued flag is invalid");
-  timestampString(receipt.acceptedAt, "Dock send acceptance time");
+  throw new Error("Dock tools result type is invalid");
 }
 
 function parseObservationResult(raw: unknown): void {

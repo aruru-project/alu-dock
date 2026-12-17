@@ -2,7 +2,6 @@ import { MAX_CHILD_MODELS, MAX_MODEL_ID_CHARS, MAX_MODEL_PROVIDER_CHARS, type Mo
 import type { ThinkingLevel } from "./agent-worker.js";
 import type { ModelSpeedSelection } from "./model-speed.js";
 import type { SettingDto } from "./config-projection.js";
-import type { CommandReceipt } from "./instance-dto.js";
 import type { DeliverableDto } from "./instance-deliverables.js";
 import type { MachineDto } from "./machine-dto.js";
 import type {
@@ -45,12 +44,12 @@ export function parseChildModelEntries(input: unknown): ModelRef[] {
   });
 }
 
-/** Identifies spawn's first prompt on the child's Machine, including when Main routes both steps. */
+/** The private delivery corresponding to this creation. Never grants a client prompt task status. */
 export function childTaskOperation(creationOperationId: string): string { return `task:${creationOperationId}`; }
 
 /** Who sent a Work message, as its recipient knows them. */
 export interface WorkMessageSender {
-  relation: "parent" | "child";
+  relation: "parent" | "child" | "peer";
   /** The sender's ID as the recipient's own Dock tools name it. */
   id: string;
   name: string;
@@ -71,17 +70,14 @@ export function shortenLastWords(text: string): string {
   return `${text.slice(0, end)}${LAST_WORDS_SHORTENED}`;
 }
 
-/**
- * What passes between a Work and its parent or child Works. The Host both run on writes it into the
- * recipient's conversation as a message from that Work, never as the user's (card #666).
- */
+/** A Host-attributed message between Works, never user input. */
 export type WorkMessage =
   /**
    * `done` marks a child Work's final result for the work it was handed. A parent's messages to one child
    * Work carry `number`, counted from 1 (its task counts as 0), so its final result can say which of them
-   * it answered: `settlesThrough`.
+   * it answered: `settlesThrough`. `task` marks the assignment sent at creation, `delivery` is a peer’s timing choice.
    */
-  | { type: "message"; from: WorkMessageSender; text: string; done?: true; number?: number; settlesThrough?: number }
+  | { type: "message"; from: WorkMessageSender; text: string; task?: true; delivery?: "followUp" | "steer" | "auto"; done?: true; number?: number; settlesThrough?: number }
   /** Dock's notice that a child Work stopped while it still owed this Work a result, for the messages handed to it through `settlesThrough`. */
   | { type: "child_stopped"; from: WorkMessageSender; reason: ChildStopReason; error?: string; lastWords?: string; settlesThrough?: number };
 
@@ -96,7 +92,7 @@ export type DockToolsRequest =
   | { type: "deliver"; path: string }
   | { type: "system"; cwd: string; machine?: string; id?: string; cursor?: SystemCatalogCursor; offset?: number; revision?: string }
   /** `assistant` is only accepted from older callers so they receive a clear refusal: Main already keeps one assistant. */
-  | { type: "create"; operationId: string; cwd: string; createDirectory?: boolean; name?: string; machine?: string; systemId?: string; saveDefault?: boolean; model?: ModelRef; assistant?: true }
+  | { type: "create"; operationId: string; cwd: string; task?: string; createDirectory?: boolean; name?: string; machine?: string; systemId?: string; saveDefault?: boolean; model?: ModelRef; assistant?: true }
   /**
    * A child Work omits target to message its parent, and `done` says whether this is its final result;
    * `readThrough` is the number of the parent's last message it had read, so a newer one is still owed.
@@ -162,15 +158,9 @@ export type DockToolsResult =
   | { type: "deliver"; deliverable: DeliverableDto }
   | { type: "system_catalog"; result: SystemCatalogResult }
   | { type: "system_content"; result: ResourceContentResult }
-  | { type: "create"; instance: ObservedInstanceStatus; defaultSaved?: boolean }
-  | {
-    type: "send";
-    target: ObservedInstanceStatus;
-    receipt: Pick<CommandReceipt, "delivery" | "queued" | "acceptedAt">;
-    /** Set by an older Main: the message was delivered, but its child Work's reply will not come back. */
-    error?: string;
-  }
-  /** A message between a Work and its parent or child Work, taken by the recipient's Worker. */
+  | { type: "create"; instance: ObservedInstanceStatus; defaultSaved?: boolean; taskStatus?: "accepted" | "failed"; error?: string }
+  /** The recipient's Worker has taken the message. It chooses when to read it; this is not a user Queue receipt. */
+  | { type: "work_message"; to: "peer"; target: ObservedInstanceStatus; acceptedAt: string }
   /** A child Work learns only that its message reached its parent, nothing of the parent's state. */
   | { type: "work_message"; to: "parent"; acceptedAt: string; done?: true }
   /** `number` is the message's number for this child Work; its final result says which numbers it answered. */
@@ -194,6 +184,15 @@ export interface LocalDockToolsHostPort extends DockToolsHostPort {
   noteSpawnedChild(sourceInstanceId: string, spawnOperationId: string, result: DockToolsResult): Promise<void>;
 }
 
+/** Main or the source Host has already identified both Works. Only peer messages and initial tasks use this route. */
+export interface WorkDelivery {
+  operationId: string;
+  instanceId: string;
+  message: Extract<WorkMessage, { type: "message" }>;
+}
+
+export type WorkDeliveryReceipt = Extract<DockToolsResult, { to: "peer" | "child" }>;
+
 export interface DockToolsMutationPort {
   /** This machine's list of models for child Works. */
   childModels(): Promise<ChildModelList>;
@@ -202,16 +201,7 @@ export interface DockToolsMutationPort {
   stop(instanceId: string, operationId: string): Promise<ObservedInstanceStatus>;
   create(input: DockCreateInput): Promise<DockToolsResult>;
   system(input: Extract<DockToolsRequest, { type: "system" }>): Promise<DockToolsResult>;
-  /** `auto` joins a busy target's current turn at its next step and starts an idle one. */
-  send(input: { operationId: string; instanceId: string; message: string; delivery: "followUp" | "steer" | "auto" }): Promise<{
-    target: ObservedInstanceStatus;
-    receipt: Pick<CommandReceipt, "delivery" | "queued" | "acceptedAt">;
-  }>;
-}
-
-export function dockMessageText(sourceDisplayName: string, message: string): string {
-  const safeName = sourceDisplayName.replace(/[\u0000-\u001f\u007f-\u009f]/gu, " ").replace(/\s+/gu, " ").trim() || "another Dock instance";
-  return `[Agent message from ${JSON.stringify(safeName)}]\n${message}`;
+  send(input: WorkDelivery): Promise<WorkDeliveryReceipt>;
 }
 
 /** Whether a Work's input is another Work's message that dockMessageText wrapped, not its user speaking. */
