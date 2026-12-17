@@ -14,7 +14,7 @@ import {
 import { homedir, hostname } from "node:os";
 import { join, resolve } from "node:path";
 
-import type { DockClient } from "../control/dock-client.js";
+import { ControlClientError, type DockClient } from "../control/dock-client.js";
 import type { AttachmentStorageSettings, AttachmentStorageState } from "../control/attachment-storage-state.js";
 import type {
   PairingProgress,
@@ -472,7 +472,7 @@ function showInstanceActions(
     displayName(instance),
     [
       humanInstanceStatus(instance.lifecycle, instance.execution),
-      ...(instance.executor.persistent ? [thinkingSummary(instance.executor), ...persistentTiming(instance.executor)] : []),
+      ...(instance.executor.persistent ? [thinkingSummary(instance.executor), ...persistentTiming(instance)] : []),
       terminalSafe(instance.cwd),
     ].join(" · "),
     entries,
@@ -489,11 +489,14 @@ async function chooseInstanceAction(
   while (selected === "persistent") {
     terminal.write("Updating Persistent…\n");
     try {
-      const result = await client.setPersistent(instance.id, !instance.executor.persistent?.enabled);
+      const result = await client.setPersistent(instance.id, !instance.executor.persistent?.enabled, undefined, instance.runtimeGeneration);
       instance = result.instance;
     } catch (error) {
       if (!terminal.inHub) return undefined;
-      await selectMenu(terminal, "Check Persistent", humanErrorText(error),
+      const notice = error instanceof ControlClientError && error.code === "stale_runtime_generation"
+        ? "The session changed. Open this Work in Continue again to change Persistent."
+        : humanErrorText(error);
+      await selectMenu(terminal, "Check Persistent", notice,
         [{ value: BACK, label: "Back to Hub", description: "Check this Work again in Continue" }], "Enter or Esc to return");
       return undefined;
     }

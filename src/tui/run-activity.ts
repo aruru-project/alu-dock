@@ -21,6 +21,7 @@ export interface RunActivityState {
 const READY: RunActivityState = { phase: "idle", label: "ready" };
 
 export function activityFromSnapshot(snapshot: InstanceSnapshot): RunActivityState {
+  if (snapshot.lifecycle === "stopping") return { phase: "aborting", label: "stopping" };
   if (snapshot.lifecycle === "stopped") return { phase: "disconnected", label: "stopped" };
   if (snapshot.lifecycle === "host_lost") return { phase: "disconnected", label: "agent lost" };
   if (snapshot.lifecycle === "runtime_error") return { phase: "error", label: "agent crashed" };
@@ -53,6 +54,9 @@ export function activityFromReplay(
 ): RunActivityState {
   let activity = activityFromSnapshot(snapshot);
   if (snapshot.lifecycle !== "active" || snapshot.execution !== "running") return activity;
+  // A sleeping Work still has the assistant's toolUse and sleep call in its active transcript.
+  // Those older frames describe how it got here, not a new request to the model.
+  if (snapshot.executor.persistent?.enabled && snapshot.executor.persistent.waitingUntil) return activity;
   for (const event of events) {
     if (event.runtimeGeneration !== snapshot.runtimeGeneration) continue;
     activity = reduceRunActivity(activity, event, snapshot);

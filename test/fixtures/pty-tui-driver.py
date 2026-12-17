@@ -775,6 +775,25 @@ def main() -> int:
                         break
             elif action == "history-flow":
                 pass  # Eager history already flowed into native terminal scrollback.
+            elif action == "work-message-refresh":
+                # Force a fresh redraw after reconnect so the test checks the visible
+                # transcript rather than matching text left in terminal scrollback.
+                def wait_report_frame(start, marker):
+                    until = time.monotonic() + 6
+                    while not output_ready(output, start, marker):
+                        if time.monotonic() >= until or read_available(fd, output, 0.05) < 0:
+                            raise TimeoutError("Work did not show " + marker.decode())
+                wait_report_frame(0, b"Live updates resumed")
+                start = len(output)
+                set_size(fd, 24, 46)
+                os.kill(pid, signal.SIGWINCH)
+                wait_report_frame(start, b"Review findings")
+                for key, marker in [(b"/work-messages\r", b"newest first"), (b"\r", b"Original text"),
+                                    (b"\x1b[F", b"Final conclusion"), (b"\x1b", b"newest first")]:
+                    start = len(output)
+                    os.write(fd, key)
+                    wait_report_frame(start, marker)
+                write_input(fd, output, b"\x1b", 0.12)
             elif action == "context-changes":
                 os.write(fd, b"/context-changes\r")
                 picker_deadline = time.monotonic() + 5

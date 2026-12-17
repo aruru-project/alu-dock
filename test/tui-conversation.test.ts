@@ -7,7 +7,7 @@ import { projectDisplayEditDiff } from "../src/core/edit-diff-projection.js";
 import type { DockEvent, HistoryEntryDto, InstanceSnapshot } from "../src/core/managed-instance.js";
 import { DockActivityLine, DockConversation, DockStatusLine, DockWorkMetadata } from "../src/tui/conversation.js";
 import { projectSnapshot } from "../src/tui/snapshot-projection.js";
-import { activityFromSnapshot, reduceRunActivity } from "../src/tui/run-activity.js";
+import { activityFromReplay, activityFromSnapshot, reduceRunActivity } from "../src/tui/run-activity.js";
 import { commandCatalog, formatWorkStatus, shellCommandInput, workHelpText } from "../src/tui/dock-tui.js";
 import { PendingQueueTray } from "../src/tui/pending-queue.js";
 
@@ -140,8 +140,8 @@ test("Work shows who sent a task or reply, even when the user sends the same tex
   assert.equal(screen.match(/Review this/gu)?.length, 2);
 
   const reply = event(3, "message.completed", {
-    role: "system", messageId: "reply", content: [{ type: "text", text: "Report" }],
-    workMessage: { kind: "result", from: { relation: "child", id: "reporter", name: "Editor" }, stillOwed: true },
+    role: "system", messageId: "reply", content: [{ type: "text", text: "Re" }, { type: "text", text: "port" }],
+    workMessage: { kind: "result", from: { relation: "child", id: "reporter", name: "Editor" }, stillOwed: true, preview: true },
   });
   const tray = new PendingQueueTray();
   tray.apply(event(2, "message.queued", {
@@ -151,7 +151,7 @@ test("Work shows who sent a task or reply, even when the user sends the same tex
   live.apply(reply);
   tray.apply(reply);
   assert.deepEqual(tray.render(60).map(line => line.trim()), ["↳ 1. steer next · Add tests"]);
-  assert.match(live.render(90).join("\n"), /Result from child Work “Editor” · newer message unanswered/u);
+  assert.match(live.render(90).join("\n"), /Result from child Work “Editor” · newer message unanswered[\s\S]*Report[\s\S]*\/work-messages/u);
 
   restored.applyHistory([
     historyRecord("legacy", "extension", content, { kind: "custom_message", customType: "dock-work-message" }),
@@ -172,12 +172,20 @@ test("Work shows Persistent instead of the saved thinking level while it takes p
     persistent: { enabled: true, overridesThinking: true, deadline: "2026-07-14T23:56:00.000Z", waitingUntil: "2026-07-14T23:40:00.000Z" },
   }));
   assert.match(metadata.render(43).join(""), /Persistent/u);
-  const waiting = activityFromSnapshot(current);
+  const waiting = activityFromReplay(current, [
+    event(1, "message.completed", { role: "assistant", messageId: "assistant", content: [], stopReason: "toolUse" }),
+    event(2, "tool.started", { toolCallId: "sleep", toolName: "sleep", args: {} }),
+  ]);
   assert.match(waiting.label, /waiting until 23:40:00 UTC/u);
   const status = formatWorkStatus(current);
   assert.match(status, /Persistent on · overrides thinking · regular: high/u);
   assert.match(status, /Waiting until 2026-07-14 23:40:00 UTC/u);
   assert.match(status, /budget until 2026-07-14 23:56:00 UTC/u);
+
+  // A stopped Work kept showing its previous wake time and budget in /status during review.
+  const stopped = { ...current, lifecycle: "stopped" as const, execution: "unavailable" as const };
+  assert.equal(activityFromSnapshot(stopped).label, "stopped");
+  assert.doesNotMatch(formatWorkStatus(stopped), /23:40|23:56/u);
 
   const awake = event(3, "persistent.changed", { persistent: { enabled: true, overridesThinking: false } });
   current = projectSnapshot(current, awake);

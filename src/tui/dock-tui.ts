@@ -70,6 +70,7 @@ import {
 } from "./settings-controls.js";
 import { editorTheme, paint } from "./theme.js";
 import { FixedActionDialog, WorkModalFrame } from "./work-modal.js";
+import { isWorkMessage, workMessageChoices } from "./work-messages.js";
 import localControlCommandNames from "../shared/local-control-command-names.json" with { type: "json" };
 
 const SUBMITTING_FEEDBACK_DELAY_MS = 200;
@@ -676,7 +677,11 @@ export async function runDockTui(
       return;
     }
     if (text === localCommands.context_changes) {
-      await showContextChanges();
+      await showRecordedText("context");
+      return;
+    }
+    if (command === localCommands.work_messages) {
+      await showRecordedText("messages");
       return;
     }
     if ([localCommands.install, localCommands.config, localCommands.login].some((name) => text === name || text.startsWith(`${name} `))) {
@@ -1129,6 +1134,7 @@ export async function runDockTui(
   }
 
   async function chooseSetting(requestedKey?: SettingDto["key"]): Promise<void> {
+    const generation = instance.runtimeGeneration;
     blockEditorSubmit();
     showStatus("loading settings");
     tui.requestRender();
@@ -1142,7 +1148,7 @@ export async function runDockTui(
       if (instance.executor.persistent) items.unshift(persistentSetting(instance.executor.persistent));
       const key = requestedKey ?? await showChoicePicker("Work settings", items);
       if (!key) { showStatus("settings unchanged"); return; }
-      if (key === "persistent") { await changePersistent(); return; }
+      if (key === "persistent") { await changePersistent(undefined, generation); return; }
       const setting = settings.find((candidate) => candidate.key === key);
       if (!setting || !settingVisible(setting)) {
         conversation.addNotice("No acceleration tier is listed for this model.", true);
@@ -1184,7 +1190,15 @@ export async function runDockTui(
     }
   }
 
-  async function changePersistent(value?: string): Promise<void> {
+  function stillInSession(generation: number, command: string): boolean {
+    if (generation === instance.runtimeGeneration) return true;
+    conversation.addNotice(`The session changed. Run ${command} again in the current session.`, true);
+    tui.requestRender();
+    return false;
+  }
+
+  async function changePersistent(value?: string, generation = instance.runtimeGeneration): Promise<void> {
+    if (!stillInSession(generation, localCommands.settings)) return;
     const current = instance.executor.persistent;
     if (!current) {
       conversation.addNotice("Persistent isn't available here. Use /model to look for a supported model.", true);
@@ -1195,7 +1209,7 @@ export async function runDockTui(
     try {
       const selected = value ?? await showFixedActions(
         "Persistent",
-        [thinkingSummary(instance.executor), ...persistentTiming(instance.executor)],
+        [thinkingSummary(instance.executor), ...persistentTiming(instance)],
         [
           { value: "on", label: "On", description: current.overridesThinking ? "Takes priority over regular thinking" : "Keeps your thinking level" },
           { value: "off", label: "Off" },
@@ -1207,10 +1221,10 @@ export async function runDockTui(
         conversation.addNotice("Use /settings persistent on or /settings persistent off.", true);
         return;
       }
-      if (!requireCoherentControl()) return;
+      if (!requireCoherentControl() || !stillInSession(generation, localCommands.settings)) return;
       showStatus(`turning Persistent ${selected}`);
-      await client.setPersistent(instance.id, selected === "on");
-      showStatus(`Persistent set to ${selected}`);
+      await client.setPersistent(instance.id, selected === "on", undefined, generation);
+      if (instance.runtimeGeneration === generation) showStatus(`Persistent set to ${selected}`);
     } catch (error) {
       showError(error);
     } finally {
@@ -1787,36 +1801,46 @@ export async function runDockTui(
     finally { restoreEditorSubmit(); tui.setFocus(editor); tui.requestRender(); }
   }
 
-  /** System prompt and model-context changes are recorded outside the chat; read one in full. */
-  async function showContextChanges(): Promise<void> {
+  /** Browse recorded items by their history identity, never by matching a live message's text. */
+  async function showRecordedText(kind: "context" | "messages"): Promise<void> {
+    const generation = instance.runtimeGeneration;
+    const messages = kind === "messages";
+    const subject = messages ? "Work message" : "context change";
+    const command = messages ? localCommands.work_messages : localCommands.context_changes;
     blockEditorSubmit();
-    showStatus("reading context changes");
+    showStatus(`reading ${subject}s`);
     tui.requestRender();
     try {
       // One read view for the whole scan and the records opened from it.
       const view: ConversationReadContext = {};
-      const changes: ConversationHistoryEntryDto[] = [];
+      const matches: ConversationHistoryEntryDto[] = [];
       // Only what names an edited record is kept for the whole conversation, not its text.
       const records = new Map<string, HistoryEntryDto>();
       let cursor: string | undefined;
       let read = 0;
       do {
         const page = await client.conversationHistory(instance.id, cursor, MAX_CONVERSATION_HISTORY_ITEMS, view);
+        if (!stillInSession(generation, command)) return;
         for (const item of [...page.entries].reverse()) {
-          records.set(item.entry.entryId, { ...item.entry, content: [] });
-          if (item.entry.systemPrompt !== undefined || item.entry.contextEdit === "replace") changes.push(item);
+          if (messages) {
+            if (isWorkMessage(item.entry)) matches.push(item);
+          } else {
+            records.set(item.entry.entryId, { ...item.entry, content: [] });
+            if (item.entry.systemPrompt !== undefined || item.entry.contextEdit === "replace") matches.push(item);
+          }
         }
         read += page.entries.length;
         cursor = page.hasEarlier ? page.nextCursor : undefined;
-        if (cursor !== undefined) { showStatus(`reading context changes · ${read.toLocaleString()} records read`); tui.requestRender(); }
+        if (cursor !== undefined) showStatus(`reading ${subject}s · ${read.toLocaleString()} records read`);
       } while (cursor !== undefined);
-      if (changes.length === 0) {
-        conversation.addNotice("This conversation has no system prompt or model context changes yet.");
-        showStatus("no context changes");
+      if (matches.length === 0) {
+        showStatus(messages
+          ? "No Work messages are saved in this conversation yet. If one just arrived, try /work-messages again shortly."
+          : "This conversation has no system prompt or model context changes yet.");
         return;
       }
-      showStatus(`${changes.length} context ${changes.length === 1 ? "change" : "changes"}`);
-      const items = changes.map((item, index) => ({
+      showStatus(`${matches.length} ${subject}${matches.length === 1 ? "" : "s"}`);
+      const items = messages ? workMessageChoices(matches) : matches.map((item, index) => ({
         value: String(index),
         label: item.entry.systemPrompt
           ? systemPromptChangeText(item.entry.systemPrompt)
@@ -1825,15 +1849,19 @@ export async function runDockTui(
       }));
       let selected: string | undefined;
       while (true) {
-        selected = await showChoicePicker("Context changes · newest first", items, selected);
-        const change = selected === undefined ? undefined : changes[Number(selected)];
-        if (!change) break;
+        if (!stillInSession(generation, command)) return;
+        selected = await showChoicePicker(messages ? "Work messages · newest first" : "Context changes · newest first", items, selected);
+        if (selected === undefined || !stillInSession(generation, command)) break;
+        const index = Number(selected);
+        const item = matches[index]!;
+        const title = messages ? items[index]!.label
+          : item.entry.systemPrompt ? "System prompt change" : "Model context replacement";
         const reader = new DocumentReader(
-          change.entry.systemPrompt ? "System prompt change" : "Model context replacement",
+          title,
           true,
           () => Math.max(4, Math.floor(terminal.rows * 0.9) - 2),
           () => tui.requestRender(),
-          { origin: "as recorded in this conversation", failure: "Couldn't read this change. The conversation may have moved on; run /context-changes again." },
+          { origin: "as recorded in this conversation", failure: `Couldn't read this ${subject}. The conversation may have moved on; run ${command} again.` },
         );
         let close!: () => void;
         const closed = new Promise<void>((resolve) => { close = resolve; });
@@ -1841,7 +1869,7 @@ export async function runDockTui(
         const frame = new WorkModalFrame(reader);
         const overlay = tui.showOverlay(frame, { width: "96%", maxHeight: "94%", anchor: "center", margin: 0 });
         tui.setFocus(frame);
-        void reader.load((signal) => readRecordText(change, view, signal));
+        void reader.load((signal) => readRecordText(item, view, signal));
         try { await closed; }
         finally { reader.dispose(); overlay.hide(); }
       }
@@ -1868,6 +1896,7 @@ export async function runDockTui(
         cursor = page.complete ? undefined : page.nextCursor;
       } while (cursor !== undefined);
     }
+    if (isWorkMessage(item.entry)) return { text: blocks.join("") };
     const change = item.entry.systemPrompt;
     if (change === undefined) return { text: blocks.filter((block) => block.length > 0).join("\n\n") };
     const texts = blocks.flatMap((block, index) => block.length > 0 ? [`${systemPromptBlockLabel(change.blocks[index])}\n${"─".repeat(24)}\n${block}`] : []);
@@ -2414,8 +2443,15 @@ export async function runDockTui(
         if (rebuiltHistory === undefined) {
           for (const event of next.initial.page.events) onEvent(event, true);
         } else {
+          // The fresh read replaces the entire transcript, including live entries
+          // and any pending branch read from the interrupted stream.
+          replacementHistoryGeneration = undefined;
+          replacementBufferedEvents = [];
+          navigationHistoryToken = undefined;
+          navigationBufferedEvents = [];
           instance = next.initial.instance;
-          pendingQueue.reset(next.initial.pendingMessages);
+          restoreTerminalTitle();
+          conversation.reset();
           conversation.applyHistory(rebuiltHistory, false);
           conversation.applyBootstrapReplay(next.initial.page.events);
           conversation.setToolsExpanded(instance.toolsExpanded);
@@ -2548,7 +2584,7 @@ export function formatWorkStatus(snapshot: InstanceSnapshot): string {
     `Session: ${terminalSafe(snapshot.name || "(unnamed)")}${snapshot.key === undefined ? "" : ` [${terminalSafe(snapshot.key)}]`}`,
     `Work cwd: ${terminalSafe(snapshot.cwd)}${snapshot.gitBranch === undefined ? "" : ` (${terminalSafe(snapshot.gitBranch)})`}`,
     `Model: ${model} · ${thinkingSummary(snapshot.executor)}`,
-    ...persistentTiming(snapshot.executor),
+    ...persistentTiming(snapshot),
     `Saved session: ${snapshot.executor.sessionFile === undefined ? "available after the first message" : "available"}`,
   ].join("\n");
 }
@@ -2638,6 +2674,7 @@ export function workHelpText(hasPersistentCommand = false): string {
     "  /resources                inspect loaded Pi files and warnings",
     "  /context-changes          read system prompt and model context changes",
     "WORK",
+    "  /work-messages            read incoming Work messages in full",
     "  /speed [TIER [all]]       standard / fast / ultrafast; all: children",
     "  /speed inherit           follow parent, otherwise standard",
     "  /steer MESSAGE            redirect the current response",
@@ -2683,6 +2720,7 @@ export function commandCatalog(commands: CommandDto[]): Array<{ name: string; de
     { name: localControlCommandNames.compact, description: "shorten conversation context", argumentHint: "INSTRUCTIONS" },
     { name: localControlCommandNames.config, description: "show the separate Pi CLI command" },
     { name: localControlCommandNames.context_changes, description: "read system prompt and model context changes" },
+    { name: localControlCommandNames.work_messages, description: "read incoming Work messages in full" },
     { name: localControlCommandNames.detach, description: "leave Work while the work keeps running" },
     { name: localControlCommandNames.follow, description: "send a message after the current response", argumentHint: "MESSAGE" },
     { name: localControlCommandNames.fork, description: "choose an earlier prompt and return it to the editor" },

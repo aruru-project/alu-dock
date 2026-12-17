@@ -26,6 +26,7 @@ import { knownCompactionFeedback } from "./compaction-feedback.js";
 import { thinkingSummary } from "./persistent.js";
 import type { RunActivityState } from "./run-activity.js";
 import { markdownTheme, paint } from "./theme.js";
+import { isWorkMessage, workMessageTitle } from "./work-messages.js";
 
 type EntryKind = "user" | "work" | "assistant" | "thinking" | "tool" | "system" | "status" | "warning" | "error";
 type ToolState = "running" | "done" | "failed";
@@ -678,7 +679,7 @@ export class DockConversation implements Component {
         if (metadataText) addProjected(source, "system", metadataText);
         continue;
       }
-      if (source.kind === "custom_message" && source.customType === "dock-work-message") {
+      if (isWorkMessage(source)) {
         // Older sessions have only the type and the original text. Never infer a sender from that text.
         addProjected(source, "work", text ?? "").workMessage = source.workMessage;
       } else if (source.kind === "message" && source.source === "user") {
@@ -952,17 +953,16 @@ export class DockStatusLine implements Component {
 }
 
 function renderWorkMessage({ workMessage, text }: ConversationEntry, width: number): string[] {
-  const kind = { task: "Task", message: "Message", progress: "Progress", result: "Result", stopped: "Stop notice" };
-  const source = workMessage
-    ? `${kind[workMessage.kind]} from ${workMessage.from.relation} Work “${safeTerminalLine(workMessage.from.name)}”`
-    : "Work message";
-  const title = `Agent · ${source}${workMessage?.stillOwed ? " · newer message unanswered" : ""}`;
+  const title = `Agent · ${safeTerminalLine(workMessageTitle(workMessage))}`;
   const accent = workMessage?.kind === "stopped" ? paint.warning : paint.accent;
   const bodyWidth = Math.max(1, width - 4);
   const lines = [
     ...wrapPlainText(title, bodyWidth).map(line => accent(paint.bold(line))),
     ...text.split("\n").flatMap(line => wrapTextWithAnsi(expandHorizontalTabs(line || " "), bodyWidth)),
   ];
+  if (workMessage?.preview) {
+    lines.push(...wrapPlainText("Preview · /work-messages opens the full message", bodyWidth).map(paint.muted));
+  }
   return lines.map((line, index) => truncateToWidth(` ${accent(index ? "│" : "◆")} ${line}`, width));
 }
 

@@ -12,8 +12,8 @@ export function thinkingSummary({ persistent, thinkingLevel = "off" }: Pick<Exec
   return `${mode}thinking ${thinkingLevel}`;
 }
 
-export function persistentTiming({ persistent }: Executor): string[] {
-  if (!persistent?.enabled) return [];
+export function persistentTiming({ lifecycle, executor: { persistent } }: InstanceSnapshot): string[] {
+  if (lifecycle !== "active" || !persistent?.enabled) return [];
   const utc = (time: string) => time.replace("T", " ").replace(/(?:\.\d+)?Z$/u, " UTC");
   return [
     ...(persistent.waitingUntil ? [`Waiting until ${utc(persistent.waitingUntil)} · messages can wake this Work sooner`] : []),

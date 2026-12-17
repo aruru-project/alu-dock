@@ -21,6 +21,7 @@
   "clone": "clone",
   "config": "config",
   "context_changes": "context-changes",
+  "work_messages": "work-messages",
   "detach": "detach",
   "exit": "exit",
   "follow": "follow",
