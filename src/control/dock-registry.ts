@@ -176,6 +176,8 @@ export class CatalogOperationRecordedError extends Error {
   }
 }
 
+type ChildStartPhase = { publishing: boolean };
+
 function newestInstanceFirst(left: InstanceSnapshot, right: InstanceSnapshot): number {
   return right.createdAt.localeCompare(left.createdAt) || right.id.localeCompare(left.id);
 }
@@ -187,8 +189,9 @@ export class DockRegistry implements LocalDockToolsHostPort {
   private readonly instances = new Map<string, ManagedInstance>();
   /** Per parent runtime: a parent continued after a crash retires its own new children. */
   private readonly childRetirements = new WeakMap<ManagedInstance, Promise<void>>();
-  /** Children whose Worker is still starting, per parent runtime. */
-  private readonly childStarts = new WeakMap<ManagedInstance, Set<Promise<unknown>>>();
+  /** Starts per parent runtime. Stop waits for all; a new Main waits only for publication
+   * because an earlier Worker startup may itself be waiting for the Main connection. */
+  private readonly childStarts = new WeakMap<ManagedInstance, Map<Promise<ManagedInstance>, ChildStartPhase>>();
   /** Active child Works' roles and ceilings, as saved at creation. */
   private readonly childGrants = new WeakMap<ManagedInstance, DockChildStart>();
   /**
@@ -198,6 +201,8 @@ export class DockRegistry implements LocalDockToolsHostPort {
   private readonly departed = new WeakSet<ManagedInstance>();
   /** On a SubHost: child Works Main started here for its resident assistant (card #676). */
   private readonly mainParented = new WeakSet<ManagedInstance>();
+  /** A new Main has interrupted this branch, even while its Workers still report active during disposal. */
+  private readonly interruptingForMain = new Set<string>();
   /** On a SubHost: the speed the resident assistant passes to her child Works here, when not standard. */
   private readonly mainParentSpeeds = new Map<string, ModelSpeedTier>();
   private readonly mainParent: MainParentPort | undefined;
@@ -388,15 +393,16 @@ export class DockRegistry implements LocalDockToolsHostPort {
       && !this.catalog.current().instances.some((record) => record.id === input.child!.parentId)) return this.startForMainParent(input, key);
     const parent = input.child === undefined ? undefined : this.get(input.child.parentId);
     const parentActive = () => parent === undefined || (this.instances.get(parent.id) === parent
-      && this.mayStartChildren(parent) && parent.lifecycle === "active");
+      && this.mayStartChildren(parent) && parent.lifecycle === "active" && !this.interruptingForMain.has(parent.id));
     if (!parentActive()) throw new Error("A child Work needs an active Work on this machine that may start child Works as its parent.");
     if (parent === undefined) return this.startNew(input, key, undefined, parentActive);
     const child = this.childStart(parent, input.child!);
     // A parent that starts stopping from here on waits for this child, which then stops itself.
-    const starting = this.childStarts.get(parent) ?? new Set<Promise<unknown>>();
+    const starting = this.childStarts.get(parent) ?? new Map<Promise<ManagedInstance>, ChildStartPhase>();
     this.childStarts.set(parent, starting);
-    const creation = this.startNew(input, key, parent, parentActive, { child });
-    starting.add(creation);
+    const start = { publishing: false };
+    const creation = this.startNew(input, key, parent, parentActive, { child, start });
+    starting.set(creation, start);
     try {
       return await creation;
     } finally {
@@ -439,7 +445,9 @@ export class DockRegistry implements LocalDockToolsHostPort {
     key: string | undefined,
     parent: ManagedInstance | undefined,
     parentActive: () => boolean,
-    { assistant = false, child, mainParented = false, adoptedFile }: { assistant?: boolean; child?: DockChildStart; mainParented?: boolean; adoptedFile?: string } = {},
+    { assistant = false, child, mainParented = false, adoptedFile, start }: {
+      assistant?: boolean; child?: DockChildStart; mainParented?: boolean; adoptedFile?: string; start?: ChildStartPhase;
+    } = {},
   ): Promise<ManagedInstance> {
     const created = input.createDirectory === true && await createMissingWorkingDirectory(input.cwd);
     // Her own workspace loads no project resources, so opening her does not grant project trust. A directory
@@ -473,6 +481,14 @@ export class DockRegistry implements LocalDockToolsHostPort {
       await instance.disposeUnpublished().catch(() => {});
       throw new Error("Instance factory returned an identity outside the registry Host domain");
     }
+    // An unpublished helper has no assignment to recover. Do not expose it even briefly if
+    // its lead was interrupted while this Worker was starting. The post-commit check below
+    // covers a restart that arrives during the catalog write itself.
+    if (parent && this.mainParented.has(parent) && !parentActive()) {
+      await instance.disposeUnpublished();
+      throw new Error("The parent Work was interrupted before its child could start. Send the parent a message to continue.");
+    }
+    if (start) start.publishing = true;
     this.bindInstanceCatalog(instance);
     try {
       const record = instance.catalogRecord();
@@ -665,7 +681,8 @@ export class DockRegistry implements LocalDockToolsHostPort {
   async reopen(input: ReopenRegistryInstanceInput): Promise<{ instance: ManagedInstance; previousLifecycle: "host_lost" | "runtime_error" }> {
     this.assertCatalogReady();
     this.catalog.assertWritable();
-    if (this.catalogMaintenancePending || this.reopenInFlight.has(input.instanceId) || this.stoppingInterrupted.has(input.instanceId)) throw new InstanceBusyError(input.instanceId, "reopen");
+    if (this.catalogMaintenancePending || this.reopenInFlight.has(input.instanceId) || this.stoppingInterrupted.has(input.instanceId)
+      || this.interruptingForMain.has(input.instanceId)) throw new InstanceBusyError(input.instanceId, "reopen");
     return this.trackReopen(input.instanceId, () => this.performReopen(input));
   }
 
@@ -694,7 +711,7 @@ export class DockRegistry implements LocalDockToolsHostPort {
       if (!savedFile || (input.sessionFile !== undefined && resolve(input.sessionFile) !== savedFile)) {
         throw new InstanceNotReopenableError(record.id, "无法沿原来的会话和工具权限继续这个子 Work。请查看它的状态，或由父 Work 重新分派任务。");
       }
-      if (record.childGrant?.mainParent ? !this.mainParent : parent?.lifecycle !== "active") {
+      if (record.childGrant?.mainParent ? !this.mainParent : parent?.lifecycle !== "active" || this.interruptingForMain.has(parent.id)) {
         throw new InstanceNotReopenableError(record.id, "父 Work 尚未打开。请先继续原来的父 Work，再继续这个子 Work。");
       }
     }
@@ -1011,7 +1028,7 @@ export class DockRegistry implements LocalDockToolsHostPort {
     return this.messageOperations.run(key, "dock.work_message", input, () => {
       this.assertCatalogReady();
       const target = this.instances.get(instanceId);
-      if (!target) throw new Error("That Work is not running. Check dock_list before sending another message.");
+      if (!target || this.interruptingForMain.has(instanceId)) throw new Error("That Work is not running. Check dock_list before sending another message.");
       if (message.task && target.creationOperationId !== operationId) throw new Error("That Work was created by another request. Use dock_list to check the target.");
       if (message.from.relation === "peer") return this.workMessages.toPeer(target, message);
       if (message.from.relation !== "parent" || !message.task) throw new Error("Only the Work that created this child can assign its task. Check dock_list.");
@@ -1129,14 +1146,22 @@ export class DockRegistry implements LocalDockToolsHostPort {
   async mainRestarted(): Promise<void> {
     const records = this.catalog.current().instances;
     const branch = catalogBranches(records.filter(record => record.childGrant?.mainParent), records);
+    // Close the whole branch before yielding. A helper already writing its catalog record
+    // may be missing from this snapshot; let it finish cleanup alongside the lead.
+    for (const { id } of branch) this.interruptingForMain.add(id);
     await Promise.all(branch.map(async ({ id }) => {
-      await this.reopenInFlight.get(id)?.catch(() => {});
-      const work = this.instances.get(id);
-      if (!work || work.lifecycle !== "active") return;
-      await work.shutdownForHostDrain("host_crash");
-      if (this.instances.get(id) !== work) return;
-      this.instances.delete(id);
-      this.detachObservation(id);
+      try {
+        await this.reopenInFlight.get(id)?.catch(() => {});
+        const work = this.instances.get(id);
+        if (!work || work.lifecycle !== "active") return;
+        const publishing = [...(this.childStarts.get(work) ?? [])].flatMap(([creation, start]) => start.publishing ? [creation] : []);
+        await Promise.all([work.shutdownForHostDrain("host_crash"), Promise.allSettled(publishing)]);
+        if (this.instances.get(id) !== work) return;
+        this.instances.delete(id);
+        this.detachObservation(id);
+      } finally {
+        this.interruptingForMain.delete(id);
+      }
     }));
   }
 
@@ -1189,7 +1214,9 @@ export class DockRegistry implements LocalDockToolsHostPort {
 
   private assertDockToolsSource(sourceInstanceId: string): void {
     if (!this.dockToolsEnabled(sourceInstanceId)) throw new Error("Dock tools are off for this instance. Use /dock-tools on first.");
-    if (this.getSnapshot(sourceInstanceId).lifecycle !== "active") throw new Error("Dock tools require an active source instance");
+    if (this.interruptingForMain.has(sourceInstanceId) || this.getSnapshot(sourceInstanceId).lifecycle !== "active") {
+      throw new Error("Dock tools require an active source instance");
+    }
   }
 
   private trackInstanceForObservation(instance: ManagedInstance): void {
@@ -1326,7 +1353,7 @@ export class DockRegistry implements LocalDockToolsHostPort {
     }
     // A child still starting stops itself once it sees this parent gone; wait for that too,
     // so no child process outlives its parent's Stop.
-    const starting = [...(this.childStarts.get(parent) ?? [])];
+    const starting = [...(this.childStarts.get(parent)?.keys() ?? [])];
     // Main's resident assistant may have child Works on other Machines too (card #676).
     const elsewhere = this.remoteChildren?.retire(parent.id) ?? Promise.resolve();
     const stops = Array.from(children, (id) => this.stop(id, randomUUID()));
