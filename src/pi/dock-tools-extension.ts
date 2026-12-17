@@ -1,4 +1,5 @@
 import type { WorkResultDelivery } from "../core/instance-dto.js";
+import { workResultMarker } from "../core/work-message.js";
 import type { WorkRecovery, WorkProgress } from "../core/work-progress.js";
 import type { WorkMessageReceipts } from "./work-message-receipts.js";
 import { randomUUID } from "node:crypto";
@@ -370,8 +371,7 @@ export class DockToolsBridge {
     const original = details && typeof details === "object" && !Array.isArray(details) ? details : { value: details };
     // The receipt belongs to Dock. Keep it ahead of potentially large script details.
     const { workResultDelivered: _delivered, workResultUnconfirmed: _unconfirmed, ...rest } = original as Record<string, unknown>;
-    const marker = delivery === "delivered" ? "workResultDelivered" : "workResultUnconfirmed";
-    return { details: { [marker]: true, ...rest } };
+    return { details: { [workResultMarker(delivery)]: true, ...rest } };
   }
 
   /** An idle Work takes waiting messages now; a busy one takes them before its next request. */

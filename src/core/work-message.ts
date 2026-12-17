@@ -2,6 +2,11 @@ import type { WorkMessageSender } from "./dock-tools.js";
 import { MAX_INSTANCE_DISPLAY_NAME_CHARS } from "./instance-display-name.js";
 import { MAX_INSTANCE_ID_CHARS, type WorkMessageInfo, type WorkResultDelivery } from "./instance-dto.js";
 
+/** The final delivery is independent of the outer tool's output and exit status. */
+export function workResultMarker(delivery: WorkResultDelivery) {
+  return delivery === "delivered" ? "workResultDelivered" : "workResultUnconfirmed";
+}
+
 /** Nested reports survive even if the calling script subsequently fails. */
 export function workResultFromDetails(details: unknown, isError: boolean): WorkResultDelivery | undefined {
   if (!details || typeof details !== "object") return undefined;

@@ -1,4 +1,5 @@
 import type { ContentBlockDto, HistoryEntryDto } from "./instance-dto.js";
+import { workResultFromDetails, workResultMarker } from "./work-message.js";
 
 /** Pagination needs immutable tool identities, not cached message bodies. */
 type SemanticHistoryEntry = Pick<HistoryEntryDto, "source"> & {
@@ -132,11 +133,15 @@ export function slimSemanticHistoryEntry(entry: HistoryEntryDto): HistoryEntryDt
     const identity = slimSemanticHistoryBlock(block);
     return identity === undefined ? [] : [identity];
   });
-  const { metadata: _metadata, ...slimmed } = entry;
+  const { metadata, ...slimmed } = entry;
+  // Content continuation restores tool output, not details. Keep the final
+  // receipt so reopening a large batch doesn't turn it into an unfinished turn.
+  const delivery = entry.source === "tool" ? workResultFromDetails(metadata, entry.isError === true) : undefined;
   return {
     ...slimmed,
+    ...(delivery ? { metadata: { [workResultMarker(delivery)]: true } } : {}),
     ...(entry.workMessage ? { workMessage: { ...entry.workMessage, preview: true as const } } : {}),
     content,
-    ...(entry.metadata === undefined ? {} : { metadataOmittedFields: [...new Set([...(entry.metadataOmittedFields ?? []), "/"])] }),
+    ...(metadata === undefined ? {} : { metadataOmittedFields: ["/"] }),
   };
 }
