@@ -716,6 +716,12 @@ export class ManagedInstance {
   /** A first delivery can create the file before there is a reply, or any model at all.
    * Its acknowledgement includes the catalog write needed to recover that file after a crash. */
   async deliverWorkMessage(message: WorkMessage): Promise<void> {
+    // A new file does not inherit messages, but dock_wait belongs to the Work.
+    // Only a permanent Stop/Forget retires a child even if the switch is cancelled.
+    if (this.replacementIntent && this.replacementIntent.kind !== "reload"
+      && message.type === "child_stopped" && message.reason === "stopped") {
+      return this.childReceiptsChecked(message.from.id, "retired");
+    }
     const first = !this.durableSessionFileValue;
     await this.session.control({ type: "work_message", message });
     if (first && this.runtimeDurableSessionFile()) {

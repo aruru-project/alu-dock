@@ -11,6 +11,7 @@ import {
   AgentQueueRejectedBeforeEffectError,
   AgentSettingsWriteError,
   AgentUnknownToolError,
+  survivesSessionReplacement,
 } from "../core/agent-worker.js";
 import type { RecoveredChildReceipt } from "../core/work-progress.js";
 import { MAX_PUBLISHED_FILE_REF_CHARS, PublishedFileUnavailableError } from "../core/published-file.js";
@@ -124,6 +125,13 @@ export type WorkerEnvelope =
   | { kind: "event"; event: Record<string, unknown>; state: AgentWorkerState }
   | ({ kind: "preflight"; callId: string } & AgentCommandPreflightResult)
   | { kind: "fatal"; error: WorkerErrorDto };
+
+/** The Host and Worker can see a session replacement at different times. These
+ * calls belong to the Work itself; neither carries input into the new conversation. */
+export function isWorkScopedCall(envelope: WorkerEnvelope): boolean {
+  if (envelope.kind === "agent_request") return survivesSessionReplacement(envelope.request);
+  return envelope.kind === "agent_control" && envelope.control.type === "child_receipts_checked" && envelope.control.retired === true;
+}
 
 export type IpcSend = (message: WorkerFrame, callback: (error: Error | null) => void) => boolean;
 

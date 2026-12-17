@@ -8,12 +8,12 @@ import type { AgentCleanupResult, AgentCommandPreflightResult, AgentEvent, Agent
 import type { WorkerIncidentRecorder } from "../core/worker-incident.js";
 import { parseAssistantRequest, type AssistantHostPort } from "../core/assistant.js";
 import { answerModelQuestion, type ModelHostPort } from "../model-service/service-process.js";
-import { AgentMutationEffectUnknownError, AgentQueryTimeoutError, AgentStartupTimeoutError, AgentUnavailableBeforeEffectError, survivesSessionReplacement } from "../core/agent-worker.js";
+import { AgentMutationEffectUnknownError, AgentQueryTimeoutError, AgentStartupTimeoutError, AgentUnavailableBeforeEffectError } from "../core/agent-worker.js";
 import { piWorkerLaunch, type PiWorkerInitOptions } from "../pi/pi-worker-launch.js";
 import { WorkerProcess, type WorkerProcessTimeouts } from "./worker-process.js";
 import { captureWorkspaceShellEnvironment } from "../platform/workspace-shell-environment.js";
 import {
-  ORDINARY_REVERSE_WORKER_CAPABILITIES, OrderedWorkerSender, WorkerFrameReceiver, decodeWorkerError, encodeWorkerError, validateAgentWorkerResult,
+  ORDINARY_REVERSE_WORKER_CAPABILITIES, OrderedWorkerSender, WorkerFrameReceiver, decodeWorkerError, encodeWorkerError, isWorkScopedCall, validateAgentWorkerResult,
   type DockCapability, type ReverseWorkerCapability, type UiCapability, type WorkerEnvelope, type WorkerIdentity,
 } from "./worker-protocol.js";
 
@@ -204,7 +204,7 @@ export class AgentWorkerConnection implements AgentWorkerConnectionPort {
         }
       }, timeoutMs);
       this.pending.set(callId, { label, resolve, reject, timer, preflight, accepted: false, generation: this.expectedGeneration,
-        survivesSessionReplacement: envelope.kind === "agent_request" && survivesSessionReplacement(envelope.request) });
+        survivesSessionReplacement: isWorkScopedCall(envelope) });
       void this.sender.sendEnvelope({ ...envelope, callId } as WorkerEnvelope).catch((error) => {
         // A genuine send failure is still a transport failure, even if this query already timed out.
         if (query || this.pending.has(callId)) this.failTransport(error);

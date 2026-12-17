@@ -1,9 +1,10 @@
 import assert from "node:assert/strict";
-import { readFile, writeFile } from "node:fs/promises";
+import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { writeFileSync } from "node:fs";
 import { join } from "node:path";
 import test from "node:test";
 
+import { DockClient } from "../src/control/dock-client.js";
 import type { DockToolsRequest } from "../src/core/dock-tools.js";
 import { waitFor, type PlanGoalProvider } from "./support/plan-goal-provider.js";
 import { exited, startNativeTeam, trustOnce } from "./support/native-team.js";
@@ -538,6 +539,49 @@ test("a top-level Work's child Works end with it and do not come back after a Ho
   assert.deepEqual((await client.list()).map((work) => `${work.displayName}:${work.lifecycle}`), ["Other:host_lost"]);
   assert.ok((await readFile(restartedSession, "utf8")).includes("RESTARTED_HISTORY"));
 });
+
+test("a child stopped while its parent opens a new conversation leaves neither a notice nor an outstanding wait", { timeout: 45_000 }, async context => {
+  const team = await startNativeTeam(context, ["coordinator", "reviewer"], { prefix: "alu-wait-replace-" });
+  const { coordinator, reviewer } = team.providers;
+  const extensions = join(team.agentDir, "extensions");
+  await mkdir(extensions);
+  await writeFile(join(extensions, "ask-before-switch.ts"), `
+export default function(pi) {
+  pi.on("session_before_switch", async (_, ctx) => ({ cancel: !await ctx.ui.confirm("New conversation?", "Continue") }));
+}
+`);
+  const client = await team.startHost();
+  const other = new DockClient({ socketPath: join(team.root, "dock.sock") });
+  context.after(() => other.closeActiveConnections());
+  const parent = await trustOnce(trust => client.create(team.cwd, "Coordinator", "parent", trust));
+  await client.prompt(parent.id, "Arrange a review.");
+  (await coordinator.request(0)).tools({ id: "start", name: "dock_spawn", arguments: {
+    name: "Reviewer", task: "Review.", model: { provider: "reviewer", id: "fixture" },
+  } });
+  await reviewer.request(0);
+  (await coordinator.request(1)).text("Waiting.");
+  await waitFor(async () => (await client.status(parent.id)).execution === "idle", "Parent did not settle");
+  const child = (await client.list()).find(work => work.parentId === parent.id)!;
+
+  const opening = client.newSession(parent.id);
+  await waitFor(async () => (await client.status(parent.id)).activeInteraction?.method === "confirm", "Switch hook did not start");
+  const confirmation = (await client.status(parent.id)).activeInteraction!;
+  try { await other.stop(child.id); }
+  finally { await client.respondInteraction(parent.id, undefined, confirmation.id, { method: "confirm", confirmed: true }); }
+  assert.equal((await opening).cancelled, false);
+  assert.equal(coordinator.requests.length, 2, "The stop must not prompt the new conversation");
+  assert.ok(!(await client.history(parent.id)).entries.some(entry => entry.workMessage));
+
+  await client.prompt(parent.id, "Check for outstanding work.");
+  const check = await coordinator.request(2);
+  assert.match(JSON.stringify(check.body.messages?.at(-1)), /Check for outstanding work/u);
+  assert.doesNotMatch(JSON.stringify(check.body.messages), /Arrange a review|Reviewer/u);
+  check.tools({ id: "check", name: "dock_wait", arguments: { timeoutSeconds: 1 } });
+  const cleared = await coordinator.request(3);
+  assert.match(String(cleared.body.messages?.at(-1)?.content), /No child Work owes/u);
+  cleared.text("Nothing pending.");
+});
+
 // Real-model trial review 2026-11-03: in a Dock Goal, ending the turn to wait for a child Work
 // started the next round at once; three rounds were spent before the child Work said anything.
 test("a coordinator in a Goal hands a child Work its conversation, waits for it in the same round, and the user can still reach it", { timeout: 60_000 }, async (context) => {

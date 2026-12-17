@@ -337,7 +337,7 @@ export type AgentWorkerControl =
   | { type: "observation_delivery"; notification: ObservationNotification }
   /** A message from this Work's parent or child Work, or Dock's notice about a child Work. */
   | { type: "work_message"; message: WorkMessage }
-  /** Resolve an uncertain delivery or a child retired during reopen. Neither is new input. */
+  /** Resolve an uncertain delivery or a retired child. Neither is new input. */
   | { type: "child_receipts_checked"; id: string; handed?: number; retired?: true }
   /** Copy the conversation so far into a new session for a child working in `cwd`; returns its file. */
   | { type: "branch_for_child"; cwd: string }

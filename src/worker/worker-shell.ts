@@ -4,7 +4,6 @@ import { randomUUID } from "node:crypto";
 import { controlRequestDescriptor } from "../control/protocol.js";
 import { parsePiWorkerInit, type PiWorkerInitOptions } from "../pi/pi-worker-launch.js";
 import { WorkerUiLifecycleCancelledError } from "../pi/worker-extension-ui.js";
-import { survivesSessionReplacement } from "../core/agent-worker.js";
 import type {
   AgentCommandPreflightResult, AgentEvent, AgentInvokeContext, AgentRequest, AgentWorkerControl, AgentWorkerState,
 } from "../core/agent-worker.js";
@@ -15,6 +14,7 @@ import {
   ORDINARY_REVERSE_WORKER_CAPABILITIES,
   OrderedWorkerSender,
   forwardWorkerEvent,
+  isWorkScopedCall,
   WorkerFrameReceiver,
   decodeWorkerError,
   encodeWorkerError,
@@ -120,7 +120,7 @@ export async function runAgentWorker(create: (init: PiWorkerInitOptions, host: W
       const envelope = receiver.accept(raw);
       if (envelope) {
         const frameGeneration = receiver.lastIdentity?.runtimeGeneration ?? generation;
-        if (frameGeneration < generation && !(envelope.kind === "agent_request" && survivesSessionReplacement(envelope.request))) {
+        if (frameGeneration < generation && !isWorkScopedCall(envelope)) {
           if (envelope.kind === "call") void sender.sendEnvelope({ kind: "response", callId: envelope.callId, ok: false, error: encodeWorkerError(new Error("Stale worker generation call")) });
           return;
         }
@@ -237,8 +237,7 @@ export async function runAgentWorker(create: (init: PiWorkerInitOptions, host: W
         result = hostCall.call(agent, envelope.capability as UiCapability, envelope.args as Record<string, unknown>);
       }
       const disposed = envelope.kind === "agent_control" && envelope.control.type === "dispose";
-      const workParameter = envelope.kind === "agent_request" && survivesSessionReplacement(envelope.request);
-      await sender.sendEnvelope({ kind: "response", callId: envelope.callId, ok: true, result, ...(disposed || workParameter ? {} : { state: agent!.state() }) }, envelope.kind === "agent_request" && envelope.request.type === "conversation.image" ? "conversation.image" : undefined);
+      await sender.sendEnvelope({ kind: "response", callId: envelope.callId, ok: true, result, ...(disposed || isWorkScopedCall(envelope) ? {} : { state: agent!.state() }) }, envelope.kind === "agent_request" && envelope.request.type === "conversation.image" ? "conversation.image" : undefined);
       if (disposed) setTimeout(() => process.exit(0), 0);
     } catch (error) {
       const state = tryState(agent!);
