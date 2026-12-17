@@ -35,7 +35,14 @@ Devices 列表项来自 Host 保存的短期 metadata，不对应等待中的 so
 
 Hub 使用 alternate screen；进入 Work 或离开前恢复 shell screen。Instance lifecycle 和 persisted-session inventory 来自 Host，不由 TUI 自己扫描 runtime。Hub 直接渲染 Protocol V2 的 `displayName`：显式 session name 优先，其次是 Dock instance key，最后才回退到项目目录；首条用户消息只用于 persisted-session inventory 的未命名 session 摘要，不参与当前 Dock instance 的 `displayName`。重名项由项目路径和相对时间区分，Hub 和默认人类列表不再把短 instance ID 当作名称。Continue 与 History 每项的说明以 `provider/id` 模型开头，因为窄终端会从右边截掉说明；终端窄到连模型也放不下时不另做处理，在多个 Work 之间挑选是官方客户端工作列表的事。
 
-Hub 的 Dock New 从启动 `aludock` 时的当前目录打开 workspace 列表，经 `workspace.list.v1` 返回上级和子目录后再确认 cwd。列表支持搜索、分页/跳页、直接输入路径和隐藏目录切换；隐藏目录默认不显示，但直接输入隐藏路径仍可进入。目录符号链接带标记并按 Host 返回的规范目标继续浏览。取消目录或 system 选择返回 Hub。目录确定后查询 `system.catalog`：目录默认或机器默认有效时直接创建，不传显式选择，由 Host 在创建时应用当前默认；没有可用默认时必须主动选择，包括存在项目 SYSTEM 的情况。人工选择才传候选配置。Enter 仅本次，Ctrl+S 每次明确保存目录默认并确认，不用列表中的历史默认跳过本次保存；V 阅读原文后返回保留选择。坏默认说明原因并回选择；确认之后才创建 Work，保存成功不在 project trust 续接中重复。直接 `new`、continue/open miss 只跳过目录浏览，复用同一 system 选择。
+Hub 的 Dock New 从启动 `aludock` 时的当前目录打开 workspace 列表，经 `workspace.list.v1` 返回上级和子目录后再确认 cwd。列表支持搜索、分页/跳页、直接输入路径和隐藏目录切换；隐藏目录默认不显示，但直接输入隐藏路径仍可进入。目录符号链接带标记并按 Host 返回的规范目标继续浏览。取消目录、模型或 system 选择返回 Hub。
+
+- **普通新建**：在 `Use this directory` 上按 Enter，直接进入 system 流程，不等模型列表。
+- **开启持续模式新建**：进入目标目录后按 Ctrl+P（`Persistent here`），用的是当前目录，不是光标所在的子目录。`new-work-picker.ts` 提供 Pi default 和 `model.visibility.get` 中未隐藏且支持持续模式的模型。默认模型在启动时核实；`persistent_unsupported` 时可重选或明确改用普通模式。`src/interactive.ts` 把 `persistent: true` 和可选的 `model` 合入这次创建的 `workerConfig`，确认项目信任时保留，不写进 system 默认。
+
+两条路径都查询 `system.catalog`：目录默认或机器默认有效时直接创建，不传显式选择，由 Host 在创建时应用当前默认；没有可用默认时必须主动选择，包括存在项目 SYSTEM 的情况。人工选择才传候选配置。Enter 仅本次，Ctrl+S 每次明确保存目录默认并确认，不用列表中的历史默认跳过本次保存；V 阅读原文后返回保留选择。坏默认说明原因并回选择；确认之后才创建 Work，保存成功不在 project trust 续接中重复。直接 `aludock new`、`continue` / `open` 未命中而新建时，不走 Hub 的目录和持续模式选择器，复用同一 system 流程。
+
+**继续与重开**：`dock-hub.ts` 的 Continue 平铺列出活跃和可继续的 Work。活跃项选 Open Work，常驻助手也从这里进入；中断或故障后仅对 Host 标为 `reopenable` 的项提供 Resume saved work。Host 异常退出后保留子 Work 与原父 Work 的关系，父 Work 再发消息可沿原对话继续；正常关停不恢复子 Work。History 里已停止的 Work 若有保存的会话，可进入正在使用该会话的 Work 或以该会话另开 Work。
 
 ## Session Work
 
@@ -56,6 +63,13 @@ Work 使用可流动的 main buffer 和终端原生 scrollback/selection。Detac
 
 Pi Session Tree UI 只做一次逻辑 `session.tree.v2` 调用并得到完整 compact snapshot。搜索、过滤、active-first 顺序和折叠都在这份完整拓扑上本地完成；TUI 不收集业务分页、不维护 revision，也没有 partial/capped Tree 状态。大型 response 的 bounded transport framing 由 DockClient 透明重组，UI 看不到 frame。
 
+### 持续模式（Persistent）与思考档位
+
+- **开关**：Hub → Continue → 选活跃 Work → Turn Persistent on/off；进入 Work 后用 `/settings` → Persistent 或 `/settings persistent on`、`/settings persistent off`。这些入口调 `persistent.set`，不是 `settings.update`。输入框还可发纯文字命令 `/persistent on`、`/persistent off`、`/persistent status`，不带参数则切换（`src/pi/persistent.ts`）。
+- **看实际状态**：`/model` 中的 `model.persistent` 说明支持能力；当前开关看 `executor.persistent.enabled`。`snapshot-projection.ts` 按 `persistent.changed` 和 `model.changed` 替换整份持续状态：没有 `persistent` 表示不可用，换回支持的模型也要重新开启。`/status` 显示本轮预算截止 `deadline` 和等待到 `waitingUntil`（如有，UTC）；`run-activity.ts` 恢复等待时不把旧工具调用画成正在请求模型。新消息可以提前唤醒。
+- **思考**：持续模式开启时也可用 `/thinking` 调普通档位，选项取 `availableThinkingLevels`，显示模型实际接受的 `thinkingLevel`。只有 `enabled && overridesThinking` 时，持续模式才接管主对话。此时编码 Work 的内置压缩仍用普通档位，窄屏也优先保留 `Persistent · compact high` 这样的提示；常驻助手显示 `regular`。关闭后普通对话用保留的档位。更改模型或档位不重跑已开始的压缩。
+- **范围**：开关随当前会话保存，重开原会话沿用，切分支不重置；新会话、复制的会话和新子 Work 不自动继承。`/speed` 单独写 `modelSpeed`，`all` 和 `inherit` 只管速度共享。
+
 ## 状态归属
 
 Host/Worker 提供的事实包括：
@@ -67,15 +81,24 @@ Host/Worker 提供的事实包括：
 
 TUI 只拥有显示状态，例如 viewport、focus、搜索、折叠和未提交的 editor draft。TUI 不根据本地动画或 transport 状态改写 Host/Worker 事实。
 
-Work TUI 显示的 Work 状态只来自进入时的读取和从该位置接续的实时事件。操作回执只用来报告这次操作的结果（成功与否、取回的 Queue、返回的文字等），不改写显示中的 Work 状态：回执和事件走不同连接，到达顺序不固定，而实时事件已经按顺序带来同样的变化。连接中断时提示中断，恢复后重新读取。
+Work TUI 显示的 Work 状态只来自进入时的读取和从该位置接续的实时事件。操作回执只用来报告这次操作的结果（成功与否、取回的 Queue、返回的文字等），不改写显示中的 Work 状态：回执和事件走不同连接，到达顺序不固定，而实时事件已经按顺序带来同样的变化。Hub 的 Continue 菜单没有跟随流，切换成功后用回执里的 `instance` 重画菜单。
+
+`dock-tui.ts` 打开 `/model`、`/thinking`、`/tools` 或持续模式选择器时记住 `runtimeGeneration`（常驻助手只允许查看工具，不允许逐个开关）。`stillInSession` 检查选择是否仍属当前会话，换代后提示重开菜单。`persistent.set` 带原 `expectedRuntimeGeneration`；模型、档位、工具和 `/persistent` 按目标 Work 的 `supportsSessionTarget` 带同一限制。已发出的旧请求由 Host 拒绝，不向新会话重发。收到 `session.replaced` 后，`refreshReplacementProjection` 重读会话、设置和命令，重建补全列表。
 
 ## Conversation
 
-Conversation 按 Agent 的真实 record kind、source、visibility 和 content structure 显示。首次进入或连续性丢失时，Work 清空旧 conversation，再按 `recentHistory + active page.events` 重建；当前 page 中尚未持久化的 Extension notification/error 也必须恢复，不能因 TUI 重连而丢失命令反馈。加载 earlier history 时只能沿同一次分页边界向前读取。保有本地画面且 cursor 连续的 reconnect 只追加 event replay/follow，不重建历史。
+Conversation 按 Agent 的真实 record kind、source、visibility 和 content structure 显示。首次进入或连续性丢失时，Work 清空旧画面，丢弃未完成的旧分支读取，按 `recentHistory + active page.events` 重建；当前 page 中尚未持久化的 Extension notification/error 也必须恢复，不能因 TUI 重连而丢失命令反馈。加载 earlier history 时只能沿同一次分页边界向前读取。保有本地画面且 cursor 连续的 reconnect 只追加 event replay/follow，不重建历史。
 
 History record 和 live event 分别按各自身份管理，不做文本匹配或跨来源身份关联。在线的 completed component 留在本地画面，fresh bootstrap 时再由持久 record 重建。Bootstrap 与加载期间的 event overlap 只按 `(runtimeGeneration, sequence)` 去重；内容相同的两个 turn 或 tool result 仍是两个事实。generation、Host epoch、ring continuity 或本地状态不一致时，必须 reset 后按同一读取边界 bootstrap。历史分页也固定在 bootstrap 的 `historyRevision`；中途 checkpoint 改变 revision 时放弃该次 scan，不能将新旧 branch snapshot 拼接。
 
 Thinking、tool call/result、custom message、image、attachment、bash、compaction/branch summary 和普通文本是不同内容结构。用户消息中的 attachment card 使用 Protocol V2 `AttachmentDto` 显示清洗后的名称、大小和可选 media type；TUI 不接收或推导 Host storage path。聊天图片附件同时产生 image block 与 attachment，image block 的 `fileId` 指向同一 DTO；两项协议事实都保留，TUI 作为客户端只渲染 attachment 行而不再增加重复的 image 占位。Queue、live event 和 fresh history bootstrap 使用同一 metadata，不把文件名拼进 prompt 文本来猜附件。Queue dequeue 恢复到 editor 时，Work 在本地 draft state 保留 opaque IDs，并在下一次提交继续使用 structured attachments；`/attachments` 可查看、`/attachments clear` 可明确移除，不能静默丢失或转写成普通 prompt 字符串。TUI 可以按 visibility 隐藏 record、折叠或做 preview，但不能修改底层语义；需要完整内容时继续通过 Protocol V2 获取。
+
+### 其他 Work 的来信与回执
+
+初始任务、顶层 Work 互发的消息和父子往来走 [Worker 收件箱](runtime.md)，不进用户 Queue，不能取回到编辑器。`conversation.ts` 在实时 `message.completed`（`role: system`）和历史 `custom_message`（`customType: dock-work-message`）上读 `workMessage`，用 `from` 和 `kind` 标出 Agent、关系、名称和消息类型。用户原样粘贴同一段文字仍是用户消息；来信不代表用户授权。结果带 `stillOwed` 时，说明子 Work 回答了较早的任务，还有新消息未答。
+
+- **读全文**：`preview` 提示用 `/work-messages`。`dock-tui.ts` 的 `showRecordedText` 按当前分支从新到旧列出已记录的来信和 `dock_wait` 工具结果。`dock_wait` 收下的报告只在工具结果里显示。`work-messages.ts` 按发送者 ID 区分同名 Work，列表显示序号。选中后沿同一读取视图的 `conversation.history` → `conversation.content` 在 `DocumentReader` 读全文。
+- **核对送达**：子 Work 的最终结果是否送达父 Work，看实时 `tool.completed` 的 `workResult` 或历史工具结果 `metadata`（`src/core/work-message.ts`），包括嵌套调用。`unconfirmed` 标为 `delivery unconfirmed`；工具执行成功不等于送达，收件也不等于对方已回复。
 
 ## Extension UI
 
@@ -98,11 +121,11 @@ Alu Dock 的主题、布局和组件由 `src/tui/` 内的实现负责。修改�
 - `src/tui/workspace-browser.ts`：Dock New 目录列表、搜索、直接路径与大列表导航。
 - `src/tui/dock-tui.ts`：Session Work composition 与输入。
 - `src/tui/conversation.ts`：conversation rendering。
-- `src/tui/snapshot-projection.ts`：Protocol event 到客户端本地 view state。
+- `src/tui/snapshot-projection.ts`、`run-activity.ts`、`persistent.ts`：实时状态、活动行与持续模式提示。
 - `src/tui/session-tree*.ts`：Tree UI。
 - `src/tui/extension-*.ts`：Extension UI surfaces。
 - `src/tui/theme.ts`、`alu-palette.ts`：当前 TUI 主题实现。
 
-新增 Agent 能力时，只有选择支持它的 TUI surface 需要变化。不要在 TUI 中复制 Host lifecycle、读取 Pi JSONL 或直接连接 Worker。
+验证入口：[TUI 渲染](../../test/tui-conversation.test.ts) 检查窄屏档位和来信标记；[SSH PTY](../../test/dock-control.test.ts) 覆盖换会话后确认旧模型选择、断线重建和读取长报告；[真实 Worker](../../test/persistent-real.test.ts) 检查开关恢复及旧请求被拒。不要在 TUI 中复制 Host lifecycle、读取 Pi JSONL 或直接连接 Worker。
 
 Work `/resources` 对有 `contentRef` 的项沿 `resource.content` 阅读真实正文，与创建前 system 共用 `DocumentReader`。JSON 默认原文，native Markdown 可渲染，r 切换；↑↓/PgUp/PgDn/Home/End 滚动，Esc/q 返回。读取即显示反馈，可随时返回并忽略迟到结果；没有编辑器或最终拼接诊断。Hub 借用自己的 alternate-screen terminal，direct 命令独占一次 alternate screen；Work 只开 main-buffer overlay，不切换 alternate screen。
