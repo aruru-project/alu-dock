@@ -16,7 +16,8 @@ import { isNativeAbsoluteLocalPath, isPortableAbsoluteLocalPath, isPortableLocal
 import { StaleRuntimeGenerationError, type InstanceSnapshot } from "../core/managed-instance.js";
 import { MAX_DOCK_TOOL_NAME_CHARS, type DockToolsHostPort, type DockToolsRequest, type DockToolsResult, type LocalDockToolsHostPort, type MainParentRequest, type WorkDelivery, type WorkDeliveryReceipt, type WorkMessage } from "../core/dock-tools.js";
 import { parseDockToolsRequest, parseDockToolsResult, parseWorkDelivery, parseWorkMessage } from "../core/dock-tools-codec.js";
-import type { MainIdentity, WorkParent } from "./work-messages.js";
+import { UnconfirmedParentDelivery, type MainIdentity, type WorkParent } from "./work-messages.js";
+import { OperationLedger } from "./operation-ledger.js";
 import { MODEL_SPEED_TIERS, type ModelSpeedTier } from "../core/model-speed.js";
 import type { ObservationDeliverySink, ObservationNotification } from "../core/instance-observation.js";
 import { MACHINE_PLATFORMS, MAX_CONTROL_CWD_CHARS, MAX_CONTROL_LINE_BYTES, MAX_INSTANCE_LIST_RESULT_BYTES, type ControlError, type ControlRequest, type EnsureResult, type MachineDto, type MachinePlatform, ProtocolValidationError } from "./protocol.js";
@@ -48,8 +49,8 @@ const MAX_MACHINE_INVENTORY_CHUNK_BYTES = Math.floor((MAX_MACHINE_LINE_BYTES - 1
 const MAX_MODEL_ANSWER_CHUNKS = Math.ceil(MAX_MODEL_ANSWER_BYTES / MAX_MACHINE_INVENTORY_CHUNK_BYTES);
 /** Questions one SubHost may have open at Main at once; each Work asks one at a time. */
 const MAX_MODEL_QUESTIONS = 1_024;
-/** How long a SubHost's model question waits for the connection to Main, like Main's own service wait. */
-const MODEL_CONNECTION_WAIT_MS = 15_000;
+/** The existing SubHost grace period to connect to Main for model questions or recover a lost receipt. */
+const MAIN_CONNECTION_WAIT_MS = 15_000;
 /** How long an asked question waits for Main's whole answer, room for a large catalog on a slow link. */
 const MODEL_ANSWER_WAIT_MS = 120_000;
 const INVENTORY_INTERVAL_MS = 200;
@@ -274,6 +275,7 @@ export class MainMachineController implements RemoteInstanceDirectory {
   private appliedListenerConfiguration: MachineListenerConfiguration | undefined;
   private nextListenerAttemptAt = 0;
   private readonly connections = new Map<string, MainConnection>();
+  private readonly parentDeliveries = new OperationLedger();
   private readonly acceptedSockets = new Map<string, AcceptedMachineSocket>();
   private authorityTail = Promise.resolve();
   private readonly keyReservations = new Map<string, KeyReservation>();
@@ -578,8 +580,13 @@ export class MainMachineController implements RemoteInstanceDirectory {
   private async deliverToMainParent(connection: MainConnection, record: Extract<MachineWireRecord, { kind: "machine_parent_message" }>): Promise<void> {
     const route = [...this.instanceBindings.values()].find(item => item.machineId === connection.machine.id
       && item.route.nativeInstanceId === record.message.from.id)?.route;
-    if (!route || !this.options.remoteChildren) throw new Error("The Work that created you is no longer running, so nothing can reach it.");
-    await this.options.remoteChildren.deliver(connection.machine.id, route, record.parentId, record.message);
+    const children = this.options.remoteChildren;
+    const machineId = connection.machine.id;
+    if (!route || !children) throw new Error("The Work that created you is no longer running, so nothing can reach it.");
+    // A broken connection can lose the receipt after her Worker has taken the report.
+    // A duplicate on another connection to this same Main joins that delivery, even while in flight.
+    await this.parentDeliveries.run(`${machineId}:${record.requestId}`, "machine_parent_message", { child: route.mainInstanceId, record },
+      () => children.deliver(machineId, route, record.parentId, record.message));
   }
 
   /** That SubHost's Works as Main now knows them, for the resident assistant's child Works there. */
@@ -718,6 +725,7 @@ export class MainMachineController implements RemoteInstanceDirectory {
         }
         const instanceIds = machine?.routes.map((route) => route.mainInstanceId) ?? [];
         for (const instanceId of instanceIds) this.instanceBindings.delete(instanceId);
+        this.remoteChildrenReconciled(hostId);
         this.revision += 1;
         if (instanceIds.length > 0) for (const listener of this.disconnectListeners) listener(instanceIds);
         return { hostId, removed: true };
@@ -1720,7 +1728,12 @@ export class SubHostMachineConnection {
   private readonly toolRequests = new Map<string, { resolve: (result: DockToolsResult) => void; reject: (error: Error) => void }>();
   private readonly sourceOffRequests = new Map<string, { resolve: () => void; reject: (error: Error) => void }>();
   /** Messages from child Works here to the resident assistant on Main, until Main delivered them. */
-  private readonly parentMessages = new Map<string, { resolve: () => void; reject: (error: Error) => void }>();
+  private readonly parentMessages = new Map<string, {
+    record: Extract<MachineWireRecord, { kind: "machine_parent_message" }>;
+    resolve(): void;
+    reject(error: Error): void;
+    reconnectTimer?: NodeJS.Timeout;
+  }>();
   private readonly modelQuestions = new Map<string, { chunks: Buffer[]; bytes: number; count?: number; resolve: (result: unknown) => void; reject: (error: Error) => void }>();
   private readonly readyWaiters = new Set<() => void>();
   private readonly observationSinks = new Map<string, ObservationDeliverySink>();
@@ -1792,8 +1805,10 @@ export class SubHostMachineConnection {
     this.toolRequests.clear();
     for (const pending of this.sourceOffRequests.values()) pending.reject(new Error("Main went offline before Dock tools were disabled"));
     this.sourceOffRequests.clear();
-    for (const pending of this.parentMessages.values()) pending.reject(new Error("Main went offline before your message reached the Work that created you. Send it again once this Machine is connected to Main."));
-    this.parentMessages.clear();
+    for (const [id, pending] of this.parentMessages) {
+      if (this.stopped) this.finishParentMessage(id, new UnconfirmedParentDelivery());
+      else pending.reconnectTimer ??= setTimeout(() => this.finishParentMessage(id, new UnconfirmedParentDelivery()), MAIN_CONNECTION_WAIT_MS);
+    }
     for (const pending of this.modelQuestions.values()) pending.reject(new ModelServiceUnavailableError("Main went offline before it answered the model question"));
     this.modelQuestions.clear();
     for (const wake of [...this.readyWaiters]) wake();
@@ -1819,14 +1834,30 @@ export class SubHostMachineConnection {
   deliverToMainParent(parentId: string, message: WorkMessage): Promise<void> {
     const socket = this.socket;
     if (!this.ready || !socket || socket.destroyed) return Promise.reject(new Error("This Machine is not connected to Main, where the Work that created you runs. Send it again once the connection is back."));
+    if (!supportsMachineV2(socket)) return Promise.reject(new Error(UPDATE_FOR_MESSAGES));
     const requestId = randomUUID();
     return new Promise<void>((resolve, reject) => {
-      this.parentMessages.set(requestId, { resolve, reject });
-      void writeMachine(socket, { kind: "machine_parent_message", requestId, parentId, message }).catch((error: unknown) => {
-        this.parentMessages.delete(requestId);
-        reject(error instanceof Error ? error : new Error(String(error)));
-      });
+      const record = { kind: "machine_parent_message" as const, requestId, parentId, message };
+      this.parentMessages.set(requestId, { record, resolve, reject });
+      this.writeParentMessage(socket, record);
     });
+  }
+
+  private writeParentMessage(socket: TLSSocket, record: Extract<MachineWireRecord, { kind: "machine_parent_message" }>): void {
+    void writeMachine(socket, record).catch(() => {
+      // A closed socket is handled by failOutstanding. A write on a live socket
+      // that failed independently must also release the waiting child.
+      if (this.socket === socket && !socket.destroyed) this.finishParentMessage(record.requestId, new UnconfirmedParentDelivery());
+    });
+  }
+
+  private finishParentMessage(id: string, error?: Error): void {
+    const pending = this.parentMessages.get(id);
+    if (!pending) return;
+    this.parentMessages.delete(id);
+    clearTimeout(pending.reconnectTimer);
+    if (error) pending.reject(error);
+    else pending.resolve();
   }
 
   /**
@@ -1834,7 +1865,7 @@ export class SubHostMachineConnection {
    * reopen while this Host starts, and fails with a reason once Main stays away.
    */
   async askModels(request: MachineModelQuestion, signal: AbortSignal): Promise<unknown> {
-    const deadline = Date.now() + MODEL_CONNECTION_WAIT_MS;
+    const deadline = Date.now() + MAIN_CONNECTION_WAIT_MS;
     while (!this.connected()) {
       if (this.stopped || Date.now() >= deadline) throw new ModelServiceUnavailableError("Main is offline, so this machine cannot use models. Reconnect it to Main.");
       if (signal.aborted) throw new Error("Model request cancelled");
@@ -1946,7 +1977,14 @@ export class SubHostMachineConnection {
             if (machineRecord.kind !== "machine_ready") throw new Error("Main did not accept the machine connection");
             if (this.socket !== socket || socket.destroyed) return;
             // A reconnect alone never interrupts work. A fresh SubHost already reconciled its own catalog.
-            if (this.mainHostEpoch !== undefined && machineRecord.mainHostEpoch !== this.mainHostEpoch) {
+            const restarted = this.mainHostEpoch !== undefined && machineRecord.mainHostEpoch !== this.mainHostEpoch;
+            // Replay only to the same Main that owns the original receipts. A new Main
+            // interrupts these Works instead; do not start a second delivery there.
+            for (const [id, pending] of this.parentMessages) {
+              if (restarted || !supportsMachineV2(socket)) this.finishParentMessage(id, new UnconfirmedParentDelivery());
+              else this.writeParentMessage(socket, pending.record);
+            }
+            if (restarted) {
               await this.options.onMainRestarted?.();
               if (this.socket !== socket || socket.destroyed) return;
             }
@@ -2055,11 +2093,7 @@ export class SubHostMachineConnection {
       return;
     }
     if (record.kind === "machine_parent_message_ack") {
-      const pending = this.parentMessages.get(record.requestId);
-      if (!pending) return;
-      this.parentMessages.delete(record.requestId);
-      if (record.error === undefined) pending.resolve();
-      else pending.reject(new Error(record.error));
+      this.finishParentMessage(record.requestId, record.error === undefined ? undefined : new Error(record.error));
       return;
     }
     if (record.kind === "machine_parent_speed") {

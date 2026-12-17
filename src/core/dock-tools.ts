@@ -164,7 +164,8 @@ export type DockToolsResult =
   /** The recipient's Worker has taken the message. It chooses when to read it; this is not a user Queue receipt. */
   | { type: "work_message"; to: "peer"; target: ObservedInstanceStatus; acceptedAt: string }
   /** A child Work learns only that its message reached its parent, nothing of the parent's state. */
-  | { type: "work_message"; to: "parent"; acceptedAt: string; done?: true }
+  | { type: "work_message"; to: "parent"; acceptedAt: string; done?: true; unconfirmed?: never }
+  | { type: "work_message"; to: "parent"; unconfirmed: true; done?: never; acceptedAt?: never }
   /** `number` is the message's number for this child Work; its final result says which numbers it answered. */
   | { type: "work_message"; to: "child"; target: ObservedInstanceStatus; acceptedAt: string; number: number }
   | { type: "unreported_stop"; notified: boolean };

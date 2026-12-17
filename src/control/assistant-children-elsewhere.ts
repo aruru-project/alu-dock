@@ -14,6 +14,8 @@ const STOP_RETRY_MS = 1_000;
 export class AssistantChildrenElsewhere implements MainRemoteChildren, RemoteChildrenPort {
   private readonly startingChildren = new Map<string, { machineId: string; parentId: string; parentCreation: string }>();
   private readonly stopping = new Set<string>();
+  /** A Machine that missed our receipt can still think the result is owed when its user stops the child. */
+  private readonly answered = new Map<string, { machineId: string; through: number }>();
 
   constructor(private readonly port: {
     /** A Work Main itself runs. */
@@ -61,11 +63,20 @@ export class AssistantChildrenElsewhere implements MainRemoteChildren, RemoteChi
 
   async deliver(machineId: string, route: MachineRouteRecord, parentId: string, message: WorkMessage): Promise<void> {
     if (!this.owns(machineId, route, parentId)) throw new Error(PARENT_GONE);
-    await this.port.deliver(parentId, { ...message, from: { relation: "child", id: route.mainInstanceId, name: route.snapshot.displayName } });
+    const id = route.mainInstanceId;
+    const through = message.settlesThrough;
+    const answered = this.answered.get(id)?.through ?? -1;
+    if (message.type === "child_stopped" && through !== undefined && through <= answered) return;
+    await this.port.deliver(parentId, { ...message, from: { relation: "child", id, name: route.snapshot.displayName } });
+    if (message.type === "message" && message.done && through !== undefined) {
+      this.answered.set(id, { machineId, through: Math.max(through, this.answered.get(id)?.through ?? -1) });
+    }
   }
 
   reconciled(machineId: string, routes: readonly MachineRouteRecord[], connected: boolean): void {
     const parents = new Set<string>();
+    const remaining = new Set(routes.filter(route => route.assistantParentCreation).map(route => route.mainInstanceId));
+    for (const [id, receipt] of this.answered) if (receipt.machineId === machineId && !remaining.has(id)) this.answered.delete(id);
     for (const route of routes) {
       const { parentId, lifecycle, creationOperationId } = route.snapshot;
       if (parentId === undefined || (lifecycle !== "active" && lifecycle !== "runtime_error" && lifecycle !== "host_lost")) continue;

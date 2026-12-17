@@ -116,11 +116,13 @@ class OwedResult {
   }
 
   /**
-   * A final result reached the parent, by any call, nested ones included. It settles the debt only if it
-   * answered every parent message read by now: its receipt may come back after a newer one went in.
+   * A receipt can cross a newer assignment. An uncertain delivery settles nothing,
+   * but is not evidence that the child stopped without reporting either.
    */
-  resultDelivered(readThrough: number): void {
-    if (readThrough >= this.read) this.owed = false;
+  finalReport(readThrough: number, confirmed: boolean): void {
+    if (readThrough < this.read) return;
+    if (confirmed) this.owed = false;
+    else this.carriesParentWork = false;
   }
 
   /** The turn ended: what the parent must hear, if anything. The turn's own facts are cleared either way. */
@@ -190,7 +192,7 @@ export class DockToolsBridge {
    * once done, so asking again then would run one turn too many.
    */
   private turnRequested = false;
-  private finalReportDelivered = false;
+  private endAfterReport = false;
   private steeringPending?: () => boolean;
   /** Kept by a child Work only. */
   private readonly owed: OwedResult | undefined;
@@ -222,19 +224,19 @@ export class DockToolsBridge {
 
   /** A deferred follow-up must not keep interrupting a wait it cannot yet join. */
   get inputWaiting(): boolean {
-    return this.finalReportDelivered || this.inbox.some(dueAtNextStep);
+    return this.endAfterReport || this.inbox.some(dueAtNextStep);
   }
 
   bindSession(session: AgentSession): void {
     session.persistent.hasPendingInput = () => this.inputWaiting;
     this.steeringPending = () => session.agent.hasSteeringMessages();
     if (!this.owed) return;
-    // A successful final report ends the assignment even when delivered by a nested call or
-    // alongside another tool. Let Pi save the whole batch and honor any newer input first.
+    // A final report ends the turn even inside another tool. An uncertain receipt is
+    // not a reason to call the model again. Save the batch and honor newer input first.
     const finish = session.agent.finishTurn;
     session.agent.finishTurn = async (turn, signal) => {
-      const completed = this.finalReportDelivered;
-      this.finalReportDelivered = false;
+      const completed = this.endAfterReport;
+      this.endAfterReport = false;
       const next = await finish?.(turn, signal);
       return next ?? (completed ? { action: "end" } : undefined);
     };
@@ -310,7 +312,7 @@ export class DockToolsBridge {
   }
 
   settled(aborted: boolean): void {
-    this.finalReportDelivered = false;
+    this.endAfterReport = false;
     // The Host tells the parent if a result is still owed; the child Work is not asked to report again.
     const unreported = this.owed?.turnEnded(aborted, this.children.waiting.length > 0);
     if (unreported) void this.port.invoke({ type: "unreported_stop", ...unreported })
@@ -436,11 +438,12 @@ export class DockToolsBridge {
     const result = await this.port.invoke(request);
     this.children.noteWork(result);
     // Whatever made the call, a tool inside another one included.
-    if (result.type === "work_message" && result.to === "parent" && result.done && request.type === "send") {
-      this.owed?.resultDelivered(request.readThrough ?? Number.MAX_SAFE_INTEGER);
-      this.finalReportDelivered = true;
+    if (result.type === "work_message" && result.to === "parent" && request.type === "send"
+      && (result.done || (result.unconfirmed && request.done))) {
+      this.owed?.finalReport(request.readThrough ?? Number.MAX_SAFE_INTEGER, result.done === true);
+      this.endAfterReport = true;
       const outer = toolCallId === undefined ? undefined : this.outerCalls.get(toolCallId);
-      if (outer) this.nestedDeliveries.add(outer);
+      if (outer && result.done) this.nestedDeliveries.add(outer);
       this.port.wake?.();
     }
     return result;

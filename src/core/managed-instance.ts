@@ -732,6 +732,8 @@ export class ManagedInstance {
   lastAgentReply(): string | undefined {
     const entries = this.journal.historyPage(undefined, 20).entries;
     for (const entry of entries.reverse()) {
+      // Don't quote an earlier assignment or the parent's copied conversation as this child's answer.
+      if (entry.workMessage || entry.source === "user") break;
       if (entry.kind !== "message" || entry.source !== "assistant") continue;
       const text = entry.content.flatMap((block) => block.type === "text" ? [block.text] : []).join("\n").trim();
       if (text) return text;

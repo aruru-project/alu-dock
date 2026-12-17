@@ -5,6 +5,11 @@ import type { ObservedInstanceStatus } from "../core/instance-observation.js";
 import type { ManagedInstance } from "../core/managed-instance.js";
 import { observationStatus } from "./instance-observation-service.js";
 
+/** Main may have taken a report even though its answer did not make it back. */
+export class UnconfirmedParentDelivery extends Error {
+  constructor() { super("Main did not confirm delivery. Your parent may already have received the message."); }
+}
+
 /** Who receives a Work message: a Work this Host runs, or the parent on Main of a child Work here. */
 export interface WorkMessageRecipient {
   readonly id: string;
@@ -99,13 +104,18 @@ export class WorkMessages {
       // What this result answers: the parent messages the child had read when it sent it.
       const settlesThrough = Math.min(request.readThrough ?? ledger?.handed ?? 0, ledger ? ledger.next - 1 : Number.MAX_SAFE_INTEGER);
       const done = request.done === true;
-      await this.deliver(parent, { type: "message", from: this.childSender(source), text: request.message, ...(done ? { done, settlesThrough } : {}) }, () => {
-        // Before anything queued after it is decided, such as Dock's notice that this child left.
-        if (done && ledger && settlesThrough > ledger.answered) {
-          ledger.answered = Math.max(ledger.answered, settlesThrough);
-          return this.save(source.id, ledger);
-        }
-      });
+      try {
+        await this.deliver(parent, { type: "message", from: this.childSender(source), text: request.message, ...(done ? { done, settlesThrough } : {}) }, () => {
+          // Before anything queued after it is decided, such as Dock's notice that this child left.
+          if (done && ledger && settlesThrough > ledger.answered) {
+            ledger.answered = settlesThrough;
+            return this.save(source.id, ledger);
+          }
+        });
+      } catch (error) {
+        if (error instanceof UnconfirmedParentDelivery) return { type: "work_message", to: "parent", unconfirmed: true };
+        throw error;
+      }
       return { type: "work_message", to: "parent", acceptedAt: this.port.now(), ...(done ? { done } : {}) };
     }
     if (request.done !== undefined) throw new Error("done marks a child Work's result for its parent; leave it out when you message a child Work.");
@@ -214,7 +224,7 @@ export class WorkMessages {
     }
     const readThrough = request.readThrough ?? ledger?.handed ?? 0;
     // The parent took back all that turn carried; a newer message that reaches it is owed a report again.
-    if (ledger && readThrough <= ledger.closed) return { type: "unreported_stop", notified: false };
+    if (ledger && readThrough <= Math.max(ledger.answered, ledger.closed)) return { type: "unreported_stop", notified: false };
     await this.deliver(parent, {
       type: "child_stopped", from: this.childSender(source), reason: request.reason,
       ...(request.error === undefined ? {} : { error: request.error }),

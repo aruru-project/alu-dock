@@ -167,6 +167,7 @@ export function renderDockToolsResult(result: DockToolsResult, context: RenderCo
   }
   if (result.type === "work_message") {
     if (result.to === "peer") return `Sent a Dock message to ${identity(result.target)}. It was received as a message from your Work.`;
+    if (result.to === "parent" && result.unconfirmed) return "Main did not confirm delivery. Your parent may already have received this. Do not repeat it without checking with your parent.";
     if (result.to === "parent") return result.done
       ? "Your final result reached your parent Work. Your turn ends here."
       : "Your message reached your parent Work. Keep working; its answer arrives as a message from it.";

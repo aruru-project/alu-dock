@@ -294,6 +294,10 @@ export function parseDockToolsResult(raw: unknown): void {
   if (value.type === "work_message") {
     const to = oneOf(value.to, ["parent", "child", "peer"] as const, "Work message recipient");
     if (to === "parent") {
+      if (value.unconfirmed === true) {
+        exactKeys(value, ["type", "to", "unconfirmed"], "Unconfirmed parent message");
+        return;
+      }
       exactKeys(value, ["type", "to", "acceptedAt", "done"], "Work message result");
       if (value.done !== undefined && value.done !== true) throw new Error("Work message done flag is invalid");
     } else {

@@ -403,12 +403,21 @@ test("the resident assistant's child Work runs on a SubHost, reports to her thro
   let controller!: MainMachineController;
   let mainHost!: DockHost;
   const client = new DockClient({ socketPath, timeoutMs: 3_000, longMutationTimeoutMs: 20_000 });
+  let lostReceipt = false;
   const elsewhere: AssistantChildrenElsewhere = new AssistantChildrenElsewhere({
     local: (instanceId) => mainRegistry.list().find((item) => item.id === instanceId),
     snapshots: () => mainHost.instanceDirectory().snapshots(),
     isResidentAssistant: (instanceId) => instanceId === assistant.id,
     retire: (id) => controller.retireAssistantChildren(id),
-    deliver: (parentId, message) => mainRegistry.get(parentId).deliverWorkMessage(message),
+    deliver: async (parentId, message) => {
+      await mainRegistry.get(parentId).deliverWorkMessage(message);
+      if (message.type !== "message" || !message.done || lostReceipt) return;
+      // Losing this receipt used to tell the child to send the same result a second time.
+      await listenerSettings.writeMainConnections({ enabled: false, port });
+      await eventually(async () => !(await controller.machines()).some(m => m.kind === "subhost" && m.available), "Connection did not close");
+      lostReceipt = true;
+      await listenerSettings.writeMainConnections({ enabled: true, port });
+    },
     stop: async (instanceId) => { await client.stop(instanceId, randomUUID()); },
     speedOf: (parentId) => mainRegistry.passedDownSpeed(parentId),
     sendSpeed: (machineId, parentId, tier) => controller.sendParentSpeed(machineId, parentId, tier),
@@ -497,6 +506,13 @@ test("the resident assistant's child Work runs on a SubHost, reports to her thro
   followup.tools({ id: "lead-done", name: "dock_send", arguments: { message: "LEAD_DONE", done: true } });
   await waitFor(() => her.workMessages.some((message) => message.type === "message" && message.done === true), "Her child Work's final result did not reach her");
   assert.deepEqual(her.workMessages.at(-1), { type: "message", from: { relation: "child", id: lead.id, name: "Remote lead" }, text: "LEAD_DONE", done: true, settlesThrough: 1 });
+
+  await eventually(async () => lostReceipt && (await controller.machines()).some(m => m.kind === "subhost" && m.available), "Machine did not reconnect");
+  await waitFor(async () => (await client.status(lead.id)).execution === "idle", "The child was asked to repeat its final report");
+  assert.equal(leadProvider.requests.length, 4);
+  assert.equal(her.workMessages.filter(m => m.type === "message" && m.done).length, 1);
+  const receipt = (await client.history(lead.id)).entries.find(entry => entry.toolCallId === "lead-done");
+  assert.equal((receipt?.metadata as { done?: boolean })?.done, true);
 
   // She stops it: nothing is owed any more, and its Worker exits on its Machine.
   const leadPid = workerOf(assistant.id);

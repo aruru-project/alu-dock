@@ -47,6 +47,13 @@ test("only the assistant's own remote child can send a result to her conversatio
   her = work({ ...her, lifecycle: "active", runtimeGeneration: 2 });
   await elsewhere.deliver("sub", own, "alu", note);
   assert.deepEqual(delivered, [{ ...note, from: { relation: "child", id: "reviewer", name: "Reviewer" } }]);
+  // After an extended disconnect the child may be stopped by a user without ever getting
+  // Main's receipt. Only an unanswered, newer assignment can be missing its result.
+  await elsewhere.deliver("sub", own, "alu", { ...note, done: true, settlesThrough: 1 });
+  elsewhere.reconciled("sub", [own], true);
+  await elsewhere.deliver("sub", own, "alu", { type: "child_stopped", from: note.from, reason: "stopped", settlesThrough: 1 });
+  await elsewhere.deliver("sub", own, "alu", { type: "child_stopped", from: note.from, reason: "stopped", settlesThrough: 2 });
+  assert.deepEqual(delivered.map(message => message.settlesThrough), [undefined, 1, 2]);
   her = work({ ...her, creationOperationId: "replacement" });
   await assert.rejects(elsewhere.deliver("sub", own, "alu", note));
   assert.deepEqual(stopped, ["reviewer"]);
