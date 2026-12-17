@@ -4,9 +4,10 @@ import type { InstanceSnapshot } from "../core/instance-dto.js";
 type Executor = InstanceSnapshot["executor"];
 
 /** The ordinary preference survives Persistent. Only show it as effective when the model uses it. */
-export function thinkingSummary({ persistent, thinkingLevel = "off" }: Pick<Executor, "persistent" | "thinkingLevel">): string {
+export function thinkingSummary({ kind, persistent, thinkingLevel = "off" }: Partial<Pick<Executor, "kind" | "persistent" | "thinkingLevel">>): string {
   if (persistent?.enabled && persistent.overridesThinking) {
-    return `Persistent on · overrides thinking · regular: ${thinkingLevel}`;
+    const usage = kind === "pi-sdk" ? "compaction + regular" : "regular";
+    return `Persistent on · ${usage}: ${thinkingLevel}`;
   }
   const mode = persistent ? `Persistent ${persistent.enabled ? "on" : "off"} · ` : "";
   return `${mode}thinking ${thinkingLevel}`;

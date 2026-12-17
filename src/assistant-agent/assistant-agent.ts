@@ -499,7 +499,7 @@ class AssistantAgent implements WorkerAgent {
       preflight({ success: true, inputKind: "extension_command", delivery: "prompt", custody: "runtime" });
       if (builtin?.name === DOCK_TOOLS_COMMAND) await this.switchDockTools(input![2]?.trim() || "status", operationId);
       else if (builtin?.name === PERSISTENT_COMMAND.name) {
-        runPersistentCommand(this.engine.persistent, this.thinkingLevel, input![2] ?? "", (text, level) => this.tell(text, level, operationId));
+        runPersistentCommand("assistant", this.engine.persistent, this.thinkingLevel, input![2] ?? "", (text, level) => this.tell(text, level, operationId));
       } else if (builtin?.name === "retry-handoff") this.tell(await this.engine.retryHandoff(), "info", operationId);
       else await this.extensions.executeCommand(command!.name, command!.args, operationId);
       return null;

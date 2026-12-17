@@ -910,9 +910,12 @@ export class DockWorkMetadata implements Component {
     const mode = snapshot.executor.persistent;
     const compact = boundedWidth <= 60;
     const modelLabel = paint.primary(compact ? modelId : model);
-    const effort = paint.thinking(compact ? thinking : `think ${thinking}`);
+    const label = mode?.enabled && mode.overridesThinking
+      ? snapshot.executor.kind === "pi-sdk" ? "compact" : "regular"
+      : compact ? "" : "think";
+    const effort = paint.thinking(label ? `${label} ${thinking}` : thinking);
     const parts = mode?.enabled
-      ? [paint.bold(paint.accent("Persistent")), ...(mode.overridesThinking ? [] : [effort]), modelLabel]
+      ? [paint.bold(paint.accent("Persistent")), effort, modelLabel]
       : [modelLabel, effort];
     const right = parts.join(paint.faint(" · "));
     return [fitOpposedLine(

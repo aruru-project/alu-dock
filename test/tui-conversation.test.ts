@@ -164,7 +164,7 @@ test("Work shows who sent a task or reply, even when the user sends the same tex
   for (const line of restored.render(22)) assert.ok(visibleWidth(line) <= 22, line);
 });
 
-test("Work shows Persistent instead of the saved thinking level while it takes priority", () => {
+test("Work separates Persistent replies from the thinking level still used for compaction", () => {
   let current = snapshot();
   current.executor.thinkingLevel = "high";
   const metadata = new DockWorkMetadata(() => current);
@@ -178,7 +178,7 @@ test("Work shows Persistent instead of the saved thinking level while it takes p
   ]);
   assert.match(waiting.label, /waiting until 23:40:00 UTC/u);
   const status = formatWorkStatus(current);
-  assert.match(status, /Persistent on · overrides thinking · regular: high/u);
+  assert.match(status, /Persistent on.*compaction.*high/u);
   assert.match(status, /Waiting until 2026-07-14 23:40:00 UTC/u);
   assert.match(status, /budget until 2026-07-14 23:56:00 UTC/u);
 

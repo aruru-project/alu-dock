@@ -17,7 +17,8 @@ export const PERSISTENT_COMMAND = {
 };
 
 export function runPersistentCommand(
-  mode: Mode, thinking: ThinkingLevel, args: string, notify: (message: string, level: "info" | "warning") => void,
+  conversation: "coding" | "assistant", mode: Mode, thinking: ThinkingLevel, args: string,
+  notify: (message: string, level: "info" | "warning") => void,
 ): void {
   const action = args.trim() || (mode.status?.enabled ? "off" : "on");
   if (action !== "on" && action !== "off" && action !== "status") {
@@ -34,7 +35,7 @@ export function runPersistentCommand(
   const title = action === "status" ? `持续模式：${state}` : `持续模式已${state}`;
   const details = [
     enabled && overridesThinking
-      ? `${action === "status" ? "持续模式优先" : title}（普通模式：${LEVEL[thinking]}）`
+      ? `${title} · ${conversation === "coding" ? "内置压缩和普通对话" : "普通对话"}：${LEVEL[thinking]}`
       : `${title} · 思考：${LEVEL[thinking]}`,
     deadline && `本轮预算至 ${deadline}`,
     waitingUntil && `等待至 ${waitingUntil}，有新消息时提前唤醒`,
@@ -50,7 +51,7 @@ export function persistentCommand(session: () => AgentSession): ExtensionFactory
       .filter(value => value.startsWith(prefix)).map(value => ({ value, label: value })),
     handler: async (args, ctx) => {
       const current = session();
-      runPersistentCommand(current.persistent, current.thinkingLevel, args, (text, level) => ctx.ui.notify(text, level));
+      runPersistentCommand("coding", current.persistent, current.thinkingLevel, args, (text, level) => ctx.ui.notify(text, level));
     },
   });
 }
