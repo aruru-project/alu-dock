@@ -145,9 +145,10 @@ impl DockClient {
             .or(self.expected_host_epoch.as_deref())
             .is_some_and(|expected| routed.hello.host.host_epoch.as_str() != expected)
         {
-            return Err(ClientError::Protocol(
-                "Host changed before the request began".into(),
-            ));
+            return Err(ClientError::Action {
+                code: "host_changed",
+                message: "Dock 已重启，这次请求没有发出。请刷新工作列表，确认当前会话后重试。",
+            });
         }
         let endpoint_id = routed.endpoint_id;
         let route_generation = routed.route_generation;

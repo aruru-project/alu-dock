@@ -161,6 +161,7 @@ function rememberThinkingState(part: ThinkingPart, event: Event) {
 }
 .tool-status[data-status='running'] { color: var(--alu-accent); }
 .tool-status[data-status='error'] { color: var(--alu-danger); }
+.tool-status[data-status='unconfirmed'] { color: var(--alu-warning-text); }
 .tool-call-preview {
   display: grid;
   gap: 5px;

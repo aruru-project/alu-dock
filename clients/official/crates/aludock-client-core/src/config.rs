@@ -456,8 +456,18 @@ impl DockClient {
         instance_id: &str,
         prefix: Option<&str>,
     ) -> Result<CommandsResult> {
-        let result: CommandsResult = self
-            .request(
+        self.commands_with_host_epoch(instance_id, prefix)
+            .await
+            .map(|(commands, _)| commands)
+    }
+
+    pub(crate) async fn commands_with_host_epoch(
+        &self,
+        instance_id: &str,
+        prefix: Option<&str>,
+    ) -> Result<(CommandsResult, String)> {
+        let (result, epoch) = self
+            .request_with_host_epoch(
                 "command.catalog",
                 &CommandParams {
                     instance_id,
@@ -468,7 +478,7 @@ impl DockClient {
             )
             .await?;
         validate_commands(&result)?;
-        Ok(result)
+        Ok((result, epoch))
     }
 
     pub async fn command_content(

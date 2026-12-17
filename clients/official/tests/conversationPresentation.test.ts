@@ -422,6 +422,7 @@ test('其他 Work 唤醒对话，实时、重连和历史显示同一个来源�
     record('t8', 'tool', [{ type: 'tool_result', toolCallId: 'c8', toolName: 'dock_send', text: 'Your final result reached your parent Work.', isError }], { timestamp: '2026-11-09T08:00:06Z', toolCallId: 'c8', isError, metadata }),
   ]).find((item) => item.kind === 'turn')
   assert.equal(turnEndedBy({ type: 'work_message', to: 'parent', done: true })?.status, 'completed', '交了最终结果的一轮是完成的')
+  assert.equal(turnEndedBy({ type: 'work_message', to: 'parent', unconfirmed: true })?.status, 'unconfirmed', '断线后没有收到确认的结果单独标明')
   assert.equal(turnEndedBy({ type: 'work_message', to: 'parent' })?.status, 'interrupted', '只发了中途消息就停住的一轮仍是未完成')
 }
 

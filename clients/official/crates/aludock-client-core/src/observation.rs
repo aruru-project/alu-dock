@@ -831,7 +831,10 @@ mod tests {
                 .with_host_epoch("epoch")
                 .new_session("work", None, Some("old-host"))
                 .await,
-            Err(ClientError::Protocol(_))
+            Err(ClientError::Action {
+                code: "host_changed",
+                ..
+            })
         ));
         assert!(content.check_target("work", "epoch", 2).unwrap().is_none());
         assert!(

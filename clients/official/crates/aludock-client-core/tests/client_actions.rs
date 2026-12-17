@@ -1,9 +1,9 @@
 #![cfg(unix)]
 
 use aludock_client_core::{
-    AttachmentState, AttachmentUploadScope, ClientError, ConnectionRouter, DockClient,
-    IdentityStore, LocalDockEndpoint, NativeAttachment, RestoredImageScope, SessionContent,
-    SettingKey, SettingUpdate, SettingValue,
+    AttachmentState, AttachmentUploadScope, ClientError, ConnectionRouter, DeliveryMode,
+    DockClient, IdentityStore, LocalDockEndpoint, NativeAttachment, RestoredImageScope,
+    SessionContent, SettingKey, SettingUpdate, SettingValue,
 };
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -11,7 +11,7 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 // #319: the client used a copied setting table and directory preflights to
 // overrule the Host. This peer supplies authoritative results, not a second Host.
 #[tokio::test]
-async fn host_settings_and_command_results_are_usable_without_a_catalog_preflight() {
+async fn settings_and_ordinary_commands_work_directly_but_persistent_needs_a_handler() {
     let directory = std::env::temp_dir().join(format!(
         "ca-{}",
         &uuid::Uuid::new_v4().simple().to_string()[..12]
@@ -60,6 +60,20 @@ async fn host_settings_and_command_results_are_usable_without_a_catalog_prefligh
             (
                 "command.submit",
                 json!({"receipt":{"accepted":true,"operationId":"command","instanceId":"work","kind":"prompt","delivery":"prompt","queued":false,"acceptedAt":"now"},"instance":instance}),
+            ),
+            // With no handler on 23b34fd, /persistent on went to the model.
+            // A prompt template is not an executable command; an old extension is.
+            (
+                "command.catalog",
+                json!({"commands":[{"name":"persistent","source":{"kind":"prompt"},"argumentCompletions":false}],"total":1,"truncated":false}),
+            ),
+            (
+                "command.catalog",
+                json!({"commands":[{"name":"persistent","source":{"kind":"extension"},"argumentCompletions":false}],"total":2,"truncated":true}),
+            ),
+            (
+                "command.submit",
+                json!({"receipt":{"accepted":true,"operationId":"mode","instanceId":"work","kind":"extension_command","delivery":"prompt","queued":false,"acceptedAt":"now"},"instance":instance}),
             ),
             (
                 "queue.dequeue",
@@ -147,7 +161,7 @@ async fn host_settings_and_command_results_are_usable_without_a_catalog_prefligh
             let mut line = String::new();
             let ack = json!({"kind":"hello_ack","version":2,"requestId":hello["requestId"],"catalogSchemaVersion":1,
                 "host":{"hostEpoch":"epoch"},"limits":{"maxLineBytes":65536},
-                "capabilities":["core.v2","extension_ui.tools-expanded.v1","git.branch-footer.v1","instance.keys.v1","instance.display-name.v1","attachments.v1","settings.v1","session.core","command.images.path.v1","queue.control.v1","run.abort.v1","run.abort-restore-queue.v1"]});
+                "capabilities":["core.v2","extension_ui.tools-expanded.v1","git.branch-footer.v1","instance.keys.v1","instance.display-name.v1","attachments.v1","settings.v1","session.core","resources.v1","projection.completeness.v1","command.images.path.v1","queue.control.v1","run.abort.v1","run.abort-restore-queue.v1"]});
             socket
                 .get_mut()
                 .write_all(format!("{ack}\n").as_bytes())
@@ -196,6 +210,15 @@ async fn host_settings_and_command_results_are_usable_without_a_catalog_prefligh
                     .await
                     .unwrap();
                 continue;
+            }
+            if method == "command.catalog" {
+                assert_eq!(
+                    request["params"],
+                    json!({"instanceId":"work","prefix":"persistent"})
+                );
+            }
+            if method == "command.submit" && request["params"]["operationId"] == "mode" {
+                assert_eq!(request["params"]["message"], "/persistent on  two\nlines");
             }
             if method == "command.submit" && request["params"]["operationId"] == "command" {
                 assert_eq!(request["params"]["message"], "/example argument");
@@ -294,6 +317,25 @@ async fn host_settings_and_command_results_are_usable_without_a_catalog_prefligh
             .receipt
             .accepted
     );
+    assert!(matches!(
+        client
+            .submit_message("work", "/persistent on", DeliveryMode::Auto, None)
+            .await,
+        Err(ClientError::Action {
+            code: "persistent_command_unavailable",
+            ..
+        })
+    ));
+    let mode = client
+        .submit_message(
+            "work",
+            "/persistent\ton  two\nlines",
+            DeliveryMode::Auto,
+            Some("mode"),
+        )
+        .await
+        .unwrap();
+    assert_eq!(mode.receipt.kind, "extension_command");
     let images = content.restored_images();
     let scope = RestoredImageScope {
         host_epoch: "epoch".into(),

@@ -703,9 +703,7 @@ function historyTurns(groups: RecordGroup[]): Map<number, HistoryTurn> {
     const endedAt = lastWhere(records, (record) => record !== start && Boolean(record.timestamp))?.timestamp
     const status: ConversationTurnStatus = lastAssistant?.error || lastAssistant?.stopReason === 'error' ? 'failed'
       : lastAssistant?.stopReason === 'aborted' ? 'aborted'
-      // A child Work's turn ends right after it sends its parent the final result (card #666).
-      : position === openers.length - 1 && (!lastAssistant || lastAssistant.stopReason === 'toolUse') && !endsWithFinalResult(records) ? 'interrupted'
-      : 'completed'
+      : finalDelivery(records) ?? (position === openers.length - 1 && (!lastAssistant || lastAssistant.stopReason === 'toolUse') ? 'interrupted' : 'completed')
     const turnId = `turn:${start.recordId}`
     const item: ConversationTurnItem = {
       id: turnId, kind: 'turn', turnId, status,
@@ -747,7 +745,7 @@ function historyTurnOpeners(groups: RecordGroup[]) {
       lastMessage = record
       if (record.kind === 'message' && record.source === 'assistant') { lastAssistant = record; finalResult = false }
     }
-    if (endsWithFinalResult(group.records)) finalResult = true
+    if (finalDelivery(group.records)) finalResult = true
   })
   const openers: number[] = []
   let pending: number | undefined
@@ -760,18 +758,27 @@ function historyTurnOpeners(groups: RecordGroup[]) {
   return { openers, pending, wakePossible: readyForWake() }
 }
 
-/** Delivery anywhere in the final batch ends this turn, regardless of the order
- * in which sibling tools completed. An earlier assistant step cannot finish it. */
-function endsWithFinalResult(records: ConversationRecord[]): boolean {
+function deliveryOf(record: ConversationRecord) {
+  if (record.source !== 'tool' || !isRecord(record.metadata)) return
+  const facts = record.metadata
+  if (facts.workResultDelivered === true) return 'completed'
+  if (facts.type !== 'work_message' || facts.to !== 'parent') return
+  if (!record.isError && facts.done === true) return 'completed'
+  if (facts.unconfirmed === true) return 'unconfirmed'
+}
+
+/** A confirmed result anywhere in the final batch counts, regardless of sibling
+ * order. A lost acknowledgement is neither delivery nor an interrupted turn. */
+function finalDelivery(records: ConversationRecord[]): 'completed' | 'unconfirmed' | undefined {
+  let pending = false
   for (let i = records.length - 1; i >= 0; i--) {
     const record = records[i]!
     if (record.source === 'assistant') break
-    if (record.source !== 'tool' || !isRecord(record.metadata)) continue
-    const facts = record.metadata
-    if (facts.workResultDelivered === true
-      || (!record.isError && facts.type === 'work_message' && facts.to === 'parent' && facts.done === true)) return true
+    const delivery = deliveryOf(record)
+    if (delivery === 'completed') return delivery
+    if (delivery === 'unconfirmed') pending = true
   }
-  return false
+  return pending ? 'unconfirmed' : undefined
 }
 
 function lastWhere<T>(values: T[], predicate: (value: T) => boolean): T | undefined {
@@ -965,19 +972,19 @@ function projectRecordContent(group: RecordGroup) {
   const tools = new Map<string, ToolProjection>()
   const images = new Map<string, ImageItem>()
   for (const record of group.records) {
-    record.content.forEach((block, index) => appendBlock(block, `${record.recordId}-${index}`, group.key, parts, tools, images, record.entryId))
+    record.content.forEach((block, index) => appendBlock(block, `${record.recordId}-${index}`, group.key, parts, tools, images, record))
     if (record.error) parts.push({ id: `${record.recordId}-error`, kind: 'notice', groupId: group.key, tone: 'error', text: record.error })
   }
   return parts
 }
 
-function appendBlock(block: ContentBlock, id: string, groupId: string, output: ConversationProcessItem[], tools: Map<string, ToolProjection>, images: Map<string, ImageItem>, historyEntryId?: string) {
+function appendBlock(block: ContentBlock, id: string, groupId: string, output: ConversationProcessItem[], tools: Map<string, ToolProjection>, images: Map<string, ImageItem>, record: ConversationRecord) {
   if (block.type === 'text') {
     output.push({ id, kind: 'assistant', groupId, text: block.text, time: '' })
   } else if (block.type === 'thinking') {
     output.push({ id, kind: 'thinking', groupId, title: '思考过程', text: block.text })
   } else if (block.type === 'image') {
-    ensureContentImage(block, id, groupId, output, images, historyEntryId)
+    ensureContentImage(block, id, groupId, output, images, record.entryId)
   } else if (block.type === 'tool_call') {
     const tool = ensureTool(tools, output, block.toolCallId, block.toolName, groupId, id)
     tool.item.preview = standardToolCallPreview(block.toolName, block.args)
@@ -987,8 +994,9 @@ function appendBlock(block: ContentBlock, id: string, groupId: string, output: C
   } else if (block.type === 'tool_result') {
     const tool = ensureTool(tools, output, block.toolCallId, block.toolName, groupId, id)
     tool.item.name = block.toolName || tool.item.name
-    tool.item.status = block.isError ? 'error' : 'done'
-    tool.item.summary = block.isError ? '工具调用失败' : '工具调用完成'
+    const unconfirmed = deliveryOf(record) === 'unconfirmed'
+    tool.item.status = unconfirmed ? 'unconfirmed' : block.isError ? 'error' : 'done'
+    tool.item.summary = unconfirmed ? '结果送达未确认' : block.isError ? '工具调用失败' : '工具调用完成'
     const publishedFile = publishedFileFrom(block.publishedFile)
     tool.outputText = block.toolName === 'show_image' ? safeShowImageOutput(block.isError, publishedFile) : block.text
     const nestedCalls = nestedCallsFrom(block.nestedCalls)

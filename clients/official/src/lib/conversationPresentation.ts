@@ -137,7 +137,8 @@ function lastTurnSection(sections: ConversationSection[]): ConversationTurnSecti
 }
 
 function applyTurnFacts(section: ConversationTurnSection, turn: ConversationTurnItem) {
-  section.status = turn.status
+  // A generic run settlement does not confirm that the parent received the result.
+  if (!turn.continuation || section.status !== 'unconfirmed') section.status = turn.status
   if (turn.startedAt && !section.startedAt) section.startedAt = turn.startedAt
   if (turn.status === 'running') delete section.endedAt
   else if (turn.endedAt) section.endedAt = turn.endedAt
@@ -244,6 +245,7 @@ export function turnStatusLabel(status: ConversationTurnStatus): string {
     case 'failed': return '失败'
     case 'aborted': return '已中止'
     case 'interrupted': return '未完成'
+    case 'unconfirmed': return '结果送达未确认'
     default: return ''
   }
 }
