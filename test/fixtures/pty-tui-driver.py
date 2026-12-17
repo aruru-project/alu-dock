@@ -754,22 +754,23 @@ def main() -> int:
                 os.write(fd, b"\x1b[A\r")
                 time.sleep(0.1)
                 read_available(fd, output, 0.05)
-            elif action in ("model-search", "model-disconnect"):
+            elif action in ("model-search", "model-disconnect", "model-replaced"):
                 os.write(fd, b"/model\r")
                 picker_deadline = time.monotonic() + 4
                 while b"Search:" not in output and time.monotonic() < picker_deadline:
                     if read_available(fd, output, 0.05) < 0:
                         break
-                if action == "model-disconnect" and ready_file:
+                if action in ("model-disconnect", "model-replaced") and ready_file:
                     with open(ready_file + ".picker", "w", encoding="utf-8") as marker:
                         marker.write("picker\n")
+                    updated = b"Fresh conversation" if action == "model-replaced" else b"Live updates resumed"
                     disconnect_deadline = time.monotonic() + 8
-                    while b"fresh conversation view" not in output and time.monotonic() < disconnect_deadline:
+                    while updated not in output and time.monotonic() < disconnect_deadline:
                         if read_available(fd, output, 0.05) < 0:
                             break
                 os.write(fd, b"local\r")
                 selected_deadline = time.monotonic() + 4
-                selected_marker = b"Model changed to fixture/local"
+                selected_marker = b"session changed" if action == "model-replaced" else b"Model changed to fixture/local"
                 while selected_marker not in output and time.monotonic() < selected_deadline:
                     if read_available(fd, output, 0.05) < 0:
                         break

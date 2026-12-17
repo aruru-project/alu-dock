@@ -140,6 +140,7 @@ export async function runDockTui(
   let commands: CommandDto[] = [];
   let terminalProgressEnabled = false;
   let replacementHistoryGeneration: number | undefined;
+  let replacementMenuNotice: string | undefined;
   let replacementBufferedEvents: DockEvent[] = [];
   let navigationHistoryToken: string | undefined;
   let navigationBufferedEvents: DockEvent[] = [];
@@ -251,6 +252,7 @@ export async function runDockTui(
       initialHistoryLoading = false;
       initialBufferedEvents = [];
       replacementHistoryGeneration = event.runtimeGeneration;
+      replacementMenuNotice = undefined;
       replacementBufferedEvents = [event];
       conversation.reset();
       conversation.addNotice("Loading replacement session history…");
@@ -909,12 +911,15 @@ export async function runDockTui(
   }
 
   async function chooseModel(): Promise<void> {
+    const generation = instance.runtimeGeneration;
     blockEditorSubmit();
     showStatus("loading models");
     try {
       const catalog = await client.models(instance.id);
+      if (!stillInSession(generation, localCommands.model, catalog.instance)) return;
       if (catalog.truncated) conversation.addNotice(`Showing ${catalog.models.length} of ${catalog.total} models.`, true);
       const selected = await showModelPicker(catalog.models);
+      if (!stillInSession(generation, localCommands.model)) return;
       if (selected) await switchModel(selected.provider, selected.id);
       else showStatus("model unchanged");
     } catch (error) {
@@ -1190,9 +1195,13 @@ export async function runDockTui(
     }
   }
 
-  function stillInSession(generation: number, command: string): boolean {
-    if (generation === instance.runtimeGeneration) return true;
-    conversation.addNotice(`The session changed. Run ${command} again in the current session.`, true);
+  // A picker can outlive its session, even while its initial list is still loading.
+  function stillInSession(generation: number, command: string, page?: InstanceSnapshot): boolean {
+    if (generation === instance.runtimeGeneration && (!page || page.runtimeGeneration === generation)) return true;
+    const notice = `The session changed. Run ${command} again in the current session.`;
+    // A fast confirmation may arrive while the new transcript is still replacing the loading notice.
+    if (replacementHistoryGeneration !== undefined) replacementMenuNotice = notice;
+    conversation.addNotice(notice, true);
     tui.requestRender();
     return false;
   }
@@ -1281,11 +1290,13 @@ export async function runDockTui(
   }
 
   async function chooseTools(): Promise<void> {
+    const generation = instance.runtimeGeneration;
     blockEditorSubmit();
     showStatus("loading tools");
     tui.requestRender();
     try {
       const catalog = await client.tools(instance.id);
+      if (!stillInSession(generation, localCommands.tools, catalog.instance)) return;
       let tools = catalog.tools;
       if (catalog.truncated) conversation.addNotice(`Showing ${tools.length} of ${catalog.total} tools.`, true);
       while (true) {
@@ -1295,11 +1306,13 @@ export async function runDockTui(
           undefined,
           "Enter toggles · Esc done",
         );
+        if (!stillInSession(generation, localCommands.tools)) return;
         if (selected === undefined) break;
         const active = new Set(tools.filter((tool) => tool.active).map((tool) => tool.name));
         if (active.has(selected)) active.delete(selected); else active.add(selected);
         if (!requireCoherentControl()) return;
         const result = await client.setActiveTools(instance.id, [...active].sort());
+        if (!stillInSession(generation, localCommands.tools, result.instance)) return;
         tools = result.tools;
         if (result.truncated) conversation.addNotice(`Showing ${tools.length} of ${result.total} tools.`, true);
         showStatus(`tool ${selected} toggled`);
@@ -1330,17 +1343,20 @@ export async function runDockTui(
   }
 
   async function chooseThinking(): Promise<void> {
+    const generation = instance.runtimeGeneration;
     blockEditorSubmit();
     showStatus("loading thinking levels");
     tui.requestRender();
     try {
       const result = await client.models(instance.id);
+      if (!stillInSession(generation, localCommands.thinking, result.instance)) return;
       const selected = await showFixedActions(
         "Thinking preference",
         [thinkingSummary(instance.executor)],
         result.availableThinkingLevels.map((level) => ({ value: level, label: level })),
         instance.executor.thinkingLevel,
       );
+      if (!stillInSession(generation, localCommands.thinking)) return;
       if (selected && isThinkingLevel(selected)) await switchThinking(selected);
       else showStatus("thinking unchanged");
     } catch (error) { showError(error); }
@@ -1965,7 +1981,6 @@ export async function runDockTui(
     ]);
     if (replacementHistoryGeneration !== generation) return;
 
-    conversation.reset();
     let reconciled: DockEvent[] = [];
     if (projectionLoad.status === "fulfilled") {
       const projection = projectionLoad.value;
@@ -1996,6 +2011,7 @@ export async function runDockTui(
       }
       status.update(instance);
       restoreTerminalTitle();
+      conversation.reset();
       conversation.applyHistory(historyEntries, false);
       conversation.applyReplay(reconciled, false);
       if (!full.ok) conversation.addNotice("Some earlier messages could not be reloaded. The messages shown here are ready to use; run /reload to try again.", true);
@@ -2005,11 +2021,14 @@ export async function runDockTui(
       replacementBufferedEvents = [];
       replacementHistoryGeneration = undefined;
       reconciled = reconcileFlowingEvents([], buffered);
+      conversation.reset();
       conversation.addNotice("Conversation history could not be reloaded. Run /reload to try again.", true);
       conversation.applyReplay(reconciled, false);
       conversation.setToolsExpanded(instance.toolsExpanded);
     }
 
+    if (replacementMenuNotice) conversation.addNotice(replacementMenuNotice, true);
+    replacementMenuNotice = undefined;
     if (settingsLoad.status === "fulfilled") {
       settings = settingsLoad.value.settings;
       for (const setting of settings) applyLiveSetting(setting.key, setting.value);

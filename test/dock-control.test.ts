@@ -1740,6 +1740,32 @@ test("SSH TUI recovers a dropped event stream from its accepted cursor without r
   assert.equal((await client.status(created.id)).lifecycle, "active");
 });
 
+// Persistent review: an older /model picker switched another window's new session
+// to an ordinary model and turned off the Persistent mode chosen in that window.
+test("SSH TUI leaves the new session's model alone when a previous session's picker is confirmed", async (context) => {
+  const harness = await createHarness();
+  context.after(() => cleanupHarness(harness));
+  await harness.host.start();
+  const client = new DockClient({ socketPath: harness.socketPath });
+  const work = await client.create(harness.directory, "Original conversation");
+  harness.sessions.get(work.id)!.settle("done");
+  await harness.registry.get(work.id).waitForIdle();
+  const readyFile = join(harness.directory, "model-ready");
+  const pending = runPtyTui([
+    process.execPath, join(process.cwd(), "dist/src/cli.js"),
+    "--socket", harness.socketPath, "attach", work.id,
+  ], "model-replaced", readyFile);
+  await waitForPath(`${readyFile}.picker`);
+  await client.newSession(work.id);
+  await client.nameSession(work.id, "Fresh conversation");
+
+  const pty = await pending;
+  const output = Buffer.from(pty.output, "base64").toString("utf8");
+  assert.equal(pty.status, 0, output.slice(-2000));
+  assert.equal((await client.status(work.id)).executor.model?.id, "default");
+  assert.match(output, /session changed.*\/model/u);
+});
+
 test("SSH TUI resets from authoritative bootstrap and restores control when stream recovery has a replay gap", async (context) => {
   const harness = await createHarness();
   context.after(() => cleanupHarness(harness));
@@ -4019,7 +4045,7 @@ interface PtyTuiResult {
 
 async function runPtyTui(
   command: string[],
-  action: "detach" | "work-responsive" | "hub-exit" | "hub-click-leave" | "hub-narrow" | "hub-signal" | "hub-signal-inventory" | "hub-new" | "hub-continue" | "hub-mouse-continue" | "hub-history" | "hub-history-forget" | "hub-adopt" | "editor" | "abort" | "queue-restore" | "queue-inflight" | "transport-close" | "stream-recover" | "external-stop" | "compact-detach" | "compact-queue" | "stage3" | "stage6" | "tree-branch-roundtrip" | "model-search" | "model-disconnect" | "history-flow" | "history-live-flow" | "flow-frame-stability" | "tool-fold" | "activity-stability" | "activity-streaming" | "command-handled" | "work-native-mouse" | "extension-dialogs" | "extension-replacement" | "extension-pending-attach" | "extension-response-retry" | "extension-reconnect" | "extension-refresh" | "extension-ended-meanwhile" | "context-changes" | "work-message-refresh" = "detach",
+  action: "detach" | "work-responsive" | "hub-exit" | "hub-click-leave" | "hub-narrow" | "hub-signal" | "hub-signal-inventory" | "hub-new" | "hub-continue" | "hub-mouse-continue" | "hub-history" | "hub-history-forget" | "hub-adopt" | "editor" | "abort" | "queue-restore" | "queue-inflight" | "transport-close" | "stream-recover" | "external-stop" | "compact-detach" | "compact-queue" | "stage3" | "stage6" | "tree-branch-roundtrip" | "model-search" | "model-disconnect" | "model-replaced" | "history-flow" | "history-live-flow" | "flow-frame-stability" | "tool-fold" | "activity-stability" | "activity-streaming" | "command-handled" | "work-native-mouse" | "extension-dialogs" | "extension-replacement" | "extension-pending-attach" | "extension-response-retry" | "extension-reconnect" | "extension-refresh" | "extension-ended-meanwhile" | "context-changes" | "work-message-refresh" = "detach",
   readyFile?: string,
   workingDirectory = process.cwd(),
 ): Promise<PtyTuiResult> {
