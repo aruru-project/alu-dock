@@ -1,10 +1,14 @@
 import assert from "node:assert/strict";
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
-import { createServer } from "node:net";
+import { once } from "node:events";
+import { existsSync } from "node:fs";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { createConnection, createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test, { type TestContext } from "node:test";
 
+import { AttachmentService } from "../src/control/attachment-service.js";
+import { AttachmentStorageState } from "../src/control/attachment-storage-state.js";
 import { DockClient } from "../src/control/dock-client.js";
 import { DockHost } from "../src/control/dock-host.js";
 import { DockRegistry, type InstanceFactory, type InstanceFactoryInput } from "../src/control/dock-registry.js";
@@ -18,7 +22,7 @@ import { startNativeTeam } from "./support/native-team.js";
 import { waitFor } from "./support/plan-goal-provider.js";
 import { DelayedAgentWorkerConnection } from "./support/delayed-agent-worker.js";
 
-async function machinePair(context: TestContext, remoteFactory?: InstanceFactory) {
+async function machinePair(context: TestContext, remoteFactory?: InstanceFactory, via?: (port: number) => Promise<number>) {
   const root = await mkdtemp(join(tmpdir(), "dock-mail-"));
   const state = new MainMachineState(join(root, "main"), "Main");
   await state.initialize();
@@ -52,34 +56,126 @@ async function machinePair(context: TestContext, remoteFactory?: InstanceFactory
   const local: MainMachineDockToolsPort = new MainMachineDockToolsPort({
     local: () => registry, authority: () => authority,
   });
-  const registry = new DockRegistry(factory, undefined, { dockToolsHostPort: local });
+  const storage = (host: string) => new AttachmentService(new AttachmentStorageState(join(root, host, "storage"), join(root, host, "files")));
+  const mainFiles = storage("main"), remoteFiles = storage("sub");
+  const registry = new DockRegistry(factory, undefined, { dockToolsHostPort: local, attachmentHostPort: mainFiles });
   const controller = new MainMachineController({
     state, settingsState: settings, bindAddress: "127.0.0.1", mainHostEpoch: registry.hostEpoch, localSnapshots: () => registry.list(),
     invokeDockTool: (...args) => authority.invoke(...args),
   });
-  main = new DockHost({ socketPath: join(root, "main.sock"), registry, remoteInstances: controller });
+  main = new DockHost({ socketPath: join(root, "main.sock"), registry, remoteInstances: controller, attachmentService: mainFiles });
   const client = new DockClient({ socketPath: main.socketPath });
   authority = new MainMachineDockToolsAuthority({
-    controller: () => controller, instances: () => main.instanceDirectory(), localClient: client, deliverLocalNotification: (id, notice) => registry.get(id).deliverObservation(notice),
+    controller: () => controller, instances: () => main.instanceDirectory(), meetings: () => main.meetings,
+    localClient: client, deliverLocalNotification: (id, notice) => registry.get(id).deliverObservation(notice),
   });
   const upstream: SubHostMachineConnection = new SubHostMachineConnection({
-    state: subState, address: "127.0.0.1", port: address.port, hostEpoch: "other",
+    state: subState, address: "127.0.0.1", port: via ? await via(address.port) : address.port, hostEpoch: "other",
     snapshots: () => remote.list(), acceptProtocolSocket: (socket) => sub.acceptProtocolSocket(socket),
     watchTarget: (id, finished) => remote.watchTarget(id, finished),
     onWorkAddresses: addresses => remote.receiveMainAddresses(addresses),
     workDelivery: (input, identity) => remote.deliverWork(input, identity),
   });
   const away: SubHostDockToolsPort = new SubHostDockToolsPort({ upstream, local: () => remote });
-  const remote = new DockRegistry(remoteFactory ?? factory, undefined, { hostEpoch: "other", dockToolsHostPort: away });
-  sub = new DockHost({ socketPath: join(root, "other.sock"), registry: remote, listen: false });
+  const remote = new DockRegistry(remoteFactory ?? factory, undefined, { hostEpoch: "other", dockToolsHostPort: away, attachmentHostPort: remoteFiles });
+  sub = new DockHost({ socketPath: join(root, "other.sock"), registry: remote, listen: false, attachmentService: remoteFiles });
   context.after(async () => {
     await upstream.stop(); await sub.stop(); await main.stop(); await rm(root, { recursive: true, force: true });
   });
   await main.start(); await sub.start(); await upstream.start();
   for (let attempt = 0; attempt < 200 && !upstream.connected(); attempt++) await new Promise(resolve => setTimeout(resolve, 10));
   assert.ok(upstream.connected());
-  return { root, client, local, remote, away, workers, upstream };
+  return { root, client, local, remote, away, workers, upstream, remoteFiles };
 }
+
+async function remoteMeeting(context: TestContext, via?: (port: number) => Promise<number>) {
+  const team = await startNativeTeam(context, ["reviewer"], { prefix: "meeting-away-" });
+  const extensions = join(team.agentDir, "extensions");
+  await mkdir(extensions, { recursive: true });
+  await writeFile(join(extensions, "hold.ts"), `
+import { writeFileSync } from "node:fs";
+export default pi => pi.registerTool({
+  name: "hold", label: "Hold", description: "Wait for cancellation", parameters: { type: "object", properties: {} },
+  async execute(id, args, signal) {
+    writeFileSync("started", "");
+    await new Promise(resolve => signal.addEventListener("abort", resolve, { once: true }));
+    writeFileSync("cancelled", "");
+    return { content: [], details: {} };
+  }
+});`);
+  const pair = await machinePair(context, input => createPiInstance({
+    ...input, agentDir: team.agentDir, sessionDir: team.sessionDir, workerEnvironment: team.environment,
+  }), via);
+  const { client } = pair;
+  const hostId = (await client.machines()).machines.find(item => item.kind === "subhost")!.hostId;
+  const { id: instanceId } = await client.create(team.cwd, "Reviewer", "review", undefined, hostId);
+  const { id: meetingId } = await client.actMeeting({ kind: "create", title: "选址", mode: "auto" });
+  await client.actMeeting({ kind: "invite", meetingId, instanceId, name: "顾问", automatic: true });
+  await client.actMeeting({ kind: "post", meetingId, text: "请推荐地点" });
+  const first = await team.providers.reviewer.request(0);
+  return { ...pair, first, team, meetingId, instanceId };
+}
+
+test("远端成员掉线时停下会议工具，重连后主人可用新附件再次点名", { timeout: 35_000 }, async context => {
+  const { client, first, team, meetingId, instanceId, remoteFiles, remote, upstream } = await remoteMeeting(context);
+  first.tools({ id: "wait", name: "hold", arguments: {} });
+  await waitFor(() => existsSync(join(team.cwd, "started")), "会议工具没有启动");
+  await upstream.stop();
+  await waitFor(async () => (await client.meeting(meetingId)).room.state === "quiet", "会场还在等待已掉线的成员");
+  await waitFor(() => existsSync(join(team.cwd, "cancelled")), "远端会议工具仍在运行");
+  await upstream.start();
+  await waitFor(() => upstream.connected(), "机器没有重新连接");
+  const path = join(team.root, "places.txt");
+  await writeFile(path, "公园免费");
+  const { attachment } = await client.uploadFile(path);
+  await client.actMeeting({ kind: "post", meetingId, targetId: instanceId, text: "看一下备选地址", attachments: [attachment.fileId] });
+  const next = await team.providers.reviewer.request(1);
+  const sourceId = remote.list()[0]!.id;
+  const files = await remoteFiles.accessAttachments(sourceId, { type: "list" });
+  assert.ok(files.type === "list" && files.attachments.length === 1);
+  const { fileId } = files.attachments[0]!;
+  assert.ok(JSON.stringify(next.body.messages).includes(fileId), "成员需要收到本机能读取的附件编号");
+  const copy = await remoteFiles.accessAttachments(sourceId, { type: "resolve", fileId });
+  assert.ok(copy.type === "resolve");
+  assert.equal(await readFile(copy.path, "utf8"), "公园免费");
+  next.tools({ id: "recommend", name: "dock_meeting", arguments: { action: "speak", text: "去公园" } });
+  await waitFor(async () => (await client.meeting(meetingId)).entries.some(e => e.author?.instanceId === instanceId && e.text === "去公园"), "未收到重连后的公开意见");
+
+  await client.prompt(instanceId, "单独说说天气");
+  const privateReply = await team.providers.reviewer.request(2);
+  await upstream.stop();
+  privateReply.text("晴天");
+  await waitFor(() => remote.get(sourceId).lastAgentReply() === "晴天", "掉线后原 Work 的私人任务未能完成");
+});
+
+test("旧连接半开时，换线后会场不再等待已经结束的远端回应", { timeout: 35_000 }, async context => {
+  // Lose the finish notification, but keep Main's side open until the next inventory takes over.
+  let partition!: () => void, dropSubHost!: () => Promise<void>;
+  const { client, first, meetingId, remote, upstream } = await remoteMeeting(context, async port => {
+    const relay = createServer(sub => {
+      const main = createConnection(port, "127.0.0.1");
+      sub.on("error", () => {}); main.on("error", () => {});
+      sub.pipe(main).pipe(sub);
+      partition = () => { sub.unpipe(main); main.unpipe(sub); };
+      dropSubHost = async () => { sub.destroy(); await once(relay, "connection"); };
+      context.after(() => { sub.destroy(); main.destroy(); });
+    });
+    await new Promise<void>(resolve => relay.listen(0, "127.0.0.1", resolve));
+    context.after(() => { relay.close(); });
+    const address = relay.address(); assert.ok(address && typeof address !== "string");
+    return address.port;
+  });
+  partition();
+  const member = remote.get(remote.list()[0]!.id);
+  first.text("没有提交公开意见");
+  await waitFor(() => member.snapshot().execution === "idle" && member.lastAgentReply() === "没有提交公开意见", "远端回应未结束");
+  assert.equal((await client.meeting(meetingId)).room.seats[0]?.status, "thinking");
+  await dropSubHost();
+  await waitFor(() => upstream.connected(), "机器没有换线");
+  const { room } = await client.meeting(meetingId);
+  assert.equal(room.seats[0]?.status, "unavailable");
+  assert.equal(room.state, "quiet");
+});
 
 // A child named after a peer used to intercept even mail sent to the peer's full ID.
 // Exercise the SubHost's local fast path as well as Main's global name resolution.

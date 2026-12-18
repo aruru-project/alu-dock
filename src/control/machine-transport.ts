@@ -69,9 +69,15 @@ export function supportsMachineV2(socket: Pick<TLSSocket, "alpnProtocol">): bool
   return socket.alpnProtocol === MACHINE_V2 || socket.alpnProtocol === MACHINE_MEETINGS;
 }
 
-function needsMachineV2(request: DockToolsRequest): boolean {
-  return request.type === "send" || request.type === "spawn" || request.type === "persistent"
+function supportsDockTool(socket: TLSSocket, request: DockToolsRequest): boolean {
+  if (request.type === "meeting") return socket.alpnProtocol === MACHINE_MEETINGS;
+  const needsV2 = request.type === "send" || request.type === "spawn" || request.type === "persistent"
     || (request.type === "create" && (request.task !== undefined || request.persistent === true));
+  return !needsV2 || supportsMachineV2(socket);
+}
+
+function supportsWorkMessage(socket: TLSSocket, message: WorkDelivery["message"]): boolean {
+  return message.meeting || message.meetingInterrupt ? socket.alpnProtocol === MACHINE_MEETINGS : supportsMachineV2(socket);
 }
 
 const UPDATE_FOR_MESSAGES = "This request needs a newer version of Alu Dock. Update Main and the other Machine, then try again.";
@@ -260,6 +266,7 @@ interface MainConnection {
   lastSeenAt: number;
   candidateOrdinal: number;
   closed: boolean;
+  lost: AbortController;
   inventory?: InventoryTransfer;
   /** An older inventory can finish arriving after a successful create. */
   awaitingFirstReport?: Set<string>;
@@ -543,12 +550,10 @@ export class MainMachineController implements RemoteInstanceDirectory {
     if (!supportsMachineV2(connection.socket)) throw new Error(UPDATE_FOR_MESSAGES);
   }
 
-  async deliverWork(input: WorkDelivery): Promise<WorkDeliveryReceipt> {
-    const result = await this.workAction(input.instanceId, (binding, requestId) => {
-      this.requireWorkMessages(binding.machineId);
-      if ((input.message.meeting || input.message.meetingInterrupt) && this.liveConnection(binding.machineId)?.socket.alpnProtocol !== MACHINE_MEETINGS) {
-        throw new Error(UPDATE_FOR_MESSAGES);
-      }
+  async deliverWork(input: WorkDelivery, onLink?: (lost: AbortSignal) => void): Promise<WorkDeliveryReceipt> {
+    const result = await this.workAction(input.instanceId, (binding, requestId, connection) => {
+      if (!supportsWorkMessage(connection.socket, input.message)) throw new Error(UPDATE_FOR_MESSAGES);
+      onLink?.(connection.lost.signal);
       const delivery = { ...input, instanceId: binding.route.nativeInstanceId };
       const { from } = input.message;
       // Peers address one another by Main's IDs. A child and its local parent use their own
@@ -603,14 +608,14 @@ export class MainMachineController implements RemoteInstanceDirectory {
     }));
   }
 
-  private async workAction(instanceId: string, build: (binding: RemoteInstanceBinding, requestId: string) =>
+  private async workAction(instanceId: string, build: (binding: RemoteInstanceBinding, requestId: string, connection: MainConnection) =>
     Extract<MachineWireRecord, { kind: "machine_child_action" | "machine_work_message" }>): Promise<DockToolsResult> {
     const binding = this.instanceBindings.get(instanceId);
     if (!binding) throw new Error("That Work is no longer available. Check it with dock_list.");
     const connection = this.liveConnection(binding.machineId);
     if (!connection) throw new Error("That Work's Machine is offline. Reconnect it and try again.");
     const requestId = randomUUID();
-    const record = build(binding, requestId);
+    const record = build(binding, requestId, connection);
     const result = await new Promise<DockToolsResult>((resolve, reject) => {
       connection.workActions.set(requestId, { resolve, reject });
       void writeMachine(connection.socket, record).catch((error: unknown) => {
@@ -1118,6 +1123,7 @@ export class MainMachineController implements RemoteInstanceDirectory {
     if (connection.closed) return;
     connection.closed = true;
     if (this.connections.get(connection.machine.id) === connection) this.connections.delete(connection.machine.id);
+    connection.lost.abort();
     for (const stream of connection.streams.values()) { stream.fileTransit?.close(); stream.recordTransit?.close();stream.recordInput?.cancel();stream.recordOutput?.cancel(); stream.ended(); }
     connection.streams.clear();
     for (const question of connection.modelQuestions.values()) question.abort();
@@ -1180,6 +1186,9 @@ export class MainMachineController implements RemoteInstanceDirectory {
       if (!previous && this.connections.size >= MAX_MACHINE_CONNECTIONS - 1) throw new Error("Machine connection capacity is full");
       this.connections.set(connection.machine.id, connection);
       this.latestInstalledCandidate.set(connection.machine.id, connection.candidateOrdinal);
+      // The new inventory can keep every route online, but cannot recover a
+      // meeting result lost on the old link. Retire only its pending turns.
+      previous?.lost.abort();
       previous?.socket.destroy();
       return reconciled;
     });
@@ -1219,7 +1228,7 @@ export class MainMachineController implements RemoteInstanceDirectory {
       this.nextCandidateOrdinal += 1;
       return { machine, candidateOrdinal: this.nextCandidateOrdinal };
     });
-    return { machine: admitted.machine, socket, hostEpoch: hello.hostEpoch, streams: new Map(), lastSeenAt: Date.now(), candidateOrdinal: admitted.candidateOrdinal, closed: false, modelQuestions: new Map(), modelAnswers: Promise.resolve(), watches: new Map(), workActions: new Map() };
+    return { machine: admitted.machine, socket, hostEpoch: hello.hostEpoch, streams: new Map(), lastSeenAt: Date.now(), candidateOrdinal: admitted.candidateOrdinal, closed: false, lost: new AbortController(), modelQuestions: new Map(), modelAnswers: Promise.resolve(), watches: new Map(), workActions: new Map() };
   }
 
   private async consumeMainRecord(connection: MainConnection, record: MachineWireRecord): Promise<void> {
@@ -1252,7 +1261,8 @@ export class MainMachineController implements RemoteInstanceDirectory {
       void (async () => {
         try {
           // An older source would reject the new receipt and drop its entire machine link.
-          if (needsMachineV2(record.request) && !supportsMachineV2(connection.socket)) throw new Error(UPDATE_FOR_MESSAGES);
+          if (record.request.type === "meeting" && connection.lost.signal.aborted) return;
+          if (!supportsDockTool(connection.socket, record.request)) throw new Error(UPDATE_FOR_MESSAGES);
           const result = await invokeDockTool(source.mainInstanceId, connection.machine.id, record.request);
           await writeMachine(connection.socket, { kind: "machine_tool_response", requestId: record.requestId, ok: true, result });
         } catch (error) {
@@ -1820,6 +1830,8 @@ export class SubHostMachineConnection {
   private readonly readyWaiters = new Set<() => void>();
   private readonly observationSinks = new Map<string, ObservationDeliverySink>();
   private readonly targetWatches = new Map<string, () => void>();
+  /** Only an invitation can be withdrawn on disconnect. Never abort an entire Work. */
+  private readonly meetingStops = new Map<string, WorkDelivery>();
   private record: SubHostUpstreamRecord | undefined;
   private lastInventory = "";
   private mainHostEpoch: string | undefined;
@@ -1888,6 +1900,10 @@ export class SubHostMachineConnection {
   private failOutstanding(): void {
     for (const unsubscribe of this.targetWatches.values()) unsubscribe();
     this.targetWatches.clear();
+    for (const stop of this.meetingStops.values()) {
+      void this.options.workDelivery?.(stop).catch(() => { /* Worker already gone. */ });
+    }
+    this.meetingStops.clear();
     for (const pending of this.toolRequests.values()) pending.reject(new Error("Main went offline before the Dock tool completed"));
     this.toolRequests.clear();
     for (const pending of this.aliasRequests.values()) pending.reject(new Error("Main went offline while matching that name. Use the full child Work ID."));
@@ -1921,17 +1937,18 @@ export class SubHostMachineConnection {
     });
   }
 
-  invokeDockTool(sourceNativeId: string, request: DockToolsRequest): Promise<DockToolsResult> {
+  async invokeDockTool(sourceNativeId: string, request: DockToolsRequest): Promise<DockToolsResult> {
     const socket = this.socket;
-    if (!this.ready || !socket || socket.destroyed) return Promise.reject(new Error("Main is offline. Reconnect it before using Dock tools."));
-    if ((needsMachineV2(request) && !supportsMachineV2(socket)) || (request.type === "meeting" && socket.alpnProtocol !== MACHINE_MEETINGS)) {
-      return Promise.reject(new Error(UPDATE_FOR_MESSAGES));
-    }
+    if (!this.ready || !socket || socket.destroyed) throw new Error("Main is offline. Reconnect it before using Dock tools.");
+    if (!supportsDockTool(socket, request)) throw new Error(UPDATE_FOR_MESSAGES);
     const requestId = randomUUID();
-    return new Promise<DockToolsResult>((resolve, reject) => {
+    const result = await new Promise<DockToolsResult>((resolve, reject) => {
       this.toolRequests.set(requestId, { resolve, reject });
       void writeMachine(socket, { kind: "machine_tool_request", requestId, sourceNativeId, request }).catch((error) => { this.toolRequests.delete(requestId); reject(error instanceof Error ? error : new Error(String(error))); });
     });
+    if (request.type === "meeting" && "ticket" in request.call && result.type === "meeting"
+      && "accepted" in result.result && result.result.accepted) this.releaseMeeting(sourceNativeId, request.call.ticket);
+    return result;
   }
 
   /** A child Work here tells its parent, the resident assistant on Main, something; done once Main delivered it (card #676). */
@@ -2016,7 +2033,12 @@ export class SubHostMachineConnection {
 
   attachObservationSink(sourceNativeId: string, sink: ObservationDeliverySink): () => void {
     this.observationSinks.set(sourceNativeId, sink);
-    return () => { if (this.observationSinks.get(sourceNativeId) === sink) this.observationSinks.delete(sourceNativeId); };
+    return () => {
+      if (this.observationSinks.get(sourceNativeId) !== sink) return;
+      this.observationSinks.delete(sourceNativeId);
+      // The Registry detaches this Work's sink when its Worker goes away.
+      this.meetingStops.delete(sourceNativeId);
+    };
   }
 
   private async connectOnce(): Promise<void> {
@@ -2164,6 +2186,32 @@ export class SubHostMachineConnection {
     catch {}
   }
 
+  private releaseMeeting(id: string, ticket: string): void {
+    if (this.meetingStops.get(id)?.message.meetingInterrupt === ticket) this.meetingStops.delete(id);
+  }
+
+  private async receiveWork(socket: TLSSocket, { delivery, mainIdentity }: Extract<MachineWireRecord, { kind: "machine_work_message" }>): Promise<WorkDeliveryReceipt> {
+    const { instanceId, message } = delivery;
+    if (!this.options.workDelivery || !supportsWorkMessage(socket, message)) throw new Error(UPDATE_FOR_MESSAGES);
+    if (message.meeting) {
+      if (socket !== this.socket || socket.destroyed) throw new Error("Meeting connection lost");
+      // Register before delivery: the Worker can start even if its receipt never
+      // reaches Main. Local Work mail orders an interrupt behind the invitation.
+      this.meetingStops.set(instanceId, {
+        instanceId, operationId: randomUUID(),
+        message: { type: "message", from: message.from, text: message.text, meetingInterrupt: message.meeting.ticket },
+      });
+    }
+    try {
+      const receipt = await this.options.workDelivery(delivery, mainIdentity);
+      if (message.meetingInterrupt) this.releaseMeeting(instanceId, message.meetingInterrupt);
+      return receipt;
+    } catch (error) {
+      if (message.meeting) this.releaseMeeting(instanceId, message.meeting.ticket);
+      throw error;
+    }
+  }
+
   private async consumeSubHostRecord(socket: TLSSocket, record: MachineWireRecord): Promise<void> {
     this.lastMainRecordAt = Date.now();
     if (record.kind === "machine_pong") return;
@@ -2251,8 +2299,7 @@ export class SubHostMachineConnection {
         try {
           let result: DockToolsResult;
           if (record.kind === "machine_work_message") {
-            if (!supportsMachineV2(socket) || !this.options.workDelivery) throw new Error(UPDATE_FOR_MESSAGES);
-            result = await this.options.workDelivery(record.delivery, record.mainIdentity);
+            result = await this.receiveWork(socket, record);
           } else {
             if (!this.options.childActions) throw new Error("This Machine does not run child Works for Main.");
             result = await this.options.childActions(record.parent, record.childNativeId, record.request);
