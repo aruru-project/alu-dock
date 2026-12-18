@@ -455,6 +455,7 @@ async function serve(socketPath: string, socketExplicit: boolean, args: string[]
       dockToolsAuthority = new MainMachineDockToolsAuthority({
         controller: () => remoteInstances as MainMachineController,
         instances: () => host.instanceDirectory(),
+        meetings: () => host.meetings,
         localClient,
         deliverLocalNotification: (sourceMainId, notification) => registry.get(sourceMainId).deliverObservation(notification),
         isResidentAssistant: (sourceMainId) => registry.isResidentAssistant(sourceMainId),

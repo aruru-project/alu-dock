@@ -1,4 +1,6 @@
 import { observationStatus } from "./instance-observation-service.js";
+import { MeetingService } from "./meeting-service.js";
+import { MEETING_CAPABILITY } from "./protocol.js";
 import { InstanceRecordChannel, recordEvent } from "./instance-record-delivery.js";
 import { usesInstanceRecords, INSTANCE_RECORDS_CAPABILITY } from "./protocol.js";
 import { writeTransferBytes } from "./file-channel.js";
@@ -177,6 +179,7 @@ export class DockHost {
   readonly socketPath: string;
   readonly statePath: string;
   readonly registry: DockRegistry;
+  readonly meetings: MeetingService;
   readonly hostEpoch: string;
   readonly startedAt: string;
 
@@ -228,6 +231,7 @@ export class DockHost {
     this.startedAt = options.registry.startedAt;
     this.operationLedger = new OperationLedger(options.operationReceiptCapacity);
     this.instanceManager = new InstanceManager(this.registry, this.operationLedger, options.attachmentService, options.remoteInstances);
+    this.meetings = new MeetingService(this.instanceManager, this.socketPath, options.statePath, options.attachmentService);
     const systemPort = {
       systemCatalog: (cwd: string, _hostId?: string, cursor?: import("./protocol.js").SystemCatalogCursor, limit?: number) => requireSystems().catalog(cwd, cursor, limit),
       systemContent: (cwd: string, id: string, _hostId?: string, offset?: number, revision?: string) => requireSystems().content(cwd, id, offset, revision),
@@ -253,6 +257,8 @@ export class DockHost {
       create: (input) => this.operationLedger.run(systemToolOperation(input.operationId, "intent"), "dock.create", input, () => createDockSystem(systemPort, input)),
       system: (input) => readDockSystem(systemPort, input),
       send: (input) => this.instanceManager.deliverWork(input),
+      meeting: (id, request) => this.meetings.tool(id, request),
+      sourceOff: id => this.meetings.unavailable(id),
     });
     this.faultDrainTimeoutMs = Math.max(1, options.faultDrainTimeoutMs ?? 5_000);
     this.initialize = options.initialize;
@@ -273,6 +279,7 @@ export class DockHost {
     if (!this.modelVisibility) capabilities.delete(MODEL_VISIBILITY_CAPABILITY);
     if (!this.childModelsEditor) capabilities.delete(CHILD_MODELS_CAPABILITY);
     if (!this.assistant) capabilities.delete(ASSISTANT_CAPABILITY);
+    if (!this.listenOnLocalEndpoint) capabilities.delete(MEETING_CAPABILITY);
     // She is resident on Main; creating another assistant is no longer a client capability.
     capabilities.delete(INSTANCE_ASSISTANT_CAPABILITY);
     if (!this.instanceManager.hasRemoteDirectory()) capabilities.delete(MACHINES_CAPABILITY);
@@ -383,7 +390,10 @@ export class DockHost {
       this.unsubscribeMutationFault = this.registry.onMutationFault((fault) => this.enterMutationFault(fault.error));
       this.unsubscribeRuntimeReopened = this.registry.onRuntimeReopened((instanceId) => this.closeStaleAttachStreams(instanceId));
       this.unsubscribeCatalogRemoval = this.registry.onCatalogRecordsRemoved((instanceIds) => {
-        for (const instanceId of instanceIds) this.closeStaleAttachStreams(instanceId, true);
+        for (const instanceId of instanceIds) {
+          this.closeStaleAttachStreams(instanceId, true);
+          this.meetings.unavailable(instanceId);
+        }
       });
       this.state = "running";
       this.registry.startAssistant();
@@ -439,6 +449,7 @@ export class DockHost {
     try {
       if (this.startPromise) await this.startPromise.catch(() => {});
       this.stopAssistantNameUpdates();
+      await this.meetings.close();
       await this.registry.stopAssistantRecovery();
 
       const server = this.server;
@@ -488,6 +499,7 @@ export class DockHost {
     if ((this.state !== "running" && this.state !== "mutation_faulted" && this.state !== "stopping") || this.faultDrainPromise) return;
     if (this.state === "running") this.state = "mutation_faulted";
     this.registry.beginMutationDrain();
+    void this.meetings.close();
     void this.registry.stopAssistantRecovery();
     void this.registry.cancelInteractionsForHostDrain();
     this.resolveFaultStarted();
@@ -880,6 +892,15 @@ export class DockHost {
       return;
     }
     switch (request.type) {
+      case "meeting.list":
+        this.sendSuccessAndEnd(socket, request.requestId, await this.meetings.list(request.params.before)); return;
+      case "meeting.read":
+        this.sendSuccessAndEnd(socket, request.requestId, await this.meetings.read(request.params.meetingId, request.params.after)); return;
+      case "meeting.act": {
+        const result = await this.operationLedger.run(request.params.operationId, request.type, request.params,
+          () => this.meetings.act(request.params.action));
+        this.sendSuccessAndEnd(socket, request.requestId, result); return;
+      }
       case "machine.list": {
         this.sendSuccessAndEnd(socket, request.requestId, { machines: await this.instanceManager.machines() }); return;
       }

@@ -1017,6 +1017,7 @@ export class DockRegistry implements LocalDockToolsHostPort {
     this.assertCatalogReady();
     const instance = this.get(sourceInstanceId);
     await this.observationService.configureSource(sourceInstanceId, enabled, () => instance.setDockToolsEnabled(enabled, operationId));
+    if (!enabled) this.dockToolsMutationPort?.sourceOff?.(sourceInstanceId);
     return { enabled: instance.dockToolsEnabled() };
   }
 
@@ -1047,6 +1048,9 @@ export class DockRegistry implements LocalDockToolsHostPort {
       const target = this.instances.get(instanceId);
       if (!target || this.interruptingForMain.has(instanceId)) throw new Error("That Work is not running. Check dock_list before sending another message.");
       if (message.task && target.creationOperationId !== operationId) throw new Error("That Work was created by another request. Use dock_list to check the target.");
+      if (message.meeting && (!target.dockToolsEnabled() || target.runtimeGeneration !== message.meeting.runtimeGeneration)) {
+        throw new Error("This Work changed its session or disabled Dock tools. Invite it again when ready.");
+      }
       if (message.from.relation === "peer") return this.workMessages.toPeer(target, message);
       if (message.from.relation !== "parent" || !message.task) throw new Error("Only the Work that created this child can assign its task. Check dock_list.");
       return this.workMessages.toChild(message.from, message.text, target, { task: true, mainIdentity });
@@ -1075,6 +1079,10 @@ export class DockRegistry implements LocalDockToolsHostPort {
     this.assertDockToolsSource(sourceInstanceId);
     const source = this.getSnapshot(sourceInstanceId);
     assertChildMayRequest(source, request, this.mayStartChildren(this.get(sourceInstanceId)));
+    if (request.type === "meeting") {
+      if (!this.dockToolsMutationPort?.meeting) throw new Error("The meeting room is unavailable. Check the Main connection.");
+      return this.dockToolsMutationPort.meeting(source.id, request);
+    }
     if (request.type === "unreported_stop") return this.workMessages.unreportedStop(source, request);
     const child = request.type === "send" || request.type === "interrupt" || request.type === "stop" ? this.ownChild(source, request.target) : undefined;
     if (request.type === "send" && (source.parentId !== undefined || child !== undefined)) {

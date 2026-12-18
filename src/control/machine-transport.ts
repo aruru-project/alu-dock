@@ -62,8 +62,11 @@ const MACHINE_LISTENER_RETRY_MS = 1_000;
 // The machine hello is closed on older releases. Negotiate before either side sends a new
 // private record; peers that offer no ALPN keep their existing machine link and operations.
 const MACHINE_V2 = "aludock-machine-v2";
+// Earlier peers reject unknown tool requests and Work message fields. Keep
+// their existing link usable without ever sending them meeting envelopes.
+const MACHINE_MEETINGS = "aludock-machine-v2-meetings";
 export function supportsMachineV2(socket: Pick<TLSSocket, "alpnProtocol">): boolean {
-  return socket.alpnProtocol === MACHINE_V2;
+  return socket.alpnProtocol === MACHINE_V2 || socket.alpnProtocol === MACHINE_MEETINGS;
 }
 
 function needsMachineV2(request: DockToolsRequest): boolean {
@@ -433,7 +436,7 @@ export class MainMachineController implements RemoteInstanceDirectory {
     const identity = this.listenerIdentity;
     if (!identity) throw new Error("Machine identity is unavailable");
     const server = createServer({
-      ALPNProtocols: [MACHINE_V2],
+      ALPNProtocols: [MACHINE_MEETINGS, MACHINE_V2],
       key: identity.privateKeyPem,
       cert: identity.certificatePem,
       requestCert: true,
@@ -543,6 +546,9 @@ export class MainMachineController implements RemoteInstanceDirectory {
   async deliverWork(input: WorkDelivery): Promise<WorkDeliveryReceipt> {
     const result = await this.workAction(input.instanceId, (binding, requestId) => {
       this.requireWorkMessages(binding.machineId);
+      if ((input.message.meeting || input.message.meetingInterrupt) && this.liveConnection(binding.machineId)?.socket.alpnProtocol !== MACHINE_MEETINGS) {
+        throw new Error(UPDATE_FOR_MESSAGES);
+      }
       const delivery = { ...input, instanceId: binding.route.nativeInstanceId };
       const { from } = input.message;
       // Peers address one another by Main's IDs. A child and its local parent use their own
@@ -1918,7 +1924,9 @@ export class SubHostMachineConnection {
   invokeDockTool(sourceNativeId: string, request: DockToolsRequest): Promise<DockToolsResult> {
     const socket = this.socket;
     if (!this.ready || !socket || socket.destroyed) return Promise.reject(new Error("Main is offline. Reconnect it before using Dock tools."));
-    if (needsMachineV2(request) && !supportsMachineV2(socket)) return Promise.reject(new Error(UPDATE_FOR_MESSAGES));
+    if ((needsMachineV2(request) && !supportsMachineV2(socket)) || (request.type === "meeting" && socket.alpnProtocol !== MACHINE_MEETINGS)) {
+      return Promise.reject(new Error(UPDATE_FOR_MESSAGES));
+    }
     const requestId = randomUUID();
     return new Promise<DockToolsResult>((resolve, reject) => {
       this.toolRequests.set(requestId, { resolve, reject });
@@ -2024,7 +2032,7 @@ export class SubHostMachineConnection {
   private async openConnection(): Promise<void> {
     const record = this.record as SubHostUpstreamRecord;
     const socket = connect({
-      ALPNProtocols: [MACHINE_V2],
+      ALPNProtocols: [MACHINE_MEETINGS, MACHINE_V2],
       host: this.options.address,
       port: this.options.port,
       key: record.identity.privateKeyPem,

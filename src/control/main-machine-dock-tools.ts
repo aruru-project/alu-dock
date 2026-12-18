@@ -8,6 +8,7 @@ import type { ObservationNotification } from "../core/instance-observation.js";
 import { DockClient } from "./dock-client.js";
 import { controlTarget, InstanceObservationService, observationStatus, requireToolTarget, withReplyShortened } from "./instance-observation-service.js";
 import type { InstanceManager } from "./instance-manager.js";
+import type { MeetingService } from "./meeting-service.js";
 import type { MainMachineController } from "./machine-transport.js";
 import type { InstanceReadResult, MachineDto } from "./protocol.js";
 
@@ -28,6 +29,7 @@ export class MainMachineDockToolsAuthority {
   constructor(private readonly options: {
     controller: () => MainMachineController;
     instances: () => InstanceManager;
+    meetings?: () => MeetingService;
     localClient: DockClient;
     deliverLocalNotification: (sourceMainId: string, notification: ObservationNotification) => Promise<void>;
     /** Main Registry's resident identity, not a remote snapshot's assistant marker. */
@@ -104,6 +106,10 @@ export class MainMachineDockToolsAuthority {
 
   private async perform(source: InstanceSnapshot, snapshots: InstanceSnapshot[], sourceMachineId: string, request: DockToolsRequest): Promise<DockToolsResult> {
     const sourceMainId = source.id;
+    if (request.type === "meeting") {
+      if (!this.options.meetings) throw new Error("The meeting room is unavailable. Check the Main connection.");
+      return this.options.meetings().tool(sourceMainId, request);
+    }
     if (request.type === "list" || request.type === "inspect" || request.type === "watch" || request.type === "cancel") {
       const result = await this.observation.observe(sourceMainId, request);
       if (result.type !== "watch" || result.status !== "completed" || !await this.onSubHost(sourceMachineId)) return result;
@@ -187,12 +193,16 @@ export class MainMachineDockToolsAuthority {
   }
 
   async cancelSource(sourceMainId: string): Promise<void> {
+    this.options.meetings?.().unavailable(sourceMainId);
     this.cleanSourceMaps(sourceMainId);
     await this.observation.cancelSource(sourceMainId);
   }
 
   private async forgetInstances(instanceIds: readonly string[]): Promise<void> {
-    for (const instanceId of instanceIds) this.cleanSourceMaps(instanceId);
+    for (const instanceId of instanceIds) {
+      this.options.meetings?.().unavailable(instanceId);
+      this.cleanSourceMaps(instanceId);
+    }
     await this.observation.forgetInstances(instanceIds);
   }
 

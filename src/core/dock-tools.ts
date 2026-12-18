@@ -210,6 +210,7 @@ export type WorkDeliveryReceipt = Extract<DockToolsResult, { to: "peer" | "child
 
 export interface DockToolsMutationPort {
   meeting?(sourceId: string, request: Extract<DockToolsRequest, { type: "meeting" }>): Promise<Extract<DockToolsResult, { type: "meeting" }>>;
+  sourceOff?(sourceId: string): void;
   /** This machine's list of models for child Works. */
   childModels(): Promise<ChildModelList>;
   setPersistent(instanceId: string, enabled: boolean, operationId: string, expectedRuntimeGeneration: number): Promise<ObservedInstanceStatus>;

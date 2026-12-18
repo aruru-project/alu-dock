@@ -137,6 +137,7 @@ export function nativeTeamHost(root: string, options: NativeTeamOptions) {
         });
         authority = new MainMachineDockToolsAuthority({
           controller: () => controller, instances: () => team.host!.instanceDirectory(),
+          meetings: () => team.host!.meetings,
           localClient: client, childrenElsewhere: elsewhere,
           deliverLocalNotification: (id, notification) => registry.get(id).deliverObservation(notification),
           isResidentAssistant: (id) => registry.isResidentAssistant(id),
