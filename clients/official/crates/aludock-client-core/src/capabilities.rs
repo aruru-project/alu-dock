@@ -219,6 +219,7 @@ pub(crate) const CHILD_MODELS: &[&str] = &[CORE_V2, "model.children.v1"];
 pub(crate) const INSTANCE_ASSISTANT_V1: &str = "instance.assistant.v1";
 /// The assistant's persona, notes, preview and conversations; only Main offers them.
 pub(crate) const ASSISTANT: &[&str] = &[CORE_V2, "assistant.v1"];
+pub(crate) const MEETING: &[&str] = &[CORE_V2, "meeting.v1"];
 
 /// Opening as the assistant needs a Host that takes the choice; `assistant: false` does not,
 /// since Main drops it on its way to a machine without that choice.

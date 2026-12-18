@@ -1000,6 +1000,21 @@ mod tests {
         std::fs::remove_dir_all(&fixture.directory).unwrap();
     }
 
+    // Pre-meeting Hosts keep serving ordinary requests on this same connection.
+    #[tokio::test]
+    async fn host_info_remains_available_when_the_host_has_no_meetings() {
+        let fixture = spawn_fixture("epoch", Mode::Normal);
+        let client = client(&fixture);
+        client.host_info().await.unwrap();
+        let error = client.meeting_list(None).await.unwrap_err();
+        assert!(
+            matches!(error, ClientError::Host { code, details: Some(details), .. }
+            if code == "capability_missing" && details["missing"] == json!(["meeting.v1"]))
+        );
+        assert_eq!(client.host_info().await.unwrap().host.host_epoch, "epoch");
+        std::fs::remove_dir_all(&fixture.directory).unwrap();
+    }
+
     #[tokio::test]
     async fn a_lost_link_is_replaced_by_the_next_request() {
         let fixture = spawn_fixture("epoch", Mode::DropAfter(1));

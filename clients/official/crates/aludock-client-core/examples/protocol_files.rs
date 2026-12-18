@@ -52,7 +52,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .upload_attachment_file(
             get("source"),
             "rust-file-upload",
-            instance,
+            Some(instance),
             "upload.bin",
             None,
             &AttachmentUploadCancellation::default(),

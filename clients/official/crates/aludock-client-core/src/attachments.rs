@@ -165,7 +165,8 @@ struct UploadRequest<'a> {
 #[serde(rename_all = "camelCase")]
 struct UploadParams<'a> {
     operation_id: &'a str,
-    instance_id: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    instance_id: Option<&'a str>,
     name: &'a str,
     size_bytes: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -187,11 +188,12 @@ impl DockClient {
     /// Pre-hashes and uploads one regular file over a fresh exact-pinned mTLS
     /// connection. The operation ID is caller-owned. This is an upload, not a read-only
     /// query: reconnecting callers must retain the result rather than replay it.
+    /// Pass the Work ID for a Work attachment, or None for a file kept on Main.
     pub async fn upload_attachment_file<F>(
         &self,
         path: impl AsRef<Path>,
         operation_id: &str,
-        instance_id: &str,
+        instance_id: Option<&str>,
         name: &str,
         media_type: Option<&str>,
         cancellation: &AttachmentUploadCancellation,
@@ -679,7 +681,7 @@ fn wire_control(character: char) -> bool {
 
 fn validate_header_fields(
     operation_id: &str,
-    instance_id: &str,
+    instance_id: Option<&str>,
     name: &str,
     media_type: Option<&str>,
 ) -> Result<()> {
@@ -689,7 +691,7 @@ fn validate_header_fields(
                 .into(),
         ));
     }
-    if !safe_wire_text(instance_id, 512) {
+    if instance_id.is_some_and(|id| !safe_wire_text(id, 512)) {
         return Err(ClientError::Protocol(
             "attachment instance ID must be non-empty, control-free, and at most 512 characters"
                 .into(),
@@ -775,7 +777,7 @@ mod tests {
             request_type: "attachment.upload",
             params: UploadParams {
                 operation_id: "operation",
-                instance_id: "remote-work",
+                instance_id: Some("remote-work"),
                 name: "display.txt",
                 size_bytes: 3,
                 media_type: None,

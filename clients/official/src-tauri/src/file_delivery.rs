@@ -435,6 +435,57 @@ pub(crate) async fn commit_verified_file(
     Ok(())
 }
 
+struct SaveStaging(PathBuf);
+
+impl Drop for SaveStaging {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
+}
+
+/// The OS picker is the sole source of the destination. Stage before asking
+/// on Android: selecting a document there can already create an empty file.
+pub(crate) async fn save_to_picked_file(
+    app: &tauri::AppHandle,
+    name: &str,
+    write: impl FnOnce(&mut std::fs::File) -> Result<(), CommandError> + Send + 'static,
+) -> Result<Option<SavedDeliverableLocation>, CommandError> {
+    #[cfg(not(mobile))]
+    let destination = pick_save_destination(app, name).await?;
+    #[cfg(mobile)]
+    let destination: Option<FilePath> = None;
+    #[cfg(not(mobile))]
+    if destination.is_none() {
+        return Ok(None);
+    }
+    let path = delivery_staging_path(app, destination.as_ref())?;
+    let staging = tokio::task::spawn_blocking(move || -> Result<SaveStaging, CommandError> {
+        let mut target = create_delivery_staging_file(&path)?;
+        let staging = SaveStaging(path);
+        write(&mut target)?;
+        target
+            .flush()
+            .and_then(|_| target.sync_all())
+            .map_err(|_| {
+                deliverable_command_error(
+                    "deliverable_commit_failed",
+                    DELIVERABLE_SAVE_FAILED_MESSAGE,
+                )
+            })?;
+        Ok(staging)
+    })
+    .await
+    .map_err(|_| lifecycle_error())??;
+    #[cfg(mobile)]
+    let destination = pick_save_destination(app, name).await?;
+    let Some(destination) = destination else {
+        return Ok(None);
+    };
+    let location = describe_saved_location(&destination, name)?;
+    commit_verified_file(app, staging.0.clone(), destination).await?;
+    Ok(Some(location))
+}
+
 #[tauri::command]
 pub(crate) async fn list_deliverables(
     runtime: tauri::State<'_, ConnectionRuntimeState>,

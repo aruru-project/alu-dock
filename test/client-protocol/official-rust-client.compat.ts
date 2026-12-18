@@ -11,7 +11,7 @@ import { isolatedProcessEnvironment } from "../support/isolated-process-environm
 const SESSION_ID = "00000000-0000-4000-8000-000000002609";
 
 /** Cross-runtime gate. Intentionally not named *.test.ts; ordinary npm test stays Node-only. */
-test("official Rust client pages through saved sessions, newest conversation first with time and cost, for an explicitly selected Main", { timeout: 60_000 }, async (context) => {
+test("official Rust client pages through saved sessions, newest conversation first with time and cost, for an explicitly selected Main, then posts a meeting attachment there", { timeout: 60_000 }, async (context) => {
   assert.equal(process.platform, "linux", "test:client-protocol requires Linux isolated Unix-socket process semantics");
   const root = await mkdtemp(join(tmpdir(), "alu-dock-client-protocol-"));
   const home = join(root, "home");
@@ -54,10 +54,17 @@ test("official Rust client pages through saved sessions, newest conversation fir
 
     const targetDirectory = resolve(process.env.CARGO_TARGET_DIR || "clients/official/target");
     const reader = join(targetDirectory, "debug", "examples", "protocol_inventory");
-    const result = await run(reader, [socket, identity, workspace, SESSION_ID], process.env, context.signal);
+    const result = await run(reader, [socket, identity, workspace, SESSION_ID], hostEnvironment, context.signal);
     assert.equal(result.code, 0, `official Rust client failed:\n${result.stderr}`);
     assert.match(result.stdout, new RegExp(`decoded saved session ${SESSION_ID} last=2026-09-05T00:00:03.000Z cost=0.42 pages=\\d+ sessions=2001`));
     assert.ok(Number(/pages=(\d+)/u.exec(result.stdout)?.[1]) > 1, "the client continued past the first page");
+
+    // Share this isolated production Main. The meeting is manual and has no seats.
+    const source = join(workspace, "说明.txt");
+    await writeFile(source, "方案说明");
+    const meeting = await run(join(targetDirectory, "debug", "examples", "protocol_meeting"),
+      [socket, identity, source], hostEnvironment, context.signal);
+    assert.equal(meeting.code, 0, `official Rust meeting client failed:\n${meeting.stderr}`);
   } finally {
     await stopChild(host);
     await rm(root, { recursive: true, force: true });

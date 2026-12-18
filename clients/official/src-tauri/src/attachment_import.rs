@@ -399,8 +399,37 @@ pub(crate) async fn pick_attachments(
         &connection_id,
         selection_generation,
     )?);
+    let prepared = pick_attachment_sources(&app, &state)
+        .await?
+        .into_iter()
+        .map(|(source, name, media_type)| {
+            prepare_native_attachment(
+                source,
+                connection_id.clone(),
+                work_id.clone(),
+                name,
+                media_type,
+            )
+        })
+        .collect();
+    publish_selected_attachments(
+        runtime.lifecycle.as_ref(),
+        &state,
+        &connection_id,
+        selection_generation,
+        prepared,
+        &attachment_authority(&runtime, &connection_id)?,
+    )
+}
+
+/// Private staging leases only. A meeting uploads to Main without putting a
+/// selection or a path into any Work's composer.
+pub(crate) async fn pick_attachment_sources(
+    app: &tauri::AppHandle,
+    state: &AttachmentState,
+) -> Result<Vec<(Arc<AttachmentSource>, String, Option<String>)>, CommandError> {
     #[cfg(target_os = "android")]
-    let files = android_documents::pick_recent_files(&app)
+    let files = android_documents::pick_recent_files(app)
         .await
         .map_err(|_| attachment_command_error("attachment_picker_failed", "无法完成附件选择。"))?;
     #[cfg(not(target_os = "android"))]
@@ -424,15 +453,15 @@ pub(crate) async fn pick_attachments(
         ));
     }
 
-    let mut prepared = Vec::with_capacity(files.len());
+    let mut sources = Vec::with_capacity(files.len());
     for file in files {
         let local_path = file.clone().into_path();
-        let (source, name, media_type) = match local_path {
-            Ok(path) => import_local_file(&state, path).await?,
+        let source = match local_path {
+            Ok(path) => import_local_file(state, path).await?,
             Err(_) => {
                 #[cfg(target_os = "android")]
                 {
-                    stage_android_picked_file(&app, file, state.content.clone()).await?
+                    stage_android_picked_file(app, file, state.content.clone()).await?
                 }
                 #[cfg(not(target_os = "android"))]
                 {
@@ -443,23 +472,9 @@ pub(crate) async fn pick_attachments(
                 }
             }
         };
-        prepared.push(prepare_native_attachment(
-            source,
-            connection_id.clone(),
-            work_id.clone(),
-            name,
-            media_type,
-        ));
+        sources.push(source);
     }
-
-    publish_selected_attachments(
-        runtime.lifecycle.as_ref(),
-        &state,
-        &connection_id,
-        selection_generation,
-        prepared,
-        &attachment_authority(&runtime, &connection_id)?,
-    )
+    Ok(sources)
 }
 
 /// Copies one local file into private staging under the picker's checks.

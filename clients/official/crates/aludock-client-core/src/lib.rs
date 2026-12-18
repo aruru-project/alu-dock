@@ -24,6 +24,7 @@ mod link;
 pub use instance_records::InstanceDeliveryContext;
 mod child_models;
 mod local_transport;
+mod meeting;
 mod model_visibility;
 mod observation;
 mod operations;
@@ -160,6 +161,10 @@ pub use assistant::{
     AssistantTimelineFilter, AssistantTimelineList, AssistantToolCall,
 };
 pub use child_models::{ChildModelsResult, ChildModelsSetResult};
+pub use meeting::{
+    MeetingAction, MeetingActivity, MeetingActivityItem, MeetingAuthor, MeetingEntry, MeetingList,
+    MeetingMode, MeetingPage, MeetingRoom, MeetingSeat, MeetingSummary,
+};
 pub use model_visibility::{ModelRef, ModelVisibilityResult, ModelVisibilitySetResult};
 
 pub use actions::{

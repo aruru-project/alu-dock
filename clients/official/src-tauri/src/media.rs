@@ -5,19 +5,11 @@ use crate::connection_state::{
     resolve_connection_store,
 };
 use crate::errors::{CommandError, image_error, lifecycle_error};
-use crate::file_delivery::{
-    LocalSaveResult, commit_verified_file, create_delivery_staging_file, delivery_staging_path,
-    describe_saved_location, pick_save_destination,
-};
+use crate::file_delivery::{LocalSaveResult, save_to_picked_file};
 use crate::observation::FollowState;
 use aludock_client_core::PublishedFileDto;
-use std::fs;
 #[cfg(target_os = "android")]
 use std::io::Read;
-use std::io::Write;
-use std::path::PathBuf;
-#[cfg(target_os = "android")]
-use tauri_plugin_dialog::FilePath;
 
 pub(crate) const MAX_RENDERABLE_IMAGE_BYTES: u64 =
     aludock_client_core::MAX_ATTACHMENT_PREVIEW_BYTES;
@@ -256,15 +248,6 @@ pub(crate) fn preview_image_save_name(requested: &str, media_type: &str) -> Stri
     format!("{cleaned}.{extension}")
 }
 
-// Only this save's staging file is removed on failure/cancel, never the media source.
-pub(crate) struct PreviewSaveStaging(PathBuf);
-
-impl Drop for PreviewSaveStaging {
-    fn drop(&mut self) {
-        let _ = fs::remove_file(&self.0);
-    }
-}
-
 #[tauri::command]
 pub(crate) async fn save_preview_image(
     app: tauri::AppHandle,
@@ -288,51 +271,22 @@ pub(crate) async fn save_media_image(
 ) -> Result<LocalSaveResult, CommandError> {
     let (media, _) = content.open_media(&handle).map_err(CommandError::from)?;
     let name = preview_image_save_name(&requested_name, &media.mime_type);
-    #[cfg(not(mobile))]
-    let destination = pick_save_destination(&app, &name).await?;
-    #[cfg(mobile)]
-    let mut destination: Option<FilePath> = None;
-    #[cfg(not(mobile))]
-    if destination.is_none() {
+    let Some(saved_location) = save_to_picked_file(&app, &name, move |target| {
+        content.copy_media(&handle, target).map_err(|_| {
+            image_error(
+                "image_save_failed",
+                "图片未能完整保存。请检查存储空间并重新读取图片后重试。",
+            )
+        })?;
+        Ok(())
+    })
+    .await?
+    else {
         return Ok(LocalSaveResult::Cancelled);
-    }
-    let write_path = delivery_staging_path(&app, destination.as_ref())?;
-    let staging =
-        tokio::task::spawn_blocking(move || -> Result<PreviewSaveStaging, CommandError> {
-            let mut target = create_delivery_staging_file(&write_path)?;
-            let staging = PreviewSaveStaging(write_path);
-            content.copy_media(&handle, &mut target).map_err(|_| {
-                image_error(
-                    "image_save_failed",
-                    "图片未能完整保存。请检查存储空间并重新读取图片后重试。",
-                )
-            })?;
-            target
-                .flush()
-                .and_then(|_| target.sync_all())
-                .map_err(|_| {
-                    image_error(
-                        "image_save_failed",
-                        "无法保存到所选位置。请检查可用空间和存储权限后重试。",
-                    )
-                })?;
-            Ok(staging)
-        })
-        .await
-        .map_err(|_| lifecycle_error())??;
-    #[cfg(mobile)]
-    {
-        destination = pick_save_destination(&app, &name).await?;
-        if destination.is_none() {
-            return Ok(LocalSaveResult::Cancelled);
-        }
-    }
-    let destination = destination.expect("save cancellation returned before commit");
-    let saved_location = describe_saved_location(&destination, &name)?;
-    commit_verified_file(&app, staging.0.clone(), destination.clone()).await?;
+    };
     #[cfg(target_os = "android")]
-    if let FilePath::Url(url) = &destination {
-        let _ = android_documents::retain_document_access(&app, url.as_str()).await;
+    if saved_location.kind == "uri" {
+        let _ = android_documents::retain_document_access(&app, &saved_location.value).await;
     }
     Ok(LocalSaveResult::Saved {
         label: saved_location.label,

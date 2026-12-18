@@ -23,6 +23,7 @@ mod extension;
 mod file_delivery;
 mod file_handoff;
 mod media;
+mod meeting;
 #[cfg(test)]
 mod native_tests;
 mod observation;
@@ -247,6 +248,12 @@ pub fn run() {
             work::set_host_system_default,
             work::child_models,
             work::set_child_models,
+            meeting::meeting_list,
+            meeting::meeting_read,
+            meeting::meeting_act,
+            meeting::meeting_activity,
+            meeting::meeting_pick_attachments,
+            meeting::meeting_export,
             work::assistant_info,
             work::assistant_preview,
             work::assistant_document,

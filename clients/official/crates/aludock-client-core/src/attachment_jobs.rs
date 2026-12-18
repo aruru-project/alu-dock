@@ -297,7 +297,7 @@ impl AttachmentState {
                     .upload_attachment_file(
                         &source.path,
                         &operation_id,
-                        &work_id,
+                        Some(&work_id),
                         &name,
                         media_type.as_deref(),
                         &cancellation,
