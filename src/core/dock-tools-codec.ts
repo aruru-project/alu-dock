@@ -1,4 +1,19 @@
 import { MAX_MODEL_ID_CHARS, MAX_MODEL_PROVIDER_CHARS, parseControlRequest, parseModelRef, parsePersistentStatus, parseResourceContentResult, parseSystemCatalogResult, parseSettingDto } from "../control/protocol.js";
+import {
+  MAX_COLLECTION,
+  MAX_CONTROL_REQUEST_ID_CHARS,
+  MAX_INSTANCE_ID_CHARS,
+  MAX_INSTANCE_NAME_CHARS,
+  parseMeetingEntry,
+  parseMeetingList,
+  parseMeetingListParams,
+  parseMeetingPage,
+  parseMeetingPhase,
+  parseMeetingReadParams,
+  parseMeetingSeatIdentity,
+  parseMeetingVerdict,
+} from "../control/protocol.js";
+import type { MeetingContribution, MeetingToolCall, MeetingToolResult, MeetingTurn } from "./meeting.js";
 import { workMessageSender } from "./work-message.js";
 import { parseModelSpeedSelection } from "./model-speed.js";
 import {
@@ -34,6 +49,14 @@ import { parseAllowedTools } from "./worker-tool-policy.js";
 /** Canonical Agent-neutral validation for Dock-tools transport records. */
 export function parseDockToolsRequest(raw: unknown): DockToolsRequest {
   const value = record(raw, "Dock tools request");
+  if (value.type === "meeting") {
+    exactKeys(value, ["type", "operationId", "call"], "Meeting request");
+    return {
+      type: "meeting",
+      operationId: boundedString(value.operationId, MAX_CONTROL_REQUEST_ID_CHARS, "Meeting operation ID"),
+      call: parseMeetingToolCall(value.call),
+    };
+  }
   if (["list", "inspect", "watch", "cancel"].includes(String(value.type))) return parseObservationRequest(value);
   if (value.type === "models") { exactKeys(value, ["type"], "Model catalog request"); return { type: "models" }; }
   if (value.type === "persistent") {
@@ -174,7 +197,11 @@ export function parseWorkMessage(raw: unknown): WorkMessage {
   const from = workMessageSender(value.from);
   if (!from) throw new Error("Work message sender is invalid");
   if (value.type === "message") {
-    exactKeys(value, ["type", "from", "text", "task", "delivery", "done", "number", "settlesThrough"], "Work message");
+    exactKeys(value, ["type", "from", "text", "task", "delivery", "done", "number", "settlesThrough", "meeting", "meetingInterrupt"], "Work message");
+    if (value.meeting !== undefined || value.meetingInterrupt !== undefined) {
+      if (from.relation !== "peer" || value.task !== undefined) throw new Error("Only peer messages outside a task can carry a meeting ticket");
+      if (value.meeting !== undefined && value.meetingInterrupt !== undefined) throw new Error("A meeting turn and an interrupt must be delivered separately");
+    }
     if (value.task !== undefined && (value.task !== true || from.relation === "child")) throw new Error("Work message task flag is invalid");
     if (value.delivery !== undefined && from.relation !== "peer") throw new Error("Only peers choose message delivery");
     if (value.done !== undefined && (value.done !== true || from.relation !== "child")) throw new Error("Work message done flag is invalid");
@@ -183,6 +210,8 @@ export function parseWorkMessage(raw: unknown): WorkMessage {
     if (value.settlesThrough !== undefined && value.done !== true) throw new Error("Only a final result settles messages");
     return {
       type: "message", from, text: boundedString(value.text, MAX_DOCK_TOOL_MESSAGE_CHARS, "Work message text"),
+      ...(value.meeting === undefined ? {} : { meeting: parseMeetingTurn(value.meeting) }),
+      ...(value.meetingInterrupt === undefined ? {} : { meetingInterrupt: boundedString(value.meetingInterrupt, MAX_CONTROL_REQUEST_ID_CHARS, "Meeting ticket") }),
       ...(value.task === true ? { task: true } : {}),
       ...(value.delivery === undefined ? {} : { delivery: oneOf(value.delivery, ["auto", "steer", "followUp"] as const, "Work message delivery") }),
       ...(value.done === true ? { done: true } : {}),
@@ -199,6 +228,96 @@ export function parseWorkMessage(raw: unknown): WorkMessage {
     ...(value.lastWords === undefined ? {} : { lastWords: boundedString(value.lastWords, MAX_CHILD_LAST_WORDS_CHARS, "Child last words") }),
     ...(value.settlesThrough === undefined ? {} : { settlesThrough: nonNegativeInteger(value.settlesThrough, "Messages settled") }),
   };
+}
+
+/** Private ticket, bound by Main to a particular Work and session. */
+export function parseMeetingTurn(raw: unknown): MeetingTurn {
+  const value = record(raw, "Meeting turn");
+  exactKeys(value, ["ticket", "meetingId", "title", "seat", "members", "phase", "round", "planVersion", "entries", "more", "runtimeGeneration"], "Meeting turn");
+  const seat = record(value.seat, "Meeting seat");
+  exactKeys(seat, ["instanceId", "name", "role"], "Meeting seat");
+  if (!Array.isArray(value.members) || value.members.length > MAX_COLLECTION) throw new Error("Meeting members are invalid");
+  if (!Array.isArray(value.entries) || value.entries.length > MAX_COLLECTION) throw new Error("Meeting entries are invalid");
+  if (typeof value.more !== "boolean") throw new Error("Meeting pagination is invalid");
+  return {
+    ticket: boundedString(value.ticket, MAX_CONTROL_REQUEST_ID_CHARS, "Meeting ticket"),
+    meetingId: boundedString(value.meetingId, MAX_CONTROL_REQUEST_ID_CHARS, "Meeting ID"),
+    title: boundedString(value.title, MAX_INSTANCE_NAME_CHARS, "Meeting title"),
+    seat: parseMeetingSeatIdentity(seat),
+    members: value.members.map(item => {
+      const member = record(item, "Meeting member");
+      exactKeys(member, ["instanceId", "name", "role", "automatic"], "Meeting member");
+      if (typeof member.automatic !== "boolean") throw new Error("Meeting member's automatic setting is invalid");
+      return { ...parseMeetingSeatIdentity(member), automatic: member.automatic };
+    }),
+    phase: parseMeetingPhase(value.phase),
+    round: nonNegativeInteger(value.round, "Meeting round"),
+    planVersion: nonNegativeInteger(value.planVersion, "Meeting plan version"),
+    entries: value.entries.map(parseMeetingEntry),
+    more: value.more,
+    runtimeGeneration: positiveInteger(value.runtimeGeneration, "Meeting session"),
+  };
+}
+
+/** A Work supplies only its contribution. Attribution and the assigned round come from Main. */
+export function parseMeetingContribution(raw: unknown): MeetingContribution {
+  const value = record(raw, "Meeting contribution");
+  const { kind } = value;
+  const keys = (...fields: string[]) => exactKeys(value, ["kind", ...fields], "Meeting contribution");
+  const text = () => boundedString(value.text, MAX_DOCK_TOOL_MESSAGE_CHARS, "Meeting text");
+  const replyTo = () => positiveInteger(value.replyTo, "Meeting reference");
+  switch (kind) {
+    case "speak":
+      keys("text", "replyTo");
+      return { kind, text: text(), ...(value.replyTo === undefined ? {} : { replyTo: replyTo() }) };
+    case "ask":
+      keys("text", "targetId", "replyTo");
+      return { kind, text: text(), targetId: boundedString(value.targetId, MAX_INSTANCE_ID_CHARS, "Meeting target"), ...(value.replyTo === undefined ? {} : { replyTo: replyTo() }) };
+    case "reply":
+      keys("text", "replyTo");
+      return { kind, text: text(), replyTo: replyTo() };
+    case "pass":
+      keys();
+      return { kind };
+    case "propose":
+      keys("text", "baseVersion");
+      return { kind, text: text(), baseVersion: nonNegativeInteger(value.baseVersion, "Meeting base version") };
+    case "review":
+      keys("version", "verdict", "text");
+      return { kind, version: positiveInteger(value.version, "Meeting version"), verdict: parseMeetingVerdict(value.verdict), text: text() };
+    default: throw new Error("Meeting contribution kind is invalid");
+  }
+}
+
+export function parseMeetingToolCall(raw: unknown): MeetingToolCall {
+  const { action, ...params } = record(raw, "Meeting call");
+  if (action === "list") return { action, ...parseMeetingListParams(params) };
+  if (action === "read") return { action, ...parseMeetingReadParams(params) };
+  const ticket = boundedString(params.ticket, MAX_CONTROL_REQUEST_ID_CHARS, "Meeting ticket");
+  const meetingId = boundedString(params.meetingId, MAX_CONTROL_REQUEST_ID_CHARS, "Meeting ID");
+  if (action === "submit") {
+    exactKeys(params, ["ticket", "meetingId", "contribution"], "Meeting submission");
+    return { action, ticket, meetingId, contribution: parseMeetingContribution(params.contribution) };
+  }
+  if (action === "settled") {
+    exactKeys(params, ["ticket", "meetingId", "reason"], "Meeting turn outcome");
+    return { action, ticket, meetingId, reason: oneOf(params.reason, ["ended", "failed", "aborted"], "Meeting turn outcome") };
+  }
+  throw new Error("Meeting call is invalid");
+}
+
+export function parseMeetingToolResult(raw: unknown): MeetingToolResult {
+  const value = record(raw, "Meeting result");
+  const { action } = value;
+  if (action === "list" || action === "read") {
+    exactKeys(value, ["action", "result"], "Meeting result");
+    return action === "list"
+      ? { action, result: parseMeetingList(value.result) }
+      : { action, result: parseMeetingPage(value.result) };
+  }
+  exactKeys(value, ["action", "accepted"], "Meeting result");
+  if ((action !== "submit" && action !== "settled") || typeof value.accepted !== "boolean") throw new Error("Meeting result is invalid");
+  return { action, accepted: value.accepted };
 }
 
 function parseObservationRequest(raw: unknown): ObservationRequest {
@@ -234,6 +353,11 @@ function parseObservationRequest(raw: unknown): ObservationRequest {
 
 export function parseDockToolsResult(raw: unknown): void {
   const value = record(raw, "Dock tools result");
+  if (value.type === "meeting") {
+    exactKeys(value, ["type", "result"], "Meeting tool result");
+    parseMeetingToolResult(value.result);
+    return;
+  }
   if (["list", "inspect", "watch", "cancel"].includes(String(value.type))) {
     parseObservationResult(value);
     return;

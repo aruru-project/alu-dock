@@ -36,6 +36,14 @@ import { normalizeLocalEndpoint } from "./local-endpoint.js";
 import {
   ATTACHMENTS_CAPABILITY,
   MACHINES_CAPABILITY,
+  MEETING_CAPABILITY,
+  parseMeetingList,
+  parseMeetingPage,
+  parseMeetingRoom,
+  type MeetingAction,
+  type MeetingList,
+  type MeetingPage,
+  type MeetingRoom,
   WORKER_CONFIG_CAPABILITY,
   requestOptionCapabilities,
   CONTROL_PROTOCOL_VERSION,
@@ -253,6 +261,15 @@ export class DockClient {
   async hostInfo():Promise<HostInfoResult>{return this.request("host.info",{},"host.info",parseHostInfoResult);}
   async machines():Promise<MachinesResult>{return this.request("machine.list",{},MACHINES_CAPABILITY,parseMachinesResult);}
   async removeMachine(hostId:string,operationId=this.createRequestId()):Promise<MachineRemovalResult>{return this.request("machine.remove",{operationId,hostId},MACHINES_CAPABILITY,parseMachineRemovalResult);}
+  meetings(before?: string): Promise<MeetingList> {
+    return this.request("meeting.list", { before }, MEETING_CAPABILITY, parseMeetingList);
+  }
+  meeting(meetingId: string, after?: number): Promise<MeetingPage> {
+    return this.request("meeting.read", { meetingId, after }, MEETING_CAPABILITY, parseMeetingPage);
+  }
+  actMeeting(action: MeetingAction, operationId = this.createRequestId()): Promise<MeetingRoom> {
+    return this.request("meeting.act", { operationId, action }, MEETING_CAPABILITY, parseMeetingRoom);
+  }
   async ping():Promise<PingResult>{let negotiated:string[]=[];const info=await this.request("host.info",{},"host.info",parseHostInfoResult,(ack)=>{negotiated=[...ack.capabilities];});return {pid:info.host.pid,protocolVersion:2,hostEpoch:info.host.hostEpoch,capabilities:negotiated};}
 
   async uploadFile(path:string,mediaType?:string,operationId=this.createRequestId(),instanceId?:string):Promise<AttachmentUploadResult>{

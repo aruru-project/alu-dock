@@ -1,4 +1,5 @@
 import { MAX_CHILD_MODELS, MAX_MODEL_ID_CHARS, MAX_MODEL_PROVIDER_CHARS, type ModelRef, type SystemCatalogResult, type SystemCatalogCursor, type ResourceContentResult } from "../control/protocol.js";
+import type { MeetingToolCall, MeetingToolResult, MeetingTurn } from "./meeting.js";
 import type { ThinkingLevel } from "./agent-worker.js";
 import type { ModelSpeedSelection } from "./model-speed.js";
 import type { SettingDto } from "./config-projection.js";
@@ -14,7 +15,7 @@ import type {
 export const MAX_DOCK_TOOL_TARGET_CHARS = 256;
 export const MAX_DOCK_TOOL_CWD_CHARS = 16_384;
 export const MAX_DOCK_TOOL_NAME_CHARS = 256;
-export const MAX_DOCK_TOOL_MESSAGE_CHARS = 254_000;
+export { MAX_DOCK_TOOL_MESSAGE_CHARS } from "../control/protocol.js";
 
 /** Both Dock hosts allocate UUIDs. If the named Work disappears, its full
  * address must never be reinterpreted as another Work's name or key. */
@@ -83,13 +84,15 @@ export type WorkMessage =
    * `done` marks a child Work's final result for the work it was handed. A parent's messages to one child
    * Work carry `number`, counted from 1 (its task counts as 0), so its final result can say which of them
    * it answered: `settlesThrough`. `task` marks the assignment sent at creation, `delivery` is a peer’s timing choice.
+   * Only the Host adds a meeting turn or cancels a specific ticket; neither is a tool's send argument.
    */
-  | { type: "message"; from: WorkMessageSender; text: string; task?: true; delivery?: "followUp" | "steer" | "auto"; done?: true; number?: number; settlesThrough?: number }
+  | { type: "message"; from: WorkMessageSender; text: string; task?: true; delivery?: "followUp" | "steer" | "auto"; done?: true; number?: number; settlesThrough?: number; meeting?: MeetingTurn; meetingInterrupt?: string }
   /** Dock's notice that a child Work stopped while it still owed this Work a result, for the messages handed to it through `settlesThrough`. */
   | { type: "child_stopped"; from: WorkMessageSender; reason: ChildStopReason; error?: string; lastWords?: string; settlesThrough?: number };
 
 export type DockToolsRequest =
   | ObservationRequest
+  | { type: "meeting"; operationId: string; call: MeetingToolCall }
   | { type: "machines" }
   | { type: "models" }
   | { type: "persistent"; operationId: string; target?: string; enabled?: boolean }
@@ -152,6 +155,7 @@ export type DockChildStart = Omit<DockChildSelection, "withParentContext" | "ses
 
 export type DockToolsResult =
   | ObservationResult
+  | { type: "meeting"; result: MeetingToolResult }
   | ({ type: "models" } & ChildModelList)
   | { type: "speed"; setting: SettingDto }
   | { type: "persistent"; instance: ObservedInstanceStatus }
@@ -205,6 +209,7 @@ export interface WorkDelivery {
 export type WorkDeliveryReceipt = Extract<DockToolsResult, { to: "peer" | "child" }>;
 
 export interface DockToolsMutationPort {
+  meeting?(sourceId: string, request: Extract<DockToolsRequest, { type: "meeting" }>): Promise<Extract<DockToolsResult, { type: "meeting" }>>;
   /** This machine's list of models for child Works. */
   childModels(): Promise<ChildModelList>;
   setPersistent(instanceId: string, enabled: boolean, operationId: string, expectedRuntimeGeneration: number): Promise<ObservedInstanceStatus>;

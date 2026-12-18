@@ -22,6 +22,8 @@ import { isPortableAbsoluteLocalPath, isPortableLocalRootPath } from "../core/lo
 import { MAX_JSON_ARRAY_ITEMS, MAX_JSON_OBJECT_KEYS, MAX_JSON_OMITTED_FIELDS, MAX_JSON_STRING_CHARS, MAX_JSON_VALUE_DEPTH, type JsonObject, type JsonValue } from "../core/json-value.js";
 import { cloneWorkerConfig } from "../core/worker-config.js";
 import { MAX_ALLOWED_TOOL_NAME_CHARS, parseAllowedTools } from "../core/worker-tool-policy.js";
+import type { MeetingAction, MeetingEntry, MeetingList, MeetingMode, MeetingPage, MeetingPhase, MeetingRoom, MeetingSeat, MeetingSummary, MeetingVerdict } from "../core/meeting.js";
+export type { MeetingAction, MeetingEntry, MeetingList, MeetingMode, MeetingPage, MeetingPhase, MeetingRoom, MeetingSeat, MeetingState, MeetingSummary, MeetingVerdict } from "../core/meeting.js";
 import type { DockChildSelection } from "../core/dock-tools.js";
 import { workMessageInfo } from "../core/work-message.js";
 import {
@@ -203,6 +205,7 @@ export const MAX_INSTANCE_KEY_CHARS = 128;
 export const MAX_INSTANCE_NAME_CHARS = 256;
 export const MAX_CONTROL_CWD_CHARS = 16_384;
 export const MAX_PROMPT_CHARS = 256_000;
+export const MAX_DOCK_TOOL_MESSAGE_CHARS = 254_000;
 export const MAX_MODEL_PROVIDER_CHARS = 256;
 export const MAX_MODEL_ID_CHARS = 512;
 export const MAX_MODEL_NAME_CHARS = 256;
@@ -261,6 +264,7 @@ export const HOST_SYSTEM_DEFAULT_CAPABILITY = "system.host-default.v1" as const;
 export const RESOURCE_CONTENT_CAPABILITY = "resource.content.v1" as const;
 export const COMPACTION_PROMPTS_CAPABILITY = "session.compaction-prompts.v1" as const;
 export const MACHINES_CAPABILITY = "machines.v1" as const;
+export const MEETING_CAPABILITY = "meeting.v1" as const;
 export const COLLABORATION_CAPABILITY = "instance.collaboration.v1" as const;
 export const CREATE_DIRECTORY_CAPABILITY = "instance.create.directory.v1" as const;
 export const WORKER_CONFIG_CAPABILITY = "instance.worker-config.v1" as const;
@@ -303,6 +307,7 @@ export const IMPLEMENTED_CAPABILITIES = [
   SYSTEM_SET_CAPABILITY,
   HOST_SYSTEM_DEFAULT_CAPABILITY,
   MACHINES_CAPABILITY,
+  MEETING_CAPABILITY,
   COMMAND_DISCOVERY_CAPABILITY,
   ATTACHMENTS_CAPABILITY,
   INSTANCE_DELIVERABLES_CAPABILITY,
@@ -406,6 +411,9 @@ type SessionCommandTarget = { operationId: string; instanceId: string; expectedR
 export type ControlRequest =
   | Request<"host.info", Record<string, never>>
   | Request<"machine.list", Record<string, never>>
+  | Request<"meeting.list", { before?: string }>
+  | Request<"meeting.read", { meetingId: string; after?: number }>
+  | Request<"meeting.act", { operationId: string; action: MeetingAction }>
   | Request<"machine.remove", { operationId: string; hostId: string }>
   | Request<"attachment.upload", { operationId: string; instanceId?: string; name: string; sizeBytes: number; mediaType?: string; sha256: string }>
   | Request<"instance.create", { operationId: string; cwd: string; createDirectory?: boolean; name?: string; hostId?: string; trustChallengeId?: string; projectTrustDecision?: ProjectTrustChoice; workerConfig?: JsonObject & { persistent?: boolean }; child?: DockChildSelection; assistant?: boolean }>
@@ -512,6 +520,9 @@ type ControlRequestDescriptor = Omit<ControlRequestClassification, "target"> & {
 const CONTROL_REQUEST_DESCRIPTORS = {
   "host.info": { target: "dock", effect: "query", transport: "unary" },
   "machine.list": { target: "dock", effect: "query", transport: "unary" },
+  "meeting.list": { target: "dock", effect: "query", transport: "unary" },
+  "meeting.read": { target: "dock", effect: "query", transport: "unary" },
+  "meeting.act": { target: "dock", effect: "command", transport: "unary" },
   "machine.remove": { target: "dock", effect: "command", transport: "unary" },
   "attachment.upload": { target: "optional_instance", effect: "command", transport: "request_stream" },
   "instance.create": { target: "directory", effect: "command", transport: "unary" },
@@ -988,6 +999,7 @@ function conversationView(params: Record<string, unknown>): { view?: "references
 export function capabilityForRequest(type: ControlRequest["type"]): Capability {
   if (type === "host.info") return "host.info";
   if (type === "machine.list" || type === "machine.remove") return MACHINES_CAPABILITY;
+  if (type.startsWith("meeting.")) return MEETING_CAPABILITY;
   if (type === "attachment.upload") return ATTACHMENTS_CAPABILITY;
   if (type === "deliverable.list" || type === "deliverable.download") return INSTANCE_DELIVERABLES_CAPABILITY;
   if (type === "workspace.entry.list" || type === "workspace.entry.get" || type === "workspace.file.read") return WORKSPACE_FILES_CAPABILITY;
@@ -1201,6 +1213,11 @@ export function parseControlRequest(input: unknown): ControlRequest {
   switch (type) {
     case "host.info": exact(params, [], "invalid_request"); return { ...base, type, params: {} };
     case "machine.list": exact(params, [], "invalid_request"); return { ...base, type, params: {} };
+    case "meeting.list": return { ...base, type, params: parseMeetingListParams(params) };
+    case "meeting.read": return { ...base, type, params: parseMeetingReadParams(params) };
+    case "meeting.act":
+      exact(params, ["operationId", "action"], "invalid_request");
+      return { ...base, type, params: { operationId: operationId(), action: parseMeetingAction(params.action) } };
     case "machine.remove": {
       exact(params, ["operationId", "hostId"], "invalid_request");
       return { ...base, type, params: { operationId: operationId(), hostId: string(params.hostId, "params.hostId", 128, "invalid_request") } };
@@ -1356,10 +1373,7 @@ export function parseControlRequest(input: unknown): ControlRequest {
       const target = sessionTarget("message", "images", "attachments", "delivery");
       const message = boundedString(params.message, "params.message", MAX_PROMPT_CHARS, "invalid_request");
       const images = params.images === undefined ? undefined : parseImagePaths(params.images, "params.images", "invalid_request");
-      const attachments = params.attachments === undefined
-        ? undefined
-        : strings(params.attachments, "params.attachments", MAX_ATTACHMENT_IDS_PER_COMMAND, MAX_ATTACHMENT_FILE_ID_CHARS, "invalid_request");
-      if (attachments !== undefined && (attachments.length === 0 || new Set(attachments).size !== attachments.length)) throw validation("invalid_request", "params.attachments must be a nonempty unique fileId array");
+      const attachments = parseAttachmentIds(params.attachments);
       if (message.trim().length === 0 && (images === undefined || images.length === 0) && attachments === undefined) throw validation("invalid_request", "command.submit requires message text, an image, or an attachment");
       return { ...base, type, params: { ...target, message, ...(images === undefined ? {} : { images }), ...(attachments === undefined ? {} : { attachments }), delivery: enumeration(params.delivery, "params.delivery", ["auto", "prompt", "steer", "followUp"], "invalid_request") } };
     }
@@ -1928,6 +1942,166 @@ export function parseMachineRemovalResult(input: unknown): MachineRemovalResult 
   const value = object(input, "machine removal result");
   exact(value, ["hostId", "removed"]);
   return { hostId: string(value.hostId, "hostId", 128), removed: boolean(value.removed, "removed") };
+}
+
+// Meeting records share the same projections in public pages and private Work deliveries.
+export function parseMeetingListParams(params: Record<string, unknown>): Extract<ControlRequest, { type: "meeting.list" }>["params"] {
+  exact(params, ["before"], "invalid_request");
+  return params.before === undefined ? {} : { before: string(params.before, "before", MAX_SESSION_INVENTORY_CURSOR_CHARS, "invalid_request") };
+}
+
+export function parseMeetingReadParams(params: Record<string, unknown>): Extract<ControlRequest, { type: "meeting.read" }>["params"] {
+  exact(params, ["meetingId", "after"], "invalid_request");
+  return {
+    meetingId: id(params.meetingId, "meetingId", "invalid_request"),
+    ...(params.after === undefined ? {} : { after: unsigned(params.after, "after", "invalid_request") }),
+  };
+}
+
+function parseMeetingMode(value: unknown, code = "invalid_response"): MeetingMode {
+  return enumeration(value, "mode", ["auto", "manual"], code);
+}
+export function parseMeetingPhase(value: unknown): MeetingPhase {
+  return enumeration(value, "phase", ["independent", "discussion", "answer", "called", "draft", "review"]);
+}
+export function parseMeetingVerdict(value: unknown): MeetingVerdict {
+  return enumeration(value, "verdict", ["agree", "reserve", "oppose"]);
+}
+
+function meetingAuthor(value: Record<string, unknown>, code = "invalid_response"): NonNullable<MeetingEntry["author"]> {
+  return {
+    instanceId: string(value.instanceId, "instanceId", MAX_INSTANCE_ID_CHARS, code),
+    name: string(value.name, "name", MAX_INSTANCE_NAME_CHARS, code),
+  };
+}
+export function parseMeetingSeatIdentity(value: Record<string, unknown>, code = "invalid_response"): Pick<MeetingSeat, "instanceId" | "name" | "role"> {
+  return {
+    ...meetingAuthor(value, code),
+    ...(value.role === undefined ? {} : { role: boundedString(value.role, "role", MAX_DOCK_TOOL_MESSAGE_CHARS, code) }),
+  };
+}
+
+export function parseMeetingAction(input: unknown): MeetingAction {
+  const code = "invalid_request";
+  const value = object(input, "meeting action", code);
+  const { kind } = value;
+  if (kind === "create") {
+    exact(value, ["kind", "title", "mode"], code);
+    return { kind, title: string(value.title, "title", MAX_INSTANCE_NAME_CHARS, code), mode: parseMeetingMode(value.mode, code) };
+  }
+  const meetingId = id(value.meetingId, "meetingId", code);
+  const keys = (...fields: string[]) => exact(value, ["kind", "meetingId", ...fields], code);
+  const instanceId = () => string(value.instanceId, "instanceId", MAX_INSTANCE_ID_CHARS, code);
+  switch (kind) {
+    case "invite":
+      keys("instanceId", "name", "role", "automatic");
+      return { kind, meetingId, ...parseMeetingSeatIdentity(value, code), automatic: boolean(value.automatic, "automatic", code) };
+    case "automatic":
+      keys("instanceId", "automatic");
+      return { kind, meetingId, instanceId: instanceId(), automatic: boolean(value.automatic, "automatic", code) };
+    case "mode":
+      keys("mode");
+      return { kind, meetingId, mode: parseMeetingMode(value.mode, code) };
+    case "post": {
+      keys("text", "targetId", "replyTo", "attachments");
+      const text = boundedString(value.text, "text", MAX_DOCK_TOOL_MESSAGE_CHARS, code);
+      const attachments = parseAttachmentIds(value.attachments);
+      if (!text.trim() && !attachments) throw validation(code, "A meeting post needs text or an attachment");
+      return {
+        kind, meetingId, text,
+        ...(value.targetId === undefined ? {} : { targetId: string(value.targetId, "targetId", MAX_INSTANCE_ID_CHARS, code) }),
+        ...(value.replyTo === undefined ? {} : { replyTo: positive(value.replyTo, "replyTo", code) }),
+        ...(attachments === undefined ? {} : { attachments }),
+      };
+    }
+    case "call": case "draft": case "remove": case "interrupt":
+      keys("instanceId");
+      return { kind, meetingId, instanceId: instanceId() };
+    case "next": case "pause": case "resume": case "end":
+      keys();
+      return { kind, meetingId };
+    case "propose":
+      keys("text", "baseVersion");
+      return { kind, meetingId, text: string(value.text, "text", MAX_DOCK_TOOL_MESSAGE_CHARS, code), baseVersion: unsigned(value.baseVersion, "baseVersion", code) };
+    case "review": case "confirm":
+      keys("version");
+      return { kind, meetingId, version: positive(value.version, "version", code) };
+    default: throw validation(code, "Unsupported meeting action");
+  }
+}
+
+function meetingSummary(value: Record<string, unknown>): MeetingSummary {
+  return {
+    id: id(value.id, "meeting ID"),
+    title: string(value.title, "title", MAX_INSTANCE_NAME_CHARS),
+    mode: parseMeetingMode(value.mode),
+    state: enumeration(value.state, "state", ["ready", "active", "quiet", "paused", "closed"]),
+    ...(value.phase === undefined ? {} : { phase: parseMeetingPhase(value.phase) }),
+    round: unsigned(value.round, "round"),
+    revision: unsigned(value.revision, "revision"),
+    latestSequence: unsigned(value.latestSequence, "latestSequence"),
+    memberCount: unsigned(value.memberCount, "memberCount"),
+    planVersion: unsigned(value.planVersion, "planVersion"),
+    ...(value.confirmedVersion === undefined ? {} : { confirmedVersion: positive(value.confirmedVersion, "confirmedVersion") }),
+    updatedAt: timestamp(value.updatedAt, "updatedAt"),
+  };
+}
+
+function meetingSeat(input: unknown): MeetingSeat {
+  const value = object(input, "meeting seat");
+  return {
+    ...parseMeetingSeatIdentity(value),
+    automatic: boolean(value.automatic, "automatic"),
+    status: enumeration(value.status, "status", ["idle", "queued", "thinking", "submitted", "failed", "unavailable"]),
+    ...(value.note === undefined ? {} : { note: boundedString(value.note, "note", MAX_DOCK_TOOL_MESSAGE_CHARS) }),
+    ...(value.verdict === undefined ? {} : { verdict: parseMeetingVerdict(value.verdict) }),
+  };
+}
+
+export function parseMeetingRoom(input: unknown): MeetingRoom {
+  const value = object(input, "meeting room");
+  return { ...meetingSummary(value), seats: array(value.seats, "seats", MAX_COLLECTION).map(meetingSeat) };
+}
+
+export function parseMeetingEntry(input: unknown): MeetingEntry {
+  const value = object(input, "meeting entry");
+  return {
+    sequence: positive(value.sequence, "sequence"),
+    round: unsigned(value.round, "round"),
+    at: timestamp(value.at, "at"),
+    kind: enumeration(value.kind, "kind", ["post", "speak", "ask", "reply", "pass", "propose", "review"]),
+    ...(value.author === undefined ? {} : { author: meetingAuthor(object(value.author, "author")) }),
+    text: boundedString(value.text, "text", MAX_DOCK_TOOL_MESSAGE_CHARS),
+    ...(value.targetId === undefined ? {} : { targetId: string(value.targetId, "targetId", MAX_INSTANCE_ID_CHARS) }),
+    ...(value.replyTo === undefined ? {} : { replyTo: positive(value.replyTo, "replyTo") }),
+    ...(value.version === undefined ? {} : { version: positive(value.version, "version") }),
+    ...(value.verdict === undefined ? {} : { verdict: parseMeetingVerdict(value.verdict) }),
+    ...(value.attachments === undefined ? {} : { attachments: parseAttachmentDtos(value.attachments, "attachments") }),
+  };
+}
+
+export function parseMeetingPage(input: unknown): MeetingPage {
+  const value = object(input, "meeting page");
+  return {
+    room: parseMeetingRoom(value.room),
+    entries: array(value.entries, "entries", MAX_COLLECTION).map(parseMeetingEntry),
+    more: boolean(value.more, "more"),
+  };
+}
+
+export function parseMeetingList(input: unknown): MeetingList {
+  const value = object(input, "meeting list");
+  return {
+    meetings: array(value.meetings, "meetings", MAX_COLLECTION).map(item => meetingSummary(object(item, "meeting"))),
+    ...(value.next === undefined ? {} : { next: string(value.next, "next", MAX_SESSION_INVENTORY_CURSOR_CHARS) }),
+  };
+}
+
+function parseAttachmentIds(input: unknown): string[] | undefined {
+  if (input === undefined) return undefined;
+  const attachments = strings(input, "params.attachments", MAX_ATTACHMENT_IDS_PER_COMMAND, MAX_ATTACHMENT_FILE_ID_CHARS, "invalid_request");
+  if (attachments.length === 0 || new Set(attachments).size !== attachments.length) throw validation("invalid_request", "params.attachments must be a nonempty unique fileId array");
+  return attachments;
 }
 
 export function parseAttachmentDto(input: unknown, field = "attachment"): AttachmentDto {
