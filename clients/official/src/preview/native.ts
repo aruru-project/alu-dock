@@ -2,6 +2,7 @@
 // data when the page runs in a plain browser under Vite dev. A production build
 // never reaches this module (see bridge.ts `native`), so none of it is shipped.
 // Pairing and offline screens: add `?preview=onboarding` or `?preview=offline`.
+import type { MeetingAction, MeetingEntry, MeetingRoom, MeetingSeat } from '../../../../src/core/meeting'
 import type { InvokeArgs } from '@tauri-apps/api/core'
 import type { SessionContext } from '../lib/bridge'
 import type {
@@ -229,7 +230,23 @@ function sampleData() {
 
   const clientPreferences: ClientPreferences = { revision: 1, windowsAwayDelay: 'one_minute', windowsAwaySupported: true }
   const desktopShell: DesktopShellStatus = { supported: false, hostReady: false, loginStartEnabled: false, autoStartLocalHost: false }
-  return { previewCommands, previewModels, previewTools, previewSettings, previewSessions, previewTree, previewBootstrap, previewCatalog, clientPreferences, desktopShell,
+  const seats: MeetingSeat[] = [
+    { name: '林溪', instanceId: previewBootstrap.works[0].id, role: '梳理路线与时间安排', automatic: true, status: 'thinking' },
+    { name: '远舟', instanceId: previewBootstrap.works[3].id, role: '检查成本和风险', automatic: true, status: 'submitted', verdict: 'reserve' },
+    { name: '阿露', instanceId: assistantWork.id, role: '从我的偏好出发提建议', automatic: false, status: 'idle' },
+  ]
+  const entries: MeetingEntry[] = [
+    { sequence: 1, round: 1, at: now, kind: 'post', text: '周末想去山里走走，三个人，不开车。希望有半天可以安静拍照，傍晚六点前回到市区。' },
+    { sequence: 2, round: 1, at: now, kind: 'speak', author: seats[0], text: '建议坐第一班车去北坡。**上午走林间步道**，午后在水库拍照，三点半原路返回。' },
+    { sequence: 3, round: 1, at: now, kind: 'speak', author: seats[1], text: '我会优先考虑湖畔线。周末北坡下山的班车常满员，三个人要多留一班车的余量。' },
+    { sequence: 4, round: 2, at: now, kind: 'ask', author: seats[0], targetId: seats[1].instanceId, text: '如果我们先拍照、后走步道，能赶上两点的车吗？' },
+    { sequence: 5, round: 2, at: now, kind: 'reply', replyTo: 4, author: seats[1], text: '可以，步道只走到第一处观景台。' },
+    { sequence: 6, round: 3, at: now, kind: 'propose', version: 1, author: seats[0], text: '## 北坡半日行\n\n- **07:00** 车站集合，搭首班车。\n- **08:30** 水库拍照，自带干粮。\n- **12:00** 步行至第一观景台。\n- **14:00** 乘车返回市区。\n\n### 如果下雨\n\n改去湖畔栈道，行程缩短到中午。' },
+    { sequence: 7, round: 4, at: now, kind: 'review', verdict: 'reserve', version: 1, author: seats[1], text: '建议补充末班车时间和错过班车的替代路线。' },
+  ]
+  const room: MeetingRoom = { id: 'trip', title: '周末的山野摄影计划', mode: 'auto', state: 'active', phase: 'review', round: 4, revision: 10, latestSequence: entries.length, memberCount: 3, seats, planVersion: 1, updatedAt: now }
+  const meetings = [{ room, entries }]
+  return { meetings, previewCommands, previewModels, previewTools, previewSettings, previewSessions, previewTree, previewBootstrap, previewCatalog, clientPreferences, desktopShell,
     assistantWorkspace, assistantDocuments, assistantSearch, assistantContext, assistantMemories, assistantMemoryHistory, assistantTimeline, assistantSettings, ago }
 }
 
@@ -252,6 +269,37 @@ function sampleResources(work: Work): ResourcesResult {
 async function answer(command: string, args: Record<string, unknown>): Promise<unknown> {
   const preview = sample()
   switch (command) {
+    case 'meeting_list': return structuredClone({ meetings: preview.meetings.map(item => item.room) })
+    case 'meeting_read': {
+      const item = preview.meetings.find(item => item.room.id === args.meetingId)!
+      return structuredClone({ room: item.room, entries: item.entries.slice(Number(args.after ?? 0)), more: false })
+    }
+    case 'meeting_activity': return { items: [{ kind: 'assistant', text: '我在整理几条备选路线，接下来核对返程时间。' }] }
+    case 'meeting_act': {
+      const action = args.action as MeetingAction
+      const at = new Date().toISOString()
+      if (action.kind === 'create') {
+        const room: MeetingRoom = { id: crypto.randomUUID(), title: action.title, mode: action.mode, state: 'ready', round: 0, revision: 1, latestSequence: 0, memberCount: 0, seats: [], planVersion: 0, updatedAt: at }
+        preview.meetings.unshift({ room, entries: [] })
+        return structuredClone(room)
+      }
+      const { room, entries } = preview.meetings.find(item => item.room.id === action.meetingId)!
+      if (action.kind === 'invite') room.seats.push({ ...action, status: 'idle' })
+      if (action.kind === 'automatic') room.seats.find(seat => seat.instanceId === action.instanceId)!.automatic = action.automatic
+      if (action.kind === 'remove') room.seats = room.seats.filter(seat => seat.instanceId !== action.instanceId)
+      if (action.kind === 'mode') room.mode = action.mode
+      if (action.kind === 'pause') room.state = 'paused'
+      if (action.kind === 'resume') room.state = 'quiet'
+      if (action.kind === 'end' || action.kind === 'confirm') room.state = 'closed'
+      if (action.kind === 'confirm') room.confirmedVersion = action.version
+      if (action.kind === 'post' || action.kind === 'propose') entries.push({
+        sequence: ++room.latestSequence, at, round: room.round, kind: action.kind, text: action.text,
+        ...(action.kind === 'propose' ? { version: ++room.planVersion } : { targetId: action.targetId, replyTo: action.replyTo }),
+      })
+      room.revision++
+      room.memberCount = room.seats.length
+      return structuredClone(room)
+    }
     case 'get_client_preferences': return { ...preview.clientPreferences }
     case 'update_client_preferences':
       preview.clientPreferences = { ...preview.clientPreferences, revision: Number(args.expectedRevision) + 1, windowsAwayDelay: args.windowsAwayDelay as ClientPreferences['windowsAwayDelay'] }

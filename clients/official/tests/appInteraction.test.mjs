@@ -43,7 +43,7 @@ let startPairingNative, cancelPairingNative, downloadNative
 let abortNative, compactNative, stopNative, modelNative, dequeueNative, submitNative, respondNative, sharedRespondNative, catalogNative, runCatalogNative, toolsNative, extensionBinding, allowExtension = false
 let binding, failCatalog = false, revision = 0, frames = 0, beforeBatchFrame = 0, immediateAck = false, releaseHistory, saveResult = 'cancelled', restoredImageCount = 0
 let savedHosts = ['host', 'spare'], hostCatalogRevision = 1, failHostRemoval = false, failFollowStart = false, failAck = false
-let bootstrapNative, hostCatalogNative, deliveryListNative
+let bootstrapNative, hostCatalogNative, deliveryListNative, meetingNative
 let machinesFixture = [], modelVisibilityNative, saveModelVisibilityNative, childModelsNative, saveChildModelsNative
 let hostSystemNative, workSystemNative, settingsNative, updateSettingNative, persistentNative
 // Card #295: Main keeps the assistant; the spare Host is an older Main without her.
@@ -191,6 +191,7 @@ const invoke = async (command, args = {}) => {
   if (command === 'remove_attachment') return nativeJobs.delete(args.token)
 
   if (command === 'pending_operations') return structuredClone([...nativeResults.values()])
+  if (command.startsWith('meeting_')) return meetingNative(command, args)
   if (command === 'list_machines') return machinesFixture
   if (command === 'model_visibility') return modelVisibilityNative(args)
   if (command === 'set_model_visibility') return saveModelVisibilityNative(args)
@@ -236,6 +237,7 @@ const invoke = async (command, args = {}) => {
 }
 globalThis.__appBoundary = { invoke, listen: async (name, handler) => { listeners.set(name, handler); return () => listeners.delete(name) } }
 const element = (type, text = '') => ({ get ownerDocument() { return globalThis.document }, type, tagName: type.toUpperCase(), nodeType: type === '#text' ? 3 : 1, text, children: [], parent: null, props: {}, classList: { add() {}, remove() {} }, style: {}, dataset: {}, value: '', selectionStart: 0, selectionEnd: 0,
+  get options() { return this.children.filter(child => child.type === 'option') },
   scrollHeight: 600, clientHeight: 300, clientWidth: 700, scrollTop: 0, isConnected: true,
   addEventListener(name, fn) { this[`event:${name}`] = fn }, removeEventListener() {},
   focus() { document.activeElement = this }, select() {}, setSelectionRange(a, b) { this.selectionStart = a; this.selectionEnd = b },
@@ -325,6 +327,49 @@ try {
   const cacheStat = find(container, item => String(item.props.class ?? '').split(' ').includes('alu-nav-stat-cache'))
   assert.ok(cacheStat, 'the current Work exposes its existing cache metrics in the top bar')
   assert.equal(text(cacheStat).replace(/\s/g, ''), 'c80%', 'the compact cache label uses the same session ratio as the Work TUI')
+  // A seat is one Work, even with the same model. Leaving the meeting must keep
+  // both drafts, and an update to a seat need not add anything to the transcript.
+  {
+    const at = '2026-11-21T15:20:00Z'
+    const seats = [{ name: '设计', instanceId: 'work', status: 'thinking', automatic: true },
+      { name: '评审', instanceId: 'other', status: 'submitted', automatic: true }]
+    const room = { id: 'review', title: '展览设计', mode: 'auto', state: 'active', round: 2, revision: 4, latestSequence: 2, memberCount: 2, planVersion: 1, seats, updatedAt: at }
+    const changed = { ...room, revision: 5, seats: [seats[0], { ...seats[1], automatic: false }] }
+    let current = room
+    meetingNative = (command, { after, action }) => {
+      if (command === 'meeting_list') return { meetings: [room] }
+      if (command === 'meeting_read') {
+        if (!after) return { room, entries: [{ sequence: 1, round: 1, kind: 'post', text: '考虑下雨', at }], more: true }
+        if (after === 1) return { room, entries: [{ sequence: 2, round: 2, kind: 'propose', version: 1, text: '## 室内展厅\n\n- 二层', at }], more: false }
+        return { room: current, entries: [], more: false }
+      }
+      if (command === 'meeting_act' && action.instanceId === 'other' && action.automatic === false) return current = changed
+      throw new Error('Unexpected meeting action')
+    }
+    const labelled = label => find(container, item => item.props['aria-label'] === label)
+    const click = async label => {
+      const target = find(container, item => item.type === 'button' && (item.props['aria-label'] === label || text(item).includes(label)))
+      assert.ok(!!target, 'button: ' + label)
+      target.props.onClick()
+      await settle()
+    }
+    app.workDrawerOpen = true; await settle()
+    await click('内阁'); await click('展览设计'); await click('评审自动回应')
+    assert.deepEqual(['设计自动回应', '评审自动回应'].map(label => labelled(label).props['aria-checked']), [true, false], 'only the invited reviewer stops responding automatically')
+    let copied
+    navigator.clipboard = { writeText: async value => { copied = value } }
+    await click('复制全文')
+    assert.equal(copied, '## 室内展厅\n\n- 二层', 'the proposal from the next page is copied as complete Markdown')
+    delete navigator.clipboard
+    labelled('会议发言').props['onUpdate:modelValue']('我想再看看')
+    await click('离开内阁')
+    assert.equal(app.currentDraft, 'F5 draft preserved')
+    app.workDrawerOpen = true; await settle()
+    await click('内阁')
+    assert.equal(labelled('会议发言').value, '我想再看看')
+    await click('离开内阁')
+    console.log('PASS: 内阁按成员开关回应、复制后续页方案，切回原 Work 再进会议保留两边草稿')
+  }
   // #306: sending targets a Work, not a ready conversation or unrelated control.
   for (const state of ['pending', 'unknown']) {
     emit('aludock://operation', { ...nativeResults.get('set_model'), operationId: 'independent-model', state, editor: null })

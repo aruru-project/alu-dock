@@ -55,6 +55,19 @@ export const useSurfacesStore = defineStore('surfaces', () => {
   const machineSettingsTarget = ref<string>()
   /** The page has unsaved changes; closing it asks first. */
   const machineSettingsDirty = ref(false)
+  // A room stays underneath the New Work dialog while its invited Work is created.
+  const meetingOpen = ref(false)
+  let meetingBack: (() => boolean) | undefined
+  function openMeeting() {
+    rememberModalTrigger()
+    meetingOpen.value = true
+    app.workDrawerOpen = false
+  }
+  function onMeetingBack(back: () => boolean) {
+    meetingBack = back
+    return () => { if (meetingBack === back) meetingBack = undefined }
+  }
+
   /** The assistant's page; her drafts are kept by the assistant store, so closing never asks. */
   const assistantOpen = ref(false)
   const assistantSection = ref<AssistantSection>('preview')
@@ -75,10 +88,10 @@ export const useSurfacesStore = defineStore('surfaces', () => {
 
   const dockToolsTrigger = ref<HTMLButtonElement | null>(null)
   const dockToolsPopoverStyle = ref<Record<string, string>>({})
-  type Surface = 'image' | 'text' | 'expanded' | 'control' | 'app-settings' | 'machine-settings' | 'assistant' | 'directory-host' | 'confirm' | 'project-trust'
+  type Surface = 'meeting' | 'image' | 'text' | 'expanded' | 'control' | 'app-settings' | 'machine-settings' | 'assistant' | 'directory-host' | 'confirm' | 'project-trust'
   const surfaceElements = shallowReactive(new Map<Surface, HTMLElement>())
   const modalSurface = computed(() => {
-    for (const key of ['project-trust', 'confirm', 'machine-settings', 'assistant', 'directory-host', 'app-settings', 'control', 'expanded', 'text', 'image'] as const) {
+    for (const key of ['project-trust', 'confirm', 'machine-settings', 'assistant', 'directory-host', 'app-settings', 'control', 'expanded', 'text', 'image', 'meeting'] as const) {
       const element = surfaceElements.get(key)
       if (element) return element
     }
@@ -90,7 +103,7 @@ export const useSurfacesStore = defineStore('surfaces', () => {
   }
   let modalTrigger: HTMLElement | null = null
 
-  const otherModalOpen = computed(() => workspaceBrowserOpen.value || deliveryOpen.value || directoryOpen.value || appSettingsOpen.value || hostSettingsOpen.value || machineSettingsOpen.value || assistantOpen.value || composerExpanded.value || !!confirmDialog.value || !!projectTrustDialog.value || !!imagePreview.value || !!messageTextView.value)
+  const otherModalOpen = computed(() => meetingOpen.value || workspaceBrowserOpen.value || deliveryOpen.value || directoryOpen.value || appSettingsOpen.value || hostSettingsOpen.value || machineSettingsOpen.value || assistantOpen.value || composerExpanded.value || !!confirmDialog.value || !!projectTrustDialog.value || !!imagePreview.value || !!messageTextView.value)
   const modalOpen = computed(() => commandOpen.value || otherModalOpen.value)
 
   // Keep the runner mounted beneath its question. Other dialogs keep their usual priority.
@@ -116,6 +129,7 @@ export const useSurfacesStore = defineStore('surfaces', () => {
     drawer: () => app.workDrawerOpen,
     'workspace-browser': () => workspaceBrowserOpen.value,
     delivery: () => deliveryOpen.value,
+    meeting: () => meetingOpen.value,
     directory: () => directoryOpen.value,
     control: () => commandOpen.value,
     'app-settings': () => appSettingsOpen.value,
@@ -156,6 +170,7 @@ export const useSurfacesStore = defineStore('surfaces', () => {
     else if (layer === 'drawer') app.workDrawerOpen = false
     else if (layer === 'workspace-browser') workspaceBrowserOpen.value = false
     else if (layer === 'delivery') deliveryOpen.value = false
+    else if (layer === 'meeting') { if (meetingBack?.()) syncBackHistory(); else meetingOpen.value = false }
     else if (layer === 'directory') directoryOpen.value = false
     else if (layer === 'control') commandOpen.value = false
     else if (layer === 'app-settings') appSettingsOpen.value = false
@@ -274,6 +289,11 @@ export const useSurfacesStore = defineStore('surfaces', () => {
   function closeModal() {
     if (projectTrustDialog.value) { settleProjectTrust(null); return }
     if (directoryOpen.value && directoryBusy.value) return
+    if (meetingOpen.value && !machineSettingsOpen.value) {
+      if (directoryOpen.value) directoryOpen.value = false
+      else if (!meetingBack?.()) meetingOpen.value = false
+      return
+    }
     if (machineSettingsOpen.value && machineSettingsDirty.value) {
       void closeMachineSettings()
       return
@@ -519,5 +539,5 @@ export const useSurfacesStore = defineStore('surfaces', () => {
   }
 
   function returnFocusTo(element: HTMLElement | null) { modalTrigger = element }
-  return { questionHidden, answeringOverCommands, showQuestion, hideQuestion, composerExpanded, composerComposing, directoryBusy, directoryOpen, commandOpen, controlSection, controlTitleOverride, controlBodyOverride, controlSizeOverride, confirmDialog, projectTrustDialog, askProjectTrust, settleProjectTrust, appSettingsOpen, hostSettingsOpen, machineSettingsOpen, machineSettingsSection, machineSettingsTarget, machineSettingsDirty, assistantOpen, assistantSection, imagePreview, messageTextView, imageSaving, imageSaveStatus, deliveryOpen, workspaceBrowserOpen, dockToolsTrigger, dockToolsPopoverStyle, modalOpen, dockToolsOpen, askConfirm, settleConfirm, rememberModalTrigger, closeModal, handleModalKeydown, handleModalWheel, controlDialogTitle, controlDialogBody, setControlDialogTitle, controlDialogClasses, openControlCenter, openDockTools, pulseCommandPalette, openMessageText, showImagePreview, returnFocusTo, listenWindow, openWorkspaceBrowser, bindSurface, closeControl, closeDirectory, openDirectory, openHostSettings, openAppSettings, openMachineSettings, openAssistant, onAssistantBack, openDeliveryTray, closeWorkPanels, retirePreview, moveAttachmentPreview }
+  return { meetingOpen, openMeeting, onMeetingBack, questionHidden, answeringOverCommands, showQuestion, hideQuestion, composerExpanded, composerComposing, directoryBusy, directoryOpen, commandOpen, controlSection, controlTitleOverride, controlBodyOverride, controlSizeOverride, confirmDialog, projectTrustDialog, askProjectTrust, settleProjectTrust, appSettingsOpen, hostSettingsOpen, machineSettingsOpen, machineSettingsSection, machineSettingsTarget, machineSettingsDirty, assistantOpen, assistantSection, imagePreview, messageTextView, imageSaving, imageSaveStatus, deliveryOpen, workspaceBrowserOpen, dockToolsTrigger, dockToolsPopoverStyle, modalOpen, dockToolsOpen, askConfirm, settleConfirm, rememberModalTrigger, closeModal, handleModalKeydown, handleModalWheel, controlDialogTitle, controlDialogBody, setControlDialogTitle, controlDialogClasses, openControlCenter, openDockTools, pulseCommandPalette, openMessageText, showImagePreview, returnFocusTo, listenWindow, openWorkspaceBrowser, bindSurface, closeControl, closeDirectory, openDirectory, openHostSettings, openAppSettings, openMachineSettings, openAssistant, onAssistantBack, openDeliveryTray, closeWorkPanels, retirePreview, moveAttachmentPreview }
 })

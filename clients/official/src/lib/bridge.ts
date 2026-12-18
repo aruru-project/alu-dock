@@ -1,6 +1,7 @@
 import { type OperationContext, type OperationTarget, type HostOperationContext, type NativeOperation } from './operationBinding'
 import { convertFileSrc, invoke, type InvokeArgs, type InvokeOptions } from '@tauri-apps/api/core'
 import { previewNative } from '../preview/native'
+import type { MeetingAction, MeetingList, MeetingPage, MeetingRoom } from '../../../../src/core/meeting'
 import type { ClientTheme } from './theme'
 import type {
   AssistantContextResult,
@@ -94,6 +95,31 @@ function native<T>(command: string, args?: InvokeArgs, options?: InvokeOptions):
   if (isTauri) return invoke<T>(command, args, options)
   if (import.meta.env.DEV) return previewNative<T>(command, args)
   return Promise.reject(new Error('请在 AluDock 客户端中打开。'))
+}
+
+export function meetingList(context: ConnectionContext, before?: string) {
+  return native<MeetingList>('meeting_list', { ...context, before })
+}
+
+export function meetingRead(context: ConnectionContext, meetingId: string, after?: number) {
+  return native<MeetingPage>('meeting_read', { ...context, meetingId, after })
+}
+
+export function meetingAct(context: ConnectionContext, action: MeetingAction, operationId: string) {
+  return native<MeetingRoom>('meeting_act', { ...context, action, operationId })
+}
+
+export function meetingPickAttachments(context: ConnectionContext) {
+  return native<import('./types').AttachmentDto[]>('meeting_pick_attachments', { ...context })
+}
+
+export function meetingExport(context: ConnectionContext, name: string, text: string) {
+  return native<boolean>('meeting_export', { ...context, name, text })
+}
+
+export interface MeetingActivityItem { kind: 'user' | 'assistant' | 'agent' | 'tool'; text: string }
+export function meetingActivity(context: ConnectionContext, instanceId: string) {
+  return native<{ items: MeetingActivityItem[] }>('meeting_activity', { ...context, instanceId })
 }
 
 export async function getSystemDeviceName(): Promise<string | null> {

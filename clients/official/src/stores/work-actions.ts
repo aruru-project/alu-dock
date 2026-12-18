@@ -503,7 +503,8 @@ export const useWorkActionsStore = defineStore('work-actions', () => {
     // A new Work is not followed yet, so the Host's answer to this panel opens it.
     app.addCreatedWork(work)
     observation.acceptWork(work)
-    app.selectWork(work.id)
+    // From the meeting, the next step is choosing this Work's seat, not opening its conversation.
+    if (!page.meetingOpen) app.selectWork(work.id)
     void app.refreshWorksQuietly()
     page.closeDirectory()
   }

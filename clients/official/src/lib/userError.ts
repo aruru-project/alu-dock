@@ -1,4 +1,5 @@
 const SAFE_ERROR_CODES = new Set([
+  'meeting_not_found', 'meeting_closed', 'meeting_changed', 'meeting_member', 'meeting_not_invited', 'meeting_storage', 'meeting_too_large',
   'invalid_endpoint', 'pairing_timeout', 'pairing_invalid',
   'pairing_closed', 'busy', 'wrong_pin', 'expired', 'not_found', 'invalid_request',
   'host_certificate_mismatch', 'attachment_too_large', 'attachment_source_changed',

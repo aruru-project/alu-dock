@@ -340,6 +340,7 @@ export const useAttachmentsStore = defineStore('attachments', () => {
       }
     })
     const releaseDrag = await listen<FileDrag>('aludock://file-drag', ({ payload }) => {
+      if (surfaces.meetingOpen) { fileDragOver.value = false; return }
       if (payload.state === 'dropped') void addDroppedFiles(payload.dropId)
       else fileDragOver.value = payload.state === 'over' && selected.value?.lifecycle === 'active'
     })

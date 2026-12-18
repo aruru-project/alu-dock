@@ -13,6 +13,7 @@ import WorkSidebar from './components/WorkSidebar.vue'
 import ImagePreviewDialog from './components/ImagePreviewDialog.vue'
 import PageDialogs from './components/PageDialogs.vue'
 import MachineSettingsResults from './components/MachineSettingsResults.vue'
+import { useMeetingsStore } from './stores/meetings'
 import { useModelListsStore } from './stores/model-lists'
 import { useAppStore } from './stores/app'
 import { useAssistantStore } from './stores/assistant'
@@ -47,6 +48,7 @@ const workActions = useWorkActionsStore()
 const controlPanel = useControlPanelStore()
 const commandConsole = useCommandConsoleStore()
 const conversation = useConversationStore()
+const meetings = useMeetingsStore()
 const modelLists = useModelListsStore()
 // Asks Main once per connection whether it keeps the assistant; her drafts live here too.
 const assistant = useAssistantStore()
@@ -80,7 +82,7 @@ onMounted(async () => {
 })
 // The page's stores stop their listeners and timers with the page; a later page starts from fresh state.
 onUnmounted(() => {
-  for (const store of [turnSpeed, input, operations, attachments, workActions, controlPanel, commandConsole, conversation, deliveries, host, observation, platform, surfaces, modelLists, assistantSearch, assistantMemory, assistant]) {
+  for (const store of [meetings, turnSpeed, input, operations, attachments, workActions, controlPanel, commandConsole, conversation, deliveries, host, observation, platform, surfaces, modelLists, assistantSearch, assistantMemory, assistant]) {
     store.$dispose()
     if (pinia) delete pinia.state.value[store.$id]
   }

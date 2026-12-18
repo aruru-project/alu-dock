@@ -52,6 +52,7 @@ type TrustAttempt = {
 }
 
 const props = defineProps<{
+  forMeeting?: boolean
   machines: readonly MachineDto[]
   machinesLoading: boolean
   machineError?: string
@@ -64,6 +65,11 @@ const emit = defineEmits<{
 }>()
 const app = useAppStore()
 const catalog = useModelCatalogStore()
+const meetingThinking = ref('')
+const thinkingOptions = [
+  { value: '', label: 'Pi 默认' },
+  ...['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'].map(value => ({ value, label: value })),
+]
 
 const view = ref<View>('launcher')
 const machineHostId = ref('')
@@ -220,6 +226,7 @@ function selectModel(value: string) {
 function workerConfigWithModel(workerConfig?: Record<string, unknown>) {
   const model = modelChoice.value
   const config = { ...workerConfig }
+  if (props.forMeeting && meetingThinking.value) config.thinkingLevel = meetingThinking.value
   if (model) config.model = { provider: model.provider, id: model.id }
   // This choice belongs to this Work, not to a system template or the previous Work.
   if (supportsPersistent.value && persistent.value && !modelUnsupported.value) config.persistent = true
@@ -620,6 +627,11 @@ function continueWithTrust(decision: CreateWorkContinuation['projectTrustDecisio
         <span v-if="modelListState === 'failed'" class="new-work-model-note">读不到这台机器的模型列表，将使用 Pi 默认。改过模型或登录后，点右侧刷新。</span>
       </label>
       <section v-if="view === 'launcher'" class="new-work-launcher">
+        <label v-if="forMeeting" class="alu-directory-machine">
+          <span>思考档位</span>
+          <AluSelect :value="meetingThinking" :options="thinkingOptions" label="新对话的思考档位" :disabled="actionBusy" @select="meetingThinking = $event" />
+        </label>
+        <p v-if="forMeeting" class="meeting-thinking-note">仅新对话，按模型可用档位调整。创建后回到内阁设置席位。</p>
         <label v-if="supportsPersistent" class="new-work-choose-first">
           <input v-model="persistent" type="checkbox" aria-label="开启持续模式" :disabled="actionBusy || modelUnsupported" />
           <span>
@@ -752,6 +764,7 @@ function continueWithTrust(decision: CreateWorkContinuation['projectTrustDecisio
 .alu-directory-machine:focus-within { z-index: 30; }
 .alu-directory-machine > span { flex: 0 0 auto; min-width: 4em; }
 .new-work-model { flex-wrap: wrap; }
+.meeting-thinking-note { margin: 7px 4px 10px; font-size: var(--alu-meta-size); color: var(--alu-text-muted); }
 .new-work-model-refresh { display: inline-flex; width: 32px; min-height: 32px; flex: 0 0 auto; align-items: center; justify-content: center; padding: 0; color: var(--alu-text-muted); border: 0; border-radius: 7px; background: transparent; }
 .new-work-model-refresh:hover:not(:disabled) { color: var(--alu-text); background: var(--alu-hover); }
 .new-work-model-refresh:disabled { opacity: .5; }

@@ -4,6 +4,8 @@ import { storeToRefs } from 'pinia'
 import HostSettingsPanel from './HostSettingsPanel.vue'
 import AppSettings from './AppSettings.vue'
 import MachineSettings from './MachineSettings.vue'
+import MeetingPage from './meeting/MeetingPage.vue'
+import { useMeetingsStore } from '../stores/meetings'
 import AssistantPage from './AssistantPage.vue'
 import ControlCenter from './ControlCenter.vue'
 import NewWorkDialog from './NewWorkDialog.vue'
@@ -15,6 +17,7 @@ import { usePlatformStore } from '../stores/platform'
 import { useSurfacesStore } from '../stores/surfaces'
 import { useWorkActionsStore } from '../stores/work-actions'
 
+const meetings = useMeetingsStore()
 const app = useAppStore()
 const selected = computed(() => app.selectedWork)
 const surfaces = useSurfacesStore()
@@ -32,6 +35,7 @@ const appBuildIdentity = import.meta.env.VITE_ALUDOCK_BUILD_IDENTITY
 </script>
 
 <template>
+  <MeetingPage v-if="surfaces.meetingOpen" :key="app.activeConnectionId ?? undefined" />
   <Transition name="fade">
     <div v-if="messageTextView" class="ui-dialog-overlay message-text-overlay" role="presentation" @click.self="closeModal" @keydown="handleModalKeydown" @wheel.prevent.stop>
       <section :ref="element => bindSurface('text', element)" class="ui-dialog-box ui-dialog-size-wide message-text-dialog" role="dialog" aria-modal="true" aria-label="消息原文" tabindex="-1" @wheel="handleModalWheel">
@@ -109,7 +113,8 @@ const appBuildIdentity = import.meta.env.VITE_ALUDOCK_BUILD_IDENTITY
           :machines-loading="newWorkMachinesLoading"
           :machine-error="machineListError"
           @close="closeModal"
-          @created="acceptCreatedWork"
+          :for-meeting="surfaces.meetingOpen"
+          @created="acceptCreatedWork($event); meetings.offerCreatedWork($event)"
           @busy="directoryBusy = $event"
           @view="newWorkCompact = $event === 'launcher'"
         />

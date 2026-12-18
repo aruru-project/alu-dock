@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed } from 'vue'
 import { storeToRefs } from 'pinia'
-import { Server, Settings, Sparkles, X } from '@lucide/vue'
+import { MessagesSquare, Server, Settings, Sparkles, X } from '@lucide/vue'
 import { isTauri } from '../lib/bridge'
 import { childNeedsStop, isResidentAssistant, persistentTime, workPresence } from '../lib/uiBoundaries'
 import type { Work } from '../lib/types'
@@ -41,7 +41,8 @@ function openResident() {
   if (resident.value) selectWork(resident.value.id)
   else openAssistant()
 }
-const { directoryOpen } = storeToRefs(useSurfacesStore())
+const surfaces = useSurfacesStore()
+const { directoryOpen } = storeToRefs(surfaces)
 const host = useHostStore()
 const { pairingInProgress } = storeToRefs(host)
 const { openHostSettings } = host
@@ -69,7 +70,10 @@ const { label: connectionLabel } = storeToRefs(useObservationStore())
       <span class="alu-assistant-name"><span v-if="resident && modeTag(resident)" class="alu-instance-tag">{{ modeTag(resident) }}</span>{{ resident?.displayName || assistant.identity.current || 'alu' }}</span>
       <span class="alu-assistant-model"><template v-if="resident?.executor.model">{{ resident.executor.model.provider }}/<wbr><span>{{ resident.executor.model.id }}</span></template><template v-else>{{ resident ? '未选择模型' : '正在读取…' }}</template></span>
     </button>
-    <div class="alu-sidebar-actions"><button class="alu-new-work-btn" :disabled="pairingInProgress" @click="openDirectory">＋ 新建工作</button></div>
+    <div class="alu-sidebar-actions">
+      <button class="alu-new-work-btn" :disabled="pairingInProgress" @click="openDirectory">＋ 新建工作</button>
+      <button v-if="app.connectionContext" class="alu-meetings-btn" @click="surfaces.openMeeting"><MessagesSquare :size="16" />内阁</button>
+    </div>
     <div class="alu-instance-list">
       <div v-if="app.error && app.works.length" class="alu-sidebar-refresh-error" role="alert">
         <span>工作列表没有刷新，下面可能不是最新状态。{{ app.error }}</span>
@@ -141,12 +145,17 @@ const { label: connectionLabel } = storeToRefs(useObservationStore())
 .alu-assistant-name { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; min-width: 0; padding: 2px 0; color: var(--alu-text); font-size: 14px; font-weight: 650; line-height: 1.5; text-align: left; overflow-wrap: anywhere; }
 .alu-assistant-model { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; grid-column: 2; min-width: 0; padding: 0; color: var(--alu-text-muted); font-size: var(--alu-meta-size); line-height: 1.5; text-align: left; overflow-wrap: anywhere; }
 .alu-assistant-model span { color: var(--alu-model-name); }
+.alu-meetings-btn { display: flex; align-items: center; justify-content: center; gap: 7px; flex: 1; color: var(--alu-accent); border-radius: 9px; border: 1px solid var(--alu-accent-border); background: var(--alu-accent-bg); font-size: var(--alu-control-size); font-weight: 650; }
+.alu-meetings-btn:hover { background: var(--alu-accent-soft); }
 .alu-sidebar-actions {
+  display: flex;
+  gap: 8px;
   padding: 10px 12px;
   border-bottom: 1px solid var(--alu-border);
 }
 .alu-new-work-btn {
-  width: 100%;
+  flex: 1;
+  min-height: 40px;
   padding: 8px 12px;
   border: 1px solid var(--alu-highlight-border);
   border-radius: 9px;
