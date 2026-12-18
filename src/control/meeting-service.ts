@@ -1,12 +1,11 @@
 import { randomUUID } from "node:crypto";
-import { createReadStream } from "node:fs";
 
 import type { DockToolsRequest, DockToolsResult, WorkDelivery } from "../core/dock-tools.js";
 import type { AttachmentDto } from "../core/instance-attachments.js";
 import type { InstanceSnapshot } from "../core/instance-dto.js";
-import type { MeetingAction, MeetingEntry, MeetingPage, MeetingToolResult, MeetingTurn } from "../core/meeting.js";
+import type { MeetingAction, MeetingPage, MeetingToolResult, MeetingTurn } from "../core/meeting.js";
 import type { AttachmentService } from "./attachment-service.js";
-import { DockClient } from "./dock-client.js";
+import { MeetingFiles } from "./meeting-files.js";
 import type { InstanceManager } from "./instance-manager.js";
 import { MeetingRounds, newMeeting, seatIn } from "./meeting-rounds.js";
 import { MeetingStore, type Invitation, type MeetingRecord } from "./meeting-store.js";
@@ -48,16 +47,15 @@ export class MeetingService {
   private readonly live = new Map<string, MeetingRecord>();
   private readonly selected = new Map<string, Selected>();
   private scheduled = false;
-  private readonly copies = new Map<string, Promise<AttachmentDto>>();
-  private readonly client: DockClient;
+  private readonly files: MeetingFiles;
 
   constructor(
     private readonly instances: InstanceManager,
     socketPath: string,
     private readonly statePath?: string,
-    private readonly attachments?: AttachmentService,
+    attachments?: AttachmentService,
   ) {
-    this.client = new DockClient({ socketPath });
+    this.files = new MeetingFiles(socketPath, attachments);
   }
 
   private async store(): Promise<MeetingStore> {
@@ -88,7 +86,7 @@ export class MeetingService {
     for (const selected of this.selected.values()) selected.cancel.abort();
     this.selected.clear();
     this.live.clear();
-    this.client.closeActiveConnections();
+    this.files.close();
     const db = await this.opening?.catch(() => undefined);
     db?.close();
   }
@@ -109,8 +107,7 @@ export class MeetingService {
     const invited = action.kind === "invite" ? this.instances.snapshot(action.instanceId) : undefined;
     let files: AttachmentDto[] | undefined;
     if (action.kind === "post" && action.attachments) {
-      if (!this.attachments) throw new ProtocolValidationError("attachment_unavailable", "附件存储不可用。请检查 Host 设置后重试。");
-      files = await this.attachments.getMany(action.attachments);
+      files = await this.files.resolve(action.attachments);
     }
     return this.edit(db, action.meetingId, chair => chair.act(action, invited, files)).room;
   }
@@ -124,8 +121,7 @@ export class MeetingService {
     const book = this.live.get(selection.meetingId);
     if (!book?.members.some(member => member.instanceId === target)) return;
     if (!reading) throw new Error("参会时请在内阁公开提问，不要私下联系或控制其他席位。");
-    const job = book.invitations.find(item => item.id === selection.ticket);
-    if (job?.phase === "independent" || job?.phase === "review") {
+    if (book.first === "sealed" || book.reviewing) {
       throw new Error("请先独立判断。发言公开后，可在内阁查看其他成员的意见。");
     }
   }
@@ -152,7 +148,7 @@ export class MeetingService {
       const book = db.get(call.meetingId);
       if (!memberOf(book, source)) throw new ProtocolValidationError("meeting_not_invited", "当前会话不在这场会议里。请由主人邀请。");
       const result = db.read(book.room, call.after);
-      await this.provideFiles(result.entries, source);
+      if (this.remote(source)) await this.files.provide(result.entries, source);
       return { action: "read", result };
     }
 
@@ -275,22 +271,32 @@ export class MeetingService {
     signal.throwIfAborted();
     if (!valid(work) || work.runtimeGeneration !== generation) throw offline();
 
-    const current = this.live.get(meetingId)!;
-    const member = memberOf(current, work)!;
-    const { room } = current;
+    // An attachment can take longer to copy than another participant takes
+    // to speak. A queued invitation coalesces later input, so freeze the
+    // delivered version and read position only once its material is ready.
+    let current: MeetingRecord;
+    let material: Pick<MeetingPage, "entries" | "more">;
+    do {
+      current = this.live.get(meetingId)!;
+      const invite = current.invitations.find(item => item.id === job.id)!;
+      material = db.material(current, memberOf(current, work)!.seen, invite.trigger);
+      if (this.remote(work)) await this.files.provide(material.entries, work, signal);
+      signal.throwIfAborted();
+    } while (this.live.get(meetingId)?.room.latestSequence !== current.room.latestSequence);
+
+    const { room } = this.live.get(meetingId)!;
     const { instanceId, name, role } = seatIn(room, who);
     const turn: MeetingTurn = {
-      ticket: job.id, meetingId, title: room.title, phase: job.phase, round: job.round, planVersion: job.version,
+      ticket: job.id, meetingId, title: room.title, phase: job.phase, round: job.round, planVersion: room.planVersion,
       seat: { instanceId, name, ...(role === undefined ? {} : { role }) },
       members: room.seats.map(({ instanceId, name, role, automatic }) =>
         ({ instanceId, name, ...(role === undefined ? {} : { role }), automatic })),
-      runtimeGeneration: generation, ...db.material(current, member.seen),
+      runtimeGeneration: generation, ...material,
     };
-    await this.provideFiles(turn.entries, work);
-    signal.throwIfAborted();
     const book = this.edit(db, meetingId, chair => {
       const active = chair.book.invitations.find(item => item.id === job.id)!;
       active.generation = generation;
+      active.version = room.planVersion;
       active.through = room.latestSequence;
     });
     selected.sending = this.instances.deliverWork(this.delivery(book, who, { meeting: turn }), lost => {
@@ -328,30 +334,7 @@ export class MeetingService {
     }
   }
 
-  /** File IDs belong to the machine storing them. Deliver only the attached
-   * files through the existing uploader, never a path on another machine. */
-  private async provideFiles(entries: MeetingEntry[], work: InstanceSnapshot): Promise<void> {
-    if (!work.hostId || work.hostId === this.instances.mainHostId()) return;
-    for (const entry of entries) {
-      if (!entry.attachments) continue;
-      const files: AttachmentDto[] = [];
-      for (const attachment of entry.attachments) {
-        const key = work.hostId + ":" + attachment.fileId;
-        let copy = this.copies.get(key);
-        if (!copy) {
-          copy = this.sendFile(attachment, work.id);
-          this.copies.set(key, copy);
-          void copy.finally(() => this.copies.delete(key)).catch(() => {});
-        }
-        files.push(await copy);
-      }
-      entry.attachments = files;
-    }
-  }
-
-  private async sendFile(file: AttachmentDto, instanceId: string): Promise<AttachmentDto> {
-    const source = await this.attachments?.accessAttachments(instanceId, { type: "resolve", fileId: file.fileId });
-    if (this.stopped || source?.type !== "resolve" || source.attachment.sha256 !== file.sha256) throw offline();
-    return (await this.client.uploadAttachment({ ...file, open: () => createReadStream(source.path) }, randomUUID(), instanceId)).attachment;
+  private remote(work: InstanceSnapshot): boolean {
+    return work.hostId !== undefined && work.hostId !== this.instances.mainHostId();
   }
 }

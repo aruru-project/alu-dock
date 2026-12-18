@@ -1,7 +1,7 @@
 import { constants } from "node:fs";
 import { open } from "node:fs/promises";
 import type { DatabaseSync } from "node:sqlite";
-import type { MeetingEntry, MeetingList, MeetingPage, MeetingPhase, MeetingRoom, MeetingSeat, MeetingSummary } from "../core/meeting.js";
+import type { MeetingEntry, MeetingList, MeetingPage, MeetingPhase, MeetingRoom, MeetingSummary } from "../core/meeting.js";
 import { hardenWindowsPrivatePath, noFollowFlag } from "../platform/private-state.js";
 import {
   MAX_COLLECTION, MAX_CONTROL_LINE_BYTES, MAX_INSTANCE_LIST_RESULT_BYTES, ProtocolValidationError,
@@ -16,6 +16,8 @@ export interface Invitation {
   /** Defined only while an invitation is in flight or has been accepted. */
   generation?: number;
   through?: number;
+  /** The entry that caused this request, even if more entries arrive before dispatch. */
+  trigger?: number;
   /** The owner turned automatic replies off after dispatch. Don't wait for this seat. */
   released?: true;
 }
@@ -26,6 +28,7 @@ export interface MeetingRecord {
   members: Array<{ instanceId: string; creation: string; session: string; seen: number }>;
   invitations: Invitation[];
   first: "new" | "sealed" | "published";
+  reviewing?: true;
   topic?: number;
   proposal?: number;
 }
@@ -104,8 +107,8 @@ export class MeetingStore {
       CREATE TABLE IF NOT EXISTS meeting_entries (
         meeting TEXT NOT NULL, sequence INTEGER NOT NULL, entry TEXT NOT NULL, PRIMARY KEY (meeting, sequence)
       ) WITHOUT ROWID;
-      CREATE TABLE IF NOT EXISTS meeting_first_round (
-        meeting TEXT NOT NULL, seat TEXT NOT NULL, entry TEXT NOT NULL, PRIMARY KEY (meeting, seat)
+      CREATE TABLE IF NOT EXISTS meeting_sealed (
+        meeting TEXT NOT NULL, phase TEXT NOT NULL, entry TEXT NOT NULL
       );
     `);
   }
@@ -170,16 +173,22 @@ export class MeetingStore {
     this.db.prepare("INSERT INTO meeting_entries VALUES (?,?,?)").run(room.id, entry.sequence, JSON.stringify(entry));
   }
 
-  seal(id: string, seat: MeetingSeat, entry: NewEntry): void {
+  seal(id: string, phase: "independent" | "review", entry: NewEntry): void {
     checkEntry(entry);
-    this.db.prepare("INSERT INTO meeting_first_round VALUES (?,?,?)").run(id, seat.instanceId, JSON.stringify(entry));
+    this.db.prepare("INSERT INTO meeting_sealed VALUES (?,?,?)").run(id, phase, JSON.stringify(entry));
   }
 
-  reveal(room: MeetingRoom): NewEntry[] {
-    const entries = this.db.prepare("SELECT entry FROM meeting_first_round WHERE meeting=? ORDER BY rowid").all(room.id)
+  reveal(room: MeetingRoom, phase: "independent" | "review"): NewEntry[] {
+    const entries = this.db.prepare("SELECT entry FROM meeting_sealed WHERE meeting=? AND phase=? ORDER BY rowid").all(room.id, phase)
       .map(row => decode<NewEntry>(row.entry));
-    for (const entry of entries) this.publish(room, entry);
-    this.db.prepare("DELETE FROM meeting_first_round WHERE meeting=?").run(room.id);
+    for (const entry of entries) {
+      this.publish(room, entry);
+      if (entry.verdict && entry.version === room.planVersion) {
+        const member = room.seats.find(seat => seat.instanceId === entry.author?.instanceId);
+        if (member) member.verdict = entry.verdict;
+      }
+    }
+    this.db.prepare("DELETE FROM meeting_sealed WHERE meeting=? AND phase=?").run(room.id, phase);
     return entries;
   }
 
@@ -204,18 +213,19 @@ export class MeetingStore {
 
   /** The agenda, decision under review and newest unread contributions take
    * priority. Older material is always available, in full, via meeting.read. */
-  material(book: MeetingRecord, after: number): Pick<MeetingPage, "entries" | "more"> {
+  material(book: MeetingRecord, after: number, trigger?: number): Pick<MeetingPage, "entries" | "more"> {
     const id = book.room.id;
     const entries = new Map<number, MeetingEntry>();
     let bytes = 0, more = false;
     const add = (entry: MeetingEntry) => {
       if (entries.has(entry.sequence)) return true;
-      bytes += encoded(entry);
-      if (bytes > PAGE_BYTES || entries.size === MAX_COLLECTION) { more = true; return false; }
+      const size = encoded(entry);
+      if (bytes + size > PAGE_BYTES || entries.size === MAX_COLLECTION) { more = true; return false; }
       entries.set(entry.sequence, entry);
-      bytes++;
+      bytes += size + 1;
       return true;
     };
+    if (trigger) add(this.entry(id, trigger));
     if (book.proposal) add(this.entry(id, book.proposal));
     if (book.topic) add(this.entry(id, book.topic));
     for (const row of this.db.prepare("SELECT entry FROM meeting_entries WHERE meeting=? AND sequence>? ORDER BY sequence DESC").iterate(id, after)) {

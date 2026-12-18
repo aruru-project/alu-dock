@@ -86,8 +86,8 @@ export class MeetingRounds {
           ...(attachments === undefined ? {} : { attachments }),
         });
         book.topic ??= room.latestSequence;
-        if (targetId !== undefined) this.schedule("called", [targetId]);
-        else if (room.mode === "auto") this.discuss();
+        if (targetId !== undefined) this.schedule("called", [targetId], room.latestSequence);
+        else if (room.mode === "auto") this.discuss(room.latestSequence);
         break;
       }
       case "next": this.discuss(); break;
@@ -133,27 +133,32 @@ export class MeetingRounds {
     return this.room.seats.filter(seat => seat.automatic).map(seat => seat.instanceId);
   }
 
-  private discuss(): void {
+  private discuss(trigger?: number): void {
     const members = this.automatic();
     if (!members.length) return;
     if (this.book.first === "new") {
       this.book.first = "sealed";
-      this.schedule("independent", members);
+      this.schedule("independent", members, trigger);
     } else {
-      this.schedule("discussion", members);
+      this.schedule("discussion", members, trigger);
     }
   }
 
   /** Collapse bursts while a Work is occupied. It reads the then-current
    * transcript at dispatch, not one replay per notification. */
-  private schedule(phase: MeetingPhase, members: string[]): void {
+  private schedule(phase: MeetingPhase, members: string[], trigger?: number): void {
     const { room, book } = this;
-    const wanted = members.filter(id => !book.invitations.some(job => job.instanceId === id && job.phase === phase &&
-      (job.generation === undefined || (phase === "review" && job.version === room.planVersion))));
+    if (phase === "review" && book.reviewing) return;
+    const wanted = members.filter(id => {
+      const pending = book.invitations.find(job => job.instanceId === id && job.phase === phase && job.generation === undefined);
+      if (pending && trigger) pending.trigger = trigger;
+      return !pending;
+    });
     if (!wanted.length) return;
+    if (phase === "review") book.reviewing = true;
     const round = ++room.round;
     for (const instanceId of wanted) {
-      book.invitations.push({ id: randomUUID(), instanceId, phase, round, version: room.planVersion });
+      book.invitations.push({ id: randomUUID(), instanceId, phase, round, version: room.planVersion, trigger });
     }
   }
 
@@ -165,7 +170,10 @@ export class MeetingRounds {
     const { book, room } = this;
     if (!text.trim()) throw changed("方案还没有内容。请填写完整方案。");
     if (room.planVersion !== baseVersion) throw changed("已经有更新的方案。请对照最新版本再提交，原稿未覆盖。");
+    // Old, already submitted opinions remain part of that version's record.
+    this.finishReview();
     this.store.publish(room, { ...origin, kind: "propose", version: ++room.planVersion, text });
+    if (book.first === "new") book.first = "published";
     book.proposal = room.latestSequence;
     for (const seat of room.seats) delete seat.verdict;
     // No old vote applies to a new draft, not even one still being written.
@@ -204,20 +212,25 @@ export class MeetingRounds {
         throw changed("这次不是对该版方案的审议。请等待点名或下一次审议。");
       }
       this.requireVersion(contribution.version);
-      seat.verdict = contribution.verdict;
     }
     if (contribution.kind === "ask") {
-      if (job.phase === "answer") throw changed("请先回答收到的问题。新的质询可以留到下一轮讨论。");
+      if (job.phase !== "called" && job.phase !== "discussion") throw changed("请先给出自己的意见。新的质询可以留到下一轮讨论。");
       if (contribution.targetId === instanceId) throw changed("请选择另一位成员提问。");
       seatIn(room, contribution.targetId);
     }
     const entry: NewEntry = { ...origin, text: "", ...contribution };
-    if (job.phase === "independent" && book.first === "sealed") {
-      this.store.seal(room.id, seat, entry);
+    if (book.reviewing && (job.phase === "review" || entry.kind === "review")) {
+      this.store.seal(room.id, "review", entry);
+    } else if (book.first === "sealed") {
+      // A previously called speaker can still be answering when an
+      // independent round opens. Their reply must not seed that round.
+      this.store.seal(room.id, "independent", entry);
     } else {
       this.store.publish(room, entry);
+      if (book.first === "new" && entry.kind !== "pass") book.first = "published";
+      if (entry.verdict) seat.verdict = entry.verdict;
       if (entry.kind === "ask" && entry.targetId && room.mode === "auto" && seatIn(room, entry.targetId).automatic) {
-        this.schedule("answer", [entry.targetId]);
+        this.schedule("answer", [entry.targetId], room.latestSequence);
       }
     }
   }
@@ -235,20 +248,28 @@ export class MeetingRounds {
     this.refresh(false);
   }
 
-  /** Blind first round is the one barrier. Thereafter a comment or reply
+  private finishReview(): void {
+    if (!this.book.reviewing) return;
+    this.store.reveal(this.room, "review");
+    delete this.book.reviewing;
+  }
+
+  /** Independent first opinions and version reviews are revealed together.
+   * In public discussion a comment or reply
    * doesn't wake the room. Only a directed question can request an answer;
    * an answer cannot in turn demand a reply. No model gets the chair. */
   refresh(continueDiscussion = true): void {
     const { book, room } = this;
     if (book.first === "sealed" && !book.invitations.some(job => job.phase === "independent" && !job.released)) {
-      book.first = "published";
-      const opinions = this.store.reveal(room);
+      const opinions = this.store.reveal(room, "independent");
+      book.first = opinions.length || room.planVersion ? "published" : "new";
       if (continueDiscussion && room.state !== "closed" && room.mode === "auto" && !room.planVersion) {
         const interested = this.automatic().filter(id => opinions.some(entry => entry.author?.instanceId === id)
           && opinions.some(entry => entry.kind !== "pass" && entry.author?.instanceId !== id));
         this.schedule("discussion", interested);
       }
     }
+    if (!book.invitations.some(job => job.phase === "review" && !job.released)) this.finishReview();
     const next = book.invitations.find(job => !job.released);
     if (next) room.phase = next.phase;
     else delete room.phase;
