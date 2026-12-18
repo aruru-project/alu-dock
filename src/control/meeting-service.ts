@@ -147,6 +147,9 @@ export class MeetingService {
     if (call.action === "read") {
       const book = db.get(call.meetingId);
       if (!memberOf(book, source)) throw new ProtocolValidationError("meeting_not_invited", "当前会话不在这场会议里。请由主人邀请。");
+      // The owner can preview one specific session. A fellow participant
+      // only gets the roster and the public discussion.
+      for (const seat of book.room.seats) delete seat.sessionId;
       const result = db.read(book.room, call.after);
       if (this.remote(source)) await this.files.provide(result.entries, source);
       return { action: "read", result };

@@ -1,4 +1,6 @@
 import { randomUUID } from "node:crypto";
+import { existsSync } from "node:fs";
+import type { SessionManager } from "@earendil-works/pi-coding-agent";
 import { MAX_CONTROL_REQUEST_ID_CHARS, MAX_INSTANCE_ID_CHARS, MAX_SESSION_INVENTORY_CURSOR_CHARS } from "../control/protocol.js";
 import { MAX_DOCK_TOOL_MESSAGE_CHARS } from "../core/dock-tools.js";
 import type { MeetingContribution, MeetingToolCall, MeetingTurn, MeetingVerdict } from "../core/meeting.js";
@@ -26,9 +28,14 @@ export class MeetingParticipation {
 
   get guidance(): string | undefined { return this.active?.guidance; }
 
-  begin(turn: MeetingTurn): void {
+  begin(turn: MeetingTurn, session: SessionManager): void {
     const { meetingId, ticket, planVersion } = turn;
     if (this.active) throw new Error("这个 Work 还在参加另一轮讨论。请稍后再点名。");
+    // Pi normally creates the file at the first user/assistant message. A Work
+    // opened for the meeting has neither while it studies the first invitation.
+    // Acknowledge it with a recoverable session but never persist its ticket.
+    const file = session.getSessionFile();
+    if (file && !existsSync(file)) session.appendCustomEntry("dock-meeting-joined", { meetingId }, { durable: true });
     this.active = { meetingId, ticket, planVersion, shared: false, failed: false, guidance: meetingGuidance(turn) };
   }
 

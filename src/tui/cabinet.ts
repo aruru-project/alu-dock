@@ -246,7 +246,7 @@ class Cabinet {
           label: `${label} · ${model}`, detail: `${model} · ${instance.cwd} · ${humanRelativeTime(instance.updatedAt)}`,
           run: () => this.compose(`Seat name · ${label}`, name => {
             this.compose("Role or perspective (optional)", role => {
-              this.offerSeat(log.room.id, instance.id, label, name, role);
+              this.offerSeat(log.room.id, instance.id, instance.executor.piSessionId, label, name, role);
             }, "", true);
           }, instance.displayName),
         };
@@ -256,8 +256,8 @@ class Cabinet {
     });
   }
 
-  private offerSeat(meetingId: string, instanceId: string, label: string, name: string, role: string): void {
-    const invite = (automatic: boolean) => this.act({ kind: "invite", meetingId, instanceId, name, role: role || undefined, automatic });
+  private offerSeat(meetingId: string, instanceId: string, sessionId: string, label: string, name: string, role: string): void {
+    const invite = (automatic: boolean) => this.act({ kind: "invite", meetingId, instanceId, sessionId, name, role: role || undefined, automatic });
     this.menu(`Invite ${label}`, [
       { label: "Invite · auto replies on", run: () => invite(true) },
       { label: "Invite · only when called", run: () => invite(false) },
@@ -267,7 +267,7 @@ class Cabinet {
   private members(log: Transcript, draft = false): void {
     this.menu(draft ? "Choose a drafter" : "Members · auto replies", () => {
       const items: Choice[] = log.room.seats.map(seat => ({
-        id: seat.instanceId, label: seatLabel(seat), detail: seatDetail(seat, log.room.planVersion),
+        id: seat.instanceId, label: seatLabel(seat, log.room), detail: seatDetail(seat, log.room.planVersion),
         run: () => draft && log.room.state !== "closed" ? this.act({ kind: "draft", meetingId: log.room.id, instanceId: seat.instanceId }) : this.member(log, seat),
       }));
       if (log.room.state !== "closed") items.push({ label: "+ Invite Work", detail: "Add a top-level Work or the assistant.", run: () => this.invite(log) });

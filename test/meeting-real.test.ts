@@ -3,7 +3,7 @@ import { writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import test from "node:test";
 
-import { startNativeTeam, trustOnce } from "./support/native-team.js";
+import { launchHost, startNativeTeam, trustOnce } from "./support/native-team.js";
 import { type HeldChatRequest, waitFor } from "./support/plan-goal-provider.js";
 
 const sees = (request: HeldChatRequest, text: string) => JSON.stringify(request.body.messages ?? []).includes(text);
@@ -12,11 +12,12 @@ const sees = (request: HeldChatRequest, text: string) => JSON.stringify(request.
 test("内阁先独立发言再互议，主人可单独点名关闭自动回应的成员、修订并确认方案", { timeout: 60_000 }, async context => {
   const team = await startNativeTeam(context, ["chat"], { prefix: "alu-meeting-", mainDockTools: true });
   const client = await team.startHost();
-  const { id: route } = await trustOnce(trust => client.create(team.cwd, "路线", "route", trust));
-  const { id: cost } = await trustOnce(trust => client.create(team.cwd, "预算", "cost", trust));
+  const leaderWork = await trustOnce(trust => client.create(team.cwd, "路线", "route", trust));
+  const budgetWork = await trustOnce(trust => client.create(team.cwd, "预算", "cost", trust));
   const { id: meetingId } = await client.actMeeting({ kind: "create", title: "春游", mode: "auto" });
-  for (const [instanceId, name] of [[route, "领队"], [cost, "会计"]] as const) {
-    await client.actMeeting({ kind: "invite", meetingId, instanceId, name, automatic: true });
+  const route = leaderWork.id, cost = budgetWork.id;
+  for (const [work, name] of [[leaderWork, "领队"], [budgetWork, "会计"]] as const) {
+    await client.actMeeting({ kind: "invite", meetingId, instanceId: work.id, sessionId: work.executor.piSessionId, name, automatic: true });
   }
   const read = async () => {
     let page = await client.meeting(meetingId);
@@ -71,7 +72,7 @@ test("内阁先独立发言再互议，主人可单独点名关闭自动回应�
   submit(asking, { action: "ask", targetId: cost, text: "含返程吗？" });
   await quiet();
   const question = (await read()).entries.find(e => e.kind === "ask");
-  assert.ok(question && question.targetId === cost);
+  assert.ok(question && question.targetId === cost && question.targetName === "会计");
   assert.deepEqual(question.author, { instanceId: route, name: "领队" });
   await client.actMeeting({ kind: "next", meetingId });
   const alone = await next();
@@ -97,7 +98,11 @@ test("内阁先独立发言再互议，主人可单独点名关闭自动回应�
   const [author, reviewer] = await both();
   assert.ok(sees(reviewer, "周六青山湖，车票八十元"));
   submit(author, { action: "review", version: 1, verdict: "agree", text: "路线可行" });
-  submit(reviewer, { action: "review", version: 1, verdict: "reserve", text: "请补午餐费" });
+  await waitFor(async () => (await read()).room.seats.find(s => s.instanceId === route)?.status === "submitted", "未收到领队审议意见");
+  reviewer.tools({ id: "before-review", name: "dock_meeting", arguments: { action: "read" } });
+  const reviewing = await next();
+  assert.ok(!sees(reviewing, "路线可行") && !sees(reviewing, leaderWork.executor.piSessionId), "成员独立审议，看不到他人的未公开意见或参会会话编号");
+  submit(reviewing, { action: "review", version: 1, verdict: "reserve", text: "请补午餐费" });
   await quiet();
   const first = (await read()).room;
   assert.deepEqual([route, cost].map(id => first.seats.find(s => s.instanceId === id)?.verdict), ["agree", "reserve"]);
@@ -114,4 +119,52 @@ test("内阁先独立发言再互议，主人可单独点名关闭自动回应�
   assert.ok(saved?.state === "closed");
   assert.equal((await read()).entries.find(e => e.kind === "propose" && e.version === saved.confirmedVersion)?.text, plan);
   for (const id of [route, cost]) assert.equal((await client.status(id)).lifecycle, "active");
+});
+
+test("内阁只邀选中的会话，Host 中断后保留已交的意见、等主人继续", { timeout: 60_000 }, async context => {
+  const team = await startNativeTeam(context, ["first", "second"], { prefix: "alu-cabinet-" });
+  let host = launchHost(team, context.signal);
+  try {
+    await host.ready;
+    const { client } = host;
+    const first = await trustOnce(trust => client.create(team.cwd, "作画", "art", trust));
+    const second = await trustOnce(trust => client.create(team.cwd, "开发", "dev", trust, undefined, { model: { provider: "second", id: "fixture" } }));
+    const { id: meetingId } = await client.actMeeting({ kind: "create", title: "图层", mode: "auto" });
+    const invite = (work: typeof first) => client.actMeeting({
+      kind: "invite", meetingId, instanceId: work.id, sessionId: work.executor.piSessionId, name: work.displayName, automatic: true,
+    });
+    // A selection in another client doesn't authorize the new session to read the room.
+    await client.newSession(first.id);
+    await assert.rejects(invite(first), { code: "meeting_changed" });
+    const current = await client.status(first.id);
+    await invite(current);
+    await invite(second);
+    await client.actMeeting({ kind: "post", meetingId, text: "怎样换帽子？" });
+    const waiting = await team.providers.second.request(0);
+    (await team.providers.first.request(0)).tools({
+      id: "answer", name: "dock_meeting", arguments: { action: "speak", text: "把帽子单独画一层" },
+    });
+    await waitFor(async () => (await client.meeting(meetingId)).room.seats.some(s => s.status === "submitted"), "首席还未交回答案");
+    client.closeActiveConnections();
+    await host.crash();
+    await waitFor(() => waiting.closed, "旧会议的模型请求未关闭");
+    host = launchHost(team, context.signal);
+    await host.ready;
+    const { room, entries } = await host.client.meeting(meetingId);
+    assert.equal(room.state, "paused");
+    assert.deepEqual(entries.map(e => e.text), ["怎样换帽子？", "把帽子单独画一层"]);
+    assert.equal(room.seats.find(s => s.instanceId === first.id)?.sessionId, current.executor.piSessionId);
+    assert.ok((await host.client.status(second.id)).reopenable, "首轮还没回话的 Work 也能继续原会话");
+    await host.client.reopen(first.id, "resume-art");
+    await host.client.actMeeting({ kind: "resume", meetingId });
+    const result = await host.client.actMeeting({ kind: "call", meetingId, instanceId: first.id });
+    assert.equal(result.state, "active");
+    (await team.providers.first.request(1)).tools({ id: "done", name: "dock_meeting", arguments: { action: "pass" } });
+    await waitFor(async () => (await host.client.meeting(meetingId)).room.state === "quiet", "会后未回到等待状态");
+    assert.equal(team.providers.second.requests.length, 1);
+    assert.equal((await host.client.meeting(meetingId)).entries.at(-1)?.kind, "pass");
+  } finally {
+    host.client.closeActiveConnections();
+    await host.stop();
+  }
 });

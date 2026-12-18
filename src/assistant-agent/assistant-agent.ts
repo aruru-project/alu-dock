@@ -607,7 +607,7 @@ class AssistantAgent implements WorkerAgent {
       const messages = meetingMessages(message.from, message.meeting)
         .map(entry => customMessage(entry.customType, entry.content, entry.display, entry.details));
       const meeting = this.meeting;
-      meeting.begin(message.meeting);
+      meeting.begin(message.meeting, this.session);
       // This Worker-owned note is not a transcript entry from a speaker. Pi omits it on
       // context rebuild and handoff. A queued owner message can also continue the same
       // reply before that rebuild: expose the instructions only while the seat is live.

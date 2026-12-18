@@ -301,7 +301,7 @@ export class DockToolsBridge {
       throw new Error("这个 Work 没有可用的模型。请选好模型后再点名。");
     }
     const run = { mail: meetingMessages(from, turn) };
-    this.meeting.begin(turn);
+    this.meeting.begin(turn, session.sessionManager);
     this.meetingRun = run;
     void session.sendCustomMessage({ customType: WORK_WAKE_TYPE, content: "", display: false }, { triggerTurn: true })
       .catch(() => {

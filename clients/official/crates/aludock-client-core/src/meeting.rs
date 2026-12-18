@@ -45,6 +45,7 @@ pub struct MeetingList {
 #[serde(rename_all = "camelCase")]
 pub struct MeetingSeat {
     pub instance_id: String,
+    pub session_id: String,
     pub name: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub role: Option<String>,
@@ -83,6 +84,8 @@ pub struct MeetingEntry {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub target_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub target_name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub reply_to: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub version: Option<u64>,
@@ -113,6 +116,7 @@ pub enum MeetingAction {
     Invite {
         meeting_id: String,
         instance_id: String,
+        session_id: String,
         name: String,
         #[serde(skip_serializing_if = "Option::is_none")]
         role: Option<String>,
@@ -226,18 +230,32 @@ impl DockClient {
         .await
     }
 
-    pub async fn meeting_activity(&self, instance_id: &str) -> Result<MeetingActivity> {
+    pub async fn meeting_activity(
+        &self,
+        instance_id: &str,
+        session_id: &str,
+    ) -> Result<MeetingActivity> {
         // Only a small window of the Host's existing checkpoint, not a new
         // observation, a subscription, or a request for full text or images.
         let (page, _) = self.session_history(instance_id, None, 10).await?;
+        // Check the identity returned with the records, not a possibly stale
+        // Work list. The owner's other client might have changed sessions.
+        let session_changed = page.instance.executor.pi_session_id != session_id;
         Ok(MeetingActivity {
-            items: page.entries.iter().filter_map(activity_item).collect(),
+            session_changed,
+            items: if session_changed {
+                Vec::new()
+            } else {
+                page.entries.iter().filter_map(activity_item).collect()
+            },
         })
     }
 }
 
 #[derive(Debug, Serialize)]
 pub struct MeetingActivity {
+    #[serde(rename = "sessionChanged", skip_serializing_if = "std::ops::Not::not")]
+    pub session_changed: bool,
     pub items: Vec<MeetingActivityItem>,
 }
 
@@ -301,6 +319,7 @@ mod tests {
              "content":[{"type":"text","text":"private"}]}
         ])).unwrap();
         let preview = MeetingActivity {
+            session_changed: false,
             items: records.iter().filter_map(activity_item).collect(),
         };
         assert_eq!(

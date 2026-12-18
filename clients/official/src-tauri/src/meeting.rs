@@ -67,9 +67,10 @@ pub(crate) async fn meeting_activity(
     connection_id: String,
     selection_generation: u64,
     instance_id: String,
+    session_id: String,
 ) -> Result<MeetingActivity, CommandError> {
     selected_client(&runtime, &connection_id, selection_generation)?
-        .meeting_activity(&instance_id)
+        .meeting_activity(&instance_id, &session_id)
         .await
         .map_err(CommandError::from)
 }

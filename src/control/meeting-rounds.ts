@@ -45,12 +45,13 @@ export class MeetingRounds {
         if (!invited || invited.parentId !== undefined || invited.lifecycle !== "active") {
           throw new ProtocolValidationError("meeting_member", "请选择正在使用的顶层 Work。子 Work 只和自己的上级联系。");
         }
+        if (invited.executor.piSessionId !== action.sessionId) throw changed("这个 Work 的会话已切换。请重新选择要邀请的会话。");
         if (!action.name.trim()) throw changed("席位还没有名字。请填写一个方便辨认的称呼。");
         if (room.seats.some(item => item.instanceId === action.instanceId)) {
           throw new ProtocolValidationError("meeting_member", "这个 Work 已经入席。要让同一模型担任不同身份，请再开一个 Work。");
         }
-        const { instanceId, name, role, automatic } = action;
-        room.seats.push({ instanceId, name, ...(role === undefined ? {} : { role }), automatic, status: "idle" });
+        const { instanceId, sessionId, name, role, automatic } = action;
+        room.seats.push({ instanceId, sessionId, name, ...(role === undefined ? {} : { role }), automatic, status: "idle" });
         checkRoster(room);
         book.members.push({ instanceId, creation: invited.creationOperationId, session: invited.executor.piSessionId, seen: 0 });
         break;
@@ -78,11 +79,10 @@ export class MeetingRounds {
         break;
       case "post": {
         if (action.replyTo !== undefined) this.store.entry(room.id, action.replyTo);
-        if (action.targetId !== undefined) seatIn(room, action.targetId);
         const { text, targetId, replyTo } = action;
         this.store.publish(room, {
           kind: "post", round: room.round, at: new Date().toISOString(), text,
-          ...(targetId === undefined ? {} : { targetId }), ...(replyTo === undefined ? {} : { replyTo }),
+          ...(targetId === undefined ? {} : { targetId, targetName: seatIn(room, targetId).name }), ...(replyTo === undefined ? {} : { replyTo }),
           ...(attachments === undefined ? {} : { attachments }),
         });
         book.topic ??= room.latestSequence;
@@ -216,9 +216,9 @@ export class MeetingRounds {
     if (contribution.kind === "ask") {
       if (job.phase !== "called" && job.phase !== "discussion") throw changed("请先给出自己的意见。新的质询可以留到下一轮讨论。");
       if (contribution.targetId === instanceId) throw changed("请选择另一位成员提问。");
-      seatIn(room, contribution.targetId);
     }
     const entry: NewEntry = { ...origin, text: "", ...contribution };
+    if (entry.targetId) entry.targetName = seatIn(room, entry.targetId).name;
     if (book.reviewing && (job.phase === "review" || entry.kind === "review")) {
       this.store.seal(room.id, "review", entry);
     } else if (book.first === "sealed") {

@@ -108,9 +108,9 @@ export default pi => pi.registerTool({
   }), via);
   const { client } = pair;
   const hostId = (await client.machines()).machines.find(item => item.kind === "subhost")!.hostId;
-  const { id: instanceId } = await client.create(team.cwd, "Reviewer", "review", undefined, hostId);
+  const { id: instanceId, executor } = await client.create(team.cwd, "Reviewer", "review", undefined, hostId);
   const { id: meetingId } = await client.actMeeting({ kind: "create", title: "选址", mode: "auto" });
-  await client.actMeeting({ kind: "invite", meetingId, instanceId, name: "顾问", automatic: true });
+  await client.actMeeting({ kind: "invite", meetingId, instanceId, sessionId: executor.piSessionId, name: "顾问", automatic: true });
   await client.actMeeting({ kind: "post", meetingId, text: "请推荐地点" });
   const first = await team.providers.reviewer.request(0);
   return { ...pair, first, team, meetingId, instanceId };

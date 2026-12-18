@@ -1994,8 +1994,8 @@ export function parseMeetingAction(input: unknown): MeetingAction {
   const instanceId = () => string(value.instanceId, "instanceId", MAX_INSTANCE_ID_CHARS, code);
   switch (kind) {
     case "invite":
-      keys("instanceId", "name", "role", "automatic");
-      return { kind, meetingId, ...parseMeetingSeatIdentity(value, code), automatic: boolean(value.automatic, "automatic", code) };
+      keys("instanceId", "sessionId", "name", "role", "automatic");
+      return { kind, meetingId, sessionId: id(value.sessionId, "sessionId", code), ...parseMeetingSeatIdentity(value, code), automatic: boolean(value.automatic, "automatic", code) };
     case "automatic":
       keys("instanceId", "automatic");
       return { kind, meetingId, instanceId: instanceId(), automatic: boolean(value.automatic, "automatic", code) };
@@ -2051,6 +2051,7 @@ function meetingSeat(input: unknown): MeetingSeat {
   const value = object(input, "meeting seat");
   return {
     ...parseMeetingSeatIdentity(value),
+    ...(value.sessionId === undefined ? {} : { sessionId: id(value.sessionId, "sessionId") }),
     automatic: boolean(value.automatic, "automatic"),
     status: enumeration(value.status, "status", ["idle", "queued", "thinking", "submitted", "failed", "unavailable"]),
     ...(value.note === undefined ? {} : { note: boundedString(value.note, "note", MAX_DOCK_TOOL_MESSAGE_CHARS) }),
@@ -2073,6 +2074,7 @@ export function parseMeetingEntry(input: unknown): MeetingEntry {
     ...(value.author === undefined ? {} : { author: meetingAuthor(object(value.author, "author")) }),
     text: boundedString(value.text, "text", MAX_DOCK_TOOL_MESSAGE_CHARS),
     ...(value.targetId === undefined ? {} : { targetId: string(value.targetId, "targetId", MAX_INSTANCE_ID_CHARS) }),
+    ...(value.targetName === undefined ? {} : { targetName: string(value.targetName, "targetName", MAX_INSTANCE_NAME_CHARS) }),
     ...(value.replyTo === undefined ? {} : { replyTo: positive(value.replyTo, "replyTo") }),
     ...(value.version === undefined ? {} : { version: positive(value.version, "version") }),
     ...(value.verdict === undefined ? {} : { verdict: parseMeetingVerdict(value.verdict) }),

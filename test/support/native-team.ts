@@ -55,6 +55,7 @@ interface NativeTeamOptions {
 /** The same isolated Host can run here, or in a separate process against this team's saved state. */
 export function nativeTeamHost(root: string, options: NativeTeamOptions) {
   const cwd = join(root, "workspace"), agentDir = join(root, "agent"), sessionDir = join(root, "sessions"), home = join(root, "home");
+  const statePath = join(root, "catalog.json");
   const workerPids: number[] = [];
   const environment = isolatedProcessEnvironment(home, {
     PI_CODING_AGENT_DIR: agentDir, XDG_RUNTIME_DIR: join(home, "run"), TMPDIR: root, TEMP: root, TMP: root,
@@ -118,7 +119,7 @@ export function nativeTeamHost(root: string, options: NativeTeamOptions) {
         await hold?.();
         return instance;
       }, undefined, {
-        catalogStore: new FileCatalogStore(join(root, "catalog.json")),
+        catalogStore: new FileCatalogStore(statePath),
         reopenTargetResolver: { resolve: resolvePiReopenTarget },
         trustPreflight: new ProjectTrustCoordinator({ requiresTrust: () => true, savedDecision: () => null,
           defaultDecision: () => "ask", remember: () => assert.fail("trust_once must not persist project trust") }),
@@ -143,7 +144,7 @@ export function nativeTeamHost(root: string, options: NativeTeamOptions) {
           isResidentAssistant: (id) => registry.isResidentAssistant(id),
         });
       }
-      team.host = new DockHost({ socketPath: join(root, "dock.sock"), registry, initialize: () => registry.initializeCatalog(), ...(options.mainDockTools ? { remoteInstances: controller } : {}), childModels: new ChildModelsStore(root), ...(assistantService === undefined ? {} : { assistant: assistantService }), ...(attachmentService === undefined ? {} : { attachmentService }) });
+      team.host = new DockHost({ socketPath: join(root, "dock.sock"), statePath, registry, initialize: () => registry.initializeCatalog(), ...(options.mainDockTools ? { remoteInstances: controller } : {}), childModels: new ChildModelsStore(root), ...(assistantService === undefined ? {} : { assistant: assistantService }), ...(attachmentService === undefined ? {} : { attachmentService }) });
       await team.host.start();
       team.client = new DockClient({ socketPath: join(root, "dock.sock"), timeoutMs: 5_000, longMutationTimeoutMs: 10_000 });
       if (assistantService !== undefined) await team.assistantWork();

@@ -23,8 +23,12 @@ export function summary(room: MeetingSummary): string {
   return `${state} · ${room.mode === "auto" ? "Auto" : "Manual"} · ${room.memberCount} seat${room.memberCount === 1 ? "" : "s"}${plan}`;
 }
 
-export function seatLabel(seat: MeetingSeat): string {
-  return `${seat.automatic ? "On" : "Off"} · ${statuses[seat.status]} · ${seat.name}`;
+function identity(room: MeetingRoom, name: string, id: string): string {
+  return room.seats.some(seat => seat.name === name && seat.instanceId !== id) ? `${name} · ${id.slice(-8)}` : name;
+}
+
+export function seatLabel(seat: MeetingSeat, room: MeetingRoom): string {
+  return `${seat.automatic ? "On" : "Off"} · ${statuses[seat.status]} · ${identity(room, seat.name, seat.instanceId)}`;
 }
 
 export function seatDetail(seat: MeetingSeat, version: number): string {
@@ -32,10 +36,11 @@ export function seatDetail(seat: MeetingSeat, version: number): string {
 }
 
 export function entryLabel(entry: MeetingEntry, room: MeetingRoom): string {
-  const target = entry.targetId && room.seats.find(seat => seat.instanceId === entry.targetId);
+  const target = entry.targetName ?? room.seats.find(seat => seat.instanceId === entry.targetId)?.name;
   return [
     `#${entry.sequence}`, entry.version && `v${entry.version}`, entry.verdict && verdicts[entry.verdict],
-    entry.author?.name ?? "You", kinds[entry.kind], entry.targetId && `→ ${target ? target.name : "former member"}`,
+    entry.author ? identity(room, entry.author.name, entry.author.instanceId) : "You", kinds[entry.kind],
+    entry.targetId && `→ ${target ? identity(room, target, entry.targetId) : "former member"}`,
     entry.replyTo && `↪ #${entry.replyTo}`, entry.attachments?.length && `+${entry.attachments.length} files`,
   ].filter(Boolean).join(" ");
 }
