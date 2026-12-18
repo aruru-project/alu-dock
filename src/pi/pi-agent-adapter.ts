@@ -35,6 +35,7 @@ import {
 } from "@earendil-works/pi-coding-agent";
 
 import { CHILD_DOCK_TOOL_NAMES, dockToolsExtension, LEAD_DOCK_TOOL_NAMES, type DockToolsBridge } from "./dock-tools-extension.js";
+import { MEETING_NOTICE } from "../core/meeting.js";
 import type { ChildRole } from "../core/dock-tools.js";
 import { dockAttachmentsExtension } from "./dock-attachments-extension.js";
 import type { DockAttachmentCallPort } from "./dock-attachment-access.js";
@@ -593,11 +594,11 @@ export class PiAgentAdapter {
           if (message.type === "message" && message.meetingInterrupt !== undefined) {
             bridge.interruptMeeting(this.requireActive().session, message.meetingInterrupt);
           } else if (message.type === "message" && message.meeting) {
-            if (this.options.planGoalPort?.isPlanning?.()) throw new Error("这个 Work 正在只读规划。请用 /dock-plan 退出规划后再点名。");
-            if (this.options.planGoalPort?.isGoalActive?.()) throw new Error("这个 Work 正在推进目标。请等目标完成或用 /dock-goal 暂停后再点名。");
+            if (this.options.planGoalPort?.isPlanning?.()) throw new Error(MEETING_NOTICE.plan);
+            if (this.options.planGoalPort?.isGoalActive?.()) throw new Error(MEETING_NOTICE.goal);
             const binding = this.requireActive();
             if (piIsSettling(binding) || this.treeNavigation || this.manualCompactionOperationId !== undefined) {
-              throw new Error("这个 Work 正忙，请等它空闲后再点名。");
+              throw new Error(MEETING_NOTICE.busy);
             }
             bridge.invite(binding.session, message.from, message.meeting);
           } else bridge.receive(message);

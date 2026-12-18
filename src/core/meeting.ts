@@ -6,6 +6,26 @@ export type MeetingState = "ready" | "active" | "quiet" | "paused" | "closed";
 export type MeetingPhase = "independent" | "discussion" | "answer" | "called" | "draft" | "review";
 export type MeetingVerdict = "agree" | "reserve" | "oppose";
 
+/** Only these public notices may travel back to a seat. A raw Worker
+ * exception can contain paths, tool data or details of another task. */
+export const MEETING_NOTICE = {
+  busy: "这个 Work 正忙，请等它空闲后再点名。",
+  plan: "这个 Work 正在只读规划。请用 /dock-plan 退出规划后再点名。",
+  goal: "这个 Work 正在推进目标。请等目标完成或用 /dock-goal 暂停后再点名。",
+  model: "这个 Work 没有可用的模型。请选好模型后再点名。",
+  disabled: "这个 Work 的 Dock tools 已关闭。请用 /dock-tools on 开启后再点名。",
+  tools: "这个 Work 没有可用的会议工具。请开启 dock_meeting 后再点名。",
+  session: "这个 Work 的会话已变化。请核对当前会话，必要时移出后重新邀请。",
+  update: "这台机器还不支持内阁。请更新那里的 Alu Dock 再点名。",
+  attachments: "这次没有送达会议附件。请检查两端的附件存储和连接后再点名。",
+  lost: "这位成员的连接已断开。请等它重新连接后再点名。",
+  offline: "这位成员暂时无法回应。请检查 Work 状态和 Dock 工具后再点名。",
+  ended: "没有提交公开发言。可查看 Work 或重新点名。",
+  aborted: "回应已中止。需要时可以再点名。",
+  failed: "这次回应没完成。请查看 Work 后再点名。",
+  recovered: "上次讨论中断，已保留公开发言。请继续会议，再点名需要补充的成员。",
+} as const;
+
 export interface MeetingSummary {
   id: string;
   title: string;

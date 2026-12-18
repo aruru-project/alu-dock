@@ -14,6 +14,7 @@ import { DOCK_VERSION } from "../version.js";
 import { MAX_CATALOG_INSTANCES } from "../core/catalog.js";
 import { isNativeAbsoluteLocalPath, isPortableAbsoluteLocalPath, isPortableLocalRootPath } from "../core/local-path.js";
 import { StaleRuntimeGenerationError, type InstanceSnapshot } from "../core/managed-instance.js";
+import { MEETING_NOTICE } from "../core/meeting.js";
 import { MAX_DOCK_TOOL_NAME_CHARS, MAX_DOCK_TOOL_TARGET_CHARS, type DockToolsHostPort, type DockToolsRequest, type DockToolsResult, type LocalDockToolsHostPort, type MainParentRequest, type WorkDelivery, type WorkDeliveryReceipt, type WorkMessage } from "../core/dock-tools.js";
 import { parseDockToolsRequest, parseDockToolsResult, parseWorkDelivery, parseWorkMessage } from "../core/dock-tools-codec.js";
 import { childAliasRoute, UnconfirmedParentDelivery, type MainIdentity, type MainWorkAddresses, type WorkAddress, type WorkParent } from "./work-messages.js";
@@ -552,7 +553,9 @@ export class MainMachineController implements RemoteInstanceDirectory {
 
   async deliverWork(input: WorkDelivery, onLink?: (lost: AbortSignal) => void): Promise<WorkDeliveryReceipt> {
     const result = await this.workAction(input.instanceId, (binding, requestId, connection) => {
-      if (!supportsWorkMessage(connection.socket, input.message)) throw new Error(UPDATE_FOR_MESSAGES);
+      if (!supportsWorkMessage(connection.socket, input.message)) {
+        throw new Error(input.message.meeting ? MEETING_NOTICE.update : UPDATE_FOR_MESSAGES);
+      }
       onLink?.(connection.lost.signal);
       const delivery = { ...input, instanceId: binding.route.nativeInstanceId };
       const { from } = input.message;

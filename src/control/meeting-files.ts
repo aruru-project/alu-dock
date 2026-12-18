@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import { createReadStream } from "node:fs";
 import type { AttachmentDto } from "../core/instance-attachments.js";
 import type { InstanceSnapshot } from "../core/instance-dto.js";
+import { MEETING_NOTICE } from "../core/meeting.js";
 import type { MeetingEntry } from "../core/meeting.js";
 import { AttachmentUnavailableError, type AttachmentService } from "./attachment-service.js";
 import { DockClient } from "./dock-client.js";
@@ -35,7 +36,11 @@ export class MeetingFiles {
         signal?.throwIfAborted();
         if (this.closed) throw new AttachmentUnavailableError();
         const key = JSON.stringify([work.hostId, work.ownerHostEpoch, file.fileId]);
-        files.push(this.receipts.get(key) ?? await this.transfer(key, file, work.id, signal));
+        try {
+          files.push(this.receipts.get(key) ?? await this.transfer(key, file, work.id, signal));
+        } catch {
+          throw new Error(MEETING_NOTICE.attachments);
+        }
       }
       entry.attachments = files;
     }

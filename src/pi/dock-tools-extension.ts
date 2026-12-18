@@ -28,7 +28,7 @@ import {
   WORK_WAKE_TYPE,
   type ModelFacts,
 } from "../worker/dock-tools-client.js";
-import type { MeetingTurn } from "../core/meeting.js";
+import { MEETING_NOTICE, type MeetingTurn } from "../core/meeting.js";
 import { MeetingParticipation } from "../worker/dock-meeting.js";
 import { ChildMessages } from "../worker/child-messages.js";
 import { dockToolOutput, toolDescription, topLevelDockTools, type DockToolDefinition, type DockToolOutput } from "../worker/dock-tool-definitions.js";
@@ -290,15 +290,15 @@ export class DockToolsBridge {
    * Pi takes the run synchronously, then receives the attributed entries after any compaction. */
   invite(session: AgentSession, from: WorkMessage["from"], turn: MeetingTurn): void {
     if (!session.isIdle || this.deliveryFenceDepth || this.turnRequested || this.inbox.length || session.agent.hasQueuedMessages()) {
-      throw new Error("这个 Work 正忙，请等它空闲后再点名。");
+      throw new Error(MEETING_NOTICE.busy);
     }
     if (this.role || !this.enabledValue || !session.getCallableToolNames().includes("dock_meeting")) {
-      throw new Error("这个 Work 没有可用的会议工具。请开启 Dock tools 和 dock_meeting 后再点名。");
+      throw new Error(MEETING_NOTICE.tools);
     }
     // Pi can have a placeholder model on a fresh, unconfigured installation.
     const current = session.model;
     if (!current || !this.context?.modelRegistry.getAvailable().some(model => model.provider === current.provider && model.id === current.id)) {
-      throw new Error("这个 Work 没有可用的模型。请选好模型后再点名。");
+      throw new Error(MEETING_NOTICE.model);
     }
     const run = { mail: meetingMessages(from, turn) };
     this.meeting.begin(turn, session.sessionManager);

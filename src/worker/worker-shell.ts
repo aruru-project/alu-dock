@@ -4,6 +4,7 @@ import { randomUUID } from "node:crypto";
 import { controlRequestDescriptor } from "../control/protocol.js";
 import { parsePiWorkerInit, type PiWorkerInitOptions } from "../pi/pi-worker-launch.js";
 import { WorkerUiLifecycleCancelledError } from "../pi/worker-extension-ui.js";
+import { MEETING_NOTICE } from "../core/meeting.js";
 import { keepsConversationInbox } from "../core/agent-worker.js";
 import type {
   AgentCommandPreflightResult, AgentEvent, AgentInvokeContext, AgentRequest, AgentWorkerControl, AgentWorkerState,
@@ -246,7 +247,7 @@ export async function runAgentWorker(create: (init: PiWorkerInitOptions, host: W
         // Ordinary mail can cross a reload. An invitation belongs to exactly one Work session.
         if (envelope.control.type === "work_message" && envelope.control.message.type === "message"
           && envelope.control.message.meeting && envelope.control.message.meeting.runtimeGeneration !== generation) {
-          throw new Error("这个 Work 已切换会话或重新加载。请核对后再点名。");
+          throw new Error(MEETING_NOTICE.session);
         }
         result = await agent!.control(envelope.control);
       } else {

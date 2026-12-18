@@ -12,6 +12,7 @@ import {
   reservesSessionFile,
   validateInstanceKey,
 } from "../core/catalog.js";
+import { MEETING_NOTICE } from "../core/meeting.js";
 import { AgentModelNotFoundError, AgentStartupTimeoutError, AgentUnavailableBeforeEffectError } from "../core/agent-worker.js";
 import { ResourceContentError } from "../core/resource-content.js";
 import type { ObservationDeliverySink, ObservedInstanceStatus } from "../core/instance-observation.js";
@@ -1049,9 +1050,8 @@ export class DockRegistry implements LocalDockToolsHostPort {
       const target = this.instances.get(instanceId);
       if (!target || this.interruptingForMain.has(instanceId)) throw new Error("That Work is not running. Check dock_list before sending another message.");
       if (message.task && target.creationOperationId !== operationId) throw new Error("That Work was created by another request. Use dock_list to check the target.");
-      if (message.meeting && (!target.dockToolsEnabled() || target.runtimeGeneration !== message.meeting.runtimeGeneration)) {
-        throw new Error("This Work changed its session or disabled Dock tools. Invite it again when ready.");
-      }
+      if (message.meeting && !target.dockToolsEnabled()) throw new Error(MEETING_NOTICE.disabled);
+      if (message.meeting && target.runtimeGeneration !== message.meeting.runtimeGeneration) throw new Error(MEETING_NOTICE.session);
       if (message.from.relation === "peer") return this.workMessages.toPeer(target, message);
       if (message.from.relation !== "parent" || !message.task) throw new Error("Only the Work that created this child can assign its task. Check dock_list.");
       return this.workMessages.toChild(message.from, message.text, target, { task: true, mainIdentity });

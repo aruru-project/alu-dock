@@ -1,6 +1,7 @@
 import { constants } from "node:fs";
 import { open } from "node:fs/promises";
 import type { DatabaseSync } from "node:sqlite";
+import { MEETING_NOTICE } from "../core/meeting.js";
 import type { MeetingEntry, MeetingList, MeetingPage, MeetingPhase, MeetingRoom, MeetingSummary } from "../core/meeting.js";
 import { hardenWindowsPrivatePath, noFollowFlag } from "../platform/private-state.js";
 import {
@@ -49,7 +50,7 @@ export function checkRoster(room: MeetingRoom): void {
     throw new ProtocolValidationError("meeting_too_large", "席位资料太长，无法随讨论一起发送。请精简身份说明后再邀请。");
   }
 }
-export const LONGEST_SEAT_NOTICE = "上次讨论中断，已保留公开发言。请继续会议，再点名需要补充的成员。";
+const LONGEST_SEAT_NOTICE = Object.values(MEETING_NOTICE).reduce((a, b) => encoded(a) >= encoded(b) ? a : b);
 
 export function checkEntry(entry: NewEntry): void {
   if (encoded({ ...entry, sequence: Number.MAX_SAFE_INTEGER }) > PAGE_BYTES) {

@@ -31,6 +31,7 @@ import { ASSISTANT_CLIENT_IDENTITY } from "../core/assistant-identity.js";
 import { MAX_TEXT_CHARS } from "../core/instance-dto.js";
 import { MAX_MESSAGE } from "../control/protocol.js";
 import { compareCommandDtos, compareToolDtos, type CommandDto, type DiagnosticDto, type ResourceDto } from "../core/config-projection.js";
+import { MEETING_NOTICE } from "../core/meeting.js";
 import type { WorkMessage } from "../core/dock-tools.js";
 import type { ObservationNotification } from "../core/instance-observation.js";
 import { projectJsonObject } from "../core/json-value.js";
@@ -600,10 +601,10 @@ class AssistantAgent implements WorkerAgent {
     }
     if (message.type === "message" && message.meeting) {
       if (this.reloading || this.engine.isStreaming || this.manualCompacting || this.disposed || this.queue.length) {
-        throw new Error("助手正忙，请等她空闲后再点名。");
+        throw new Error(MEETING_NOTICE.busy);
       }
-      if (!this.model || !this.availableModel(this.model)) throw new Error("助手没有可用的模型。请选好模型后再点名。");
-      if (!this.host.dockToolsEnabled()) throw new Error("助手的 Dock tools 已关闭。请用 /dock-tools on 开启后再点名。");
+      if (!this.model || !this.availableModel(this.model)) throw new Error(MEETING_NOTICE.model);
+      if (!this.host.dockToolsEnabled()) throw new Error(MEETING_NOTICE.disabled);
       const messages = meetingMessages(message.from, message.meeting)
         .map(entry => customMessage(entry.customType, entry.content, entry.display, entry.details));
       const meeting = this.meeting;

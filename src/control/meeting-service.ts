@@ -3,6 +3,7 @@ import { randomUUID } from "node:crypto";
 import type { DockToolsRequest, DockToolsResult, WorkDelivery } from "../core/dock-tools.js";
 import type { AttachmentDto } from "../core/instance-attachments.js";
 import type { InstanceSnapshot } from "../core/instance-dto.js";
+import { MEETING_NOTICE } from "../core/meeting.js";
 import type { MeetingAction, MeetingPage, MeetingToolResult, MeetingTurn } from "../core/meeting.js";
 import type { AttachmentService } from "./attachment-service.js";
 import { MeetingFiles } from "./meeting-files.js";
@@ -221,8 +222,9 @@ export class MeetingService {
           if (book.first === "sealed" && job.phase !== "independent") continue;
           const selected: Selected = { ticket: job.id, meetingId, cancel: new AbortController() };
           this.selected.set(job.instanceId, selected);
-          void this.dispatch(db, job, selected).catch(() => {
-            this.offlineSelection(db, job.instanceId, selected, "没能送达本次邀请。请检查 Work 和 Dock 工具是否可用，再点名。");
+          void this.dispatch(db, job, selected).catch((error: unknown) => {
+            const notice = error instanceof Error ? Object.values(MEETING_NOTICE).find(text => text === error.message) : undefined;
+            this.offlineSelection(db, job.instanceId, selected, notice ?? MEETING_NOTICE.offline);
           });
         }
       }
@@ -249,7 +251,7 @@ export class MeetingService {
   unavailable(who: string): void {
     const selected = this.selected.get(who);
     if (selected) void this.store().then(db => {
-      this.offlineSelection(db, who, selected, "这位成员暂时无法回应。请检查 Work 状态和 Dock 工具后再点名。");
+      this.offlineSelection(db, who, selected, MEETING_NOTICE.offline);
     }).catch(() => {});
   }
 
@@ -261,6 +263,7 @@ export class MeetingService {
     const before = this.instances.snapshot(who);
     const valid = (work?: InstanceSnapshot): work is InstanceSnapshot => !!work && work.lifecycle === "active"
       && work.parentId === undefined && work.execution !== "unavailable" && !!memberOf(initial, work);
+    if (before && !memberOf(initial, before)) throw new Error(MEETING_NOTICE.session);
     if (!valid(before)) throw offline();
     const generation = before.runtimeGeneration;
     const unsubscribe = this.instances.subscribeSnapshot(who, current => {
@@ -303,8 +306,7 @@ export class MeetingService {
       active.through = room.latestSequence;
     });
     selected.sending = this.instances.deliverWork(this.delivery(book, who, { meeting: turn }), lost => {
-      lost.addEventListener("abort", () => this.offlineSelection(db, who, selected,
-        "这位成员的连接已断开。请等它重新连接后再点名。"), { once: true, signal });
+      lost.addEventListener("abort", () => this.offlineSelection(db, who, selected, MEETING_NOTICE.lost), { once: true, signal });
     });
     await selected.sending;
   }

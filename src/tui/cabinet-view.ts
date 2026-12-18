@@ -24,7 +24,9 @@ export function summary(room: MeetingSummary): string {
 }
 
 function identity(room: MeetingRoom, name: string, id: string): string {
-  return room.seats.some(seat => seat.name === name && seat.instanceId !== id) ? `${name} · ${id.slice(-8)}` : name;
+  if (!room.seats.some(seat => seat.name === name && seat.instanceId !== id)) return name;
+  const index = room.seats.findIndex(seat => seat.instanceId === id);
+  return index < 0 ? `${name} · former member` : `${name} · seat ${index + 1}`;
 }
 
 export function seatLabel(seat: MeetingSeat, room: MeetingRoom): string {

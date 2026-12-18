@@ -2,7 +2,8 @@ import { randomUUID } from "node:crypto";
 import type { AttachmentDto } from "../core/instance-attachments.js";
 import type { InstanceSnapshot } from "../core/instance-dto.js";
 import type { MeetingAction, MeetingContribution, MeetingPhase, MeetingRoom, MeetingSeat, MeetingToolCall } from "../core/meeting.js";
-import { checkRoster, LONGEST_SEAT_NOTICE, type Invitation, type MeetingRecord, type MeetingStore, type NewEntry } from "./meeting-store.js";
+import { MEETING_NOTICE } from "../core/meeting.js";
+import { checkRoster, type Invitation, type MeetingRecord, type MeetingStore, type NewEntry } from "./meeting-store.js";
 import { ProtocolValidationError } from "./protocol.js";
 
 export function newMeeting(action: Extract<MeetingAction, { kind: "create" }>): MeetingRecord {
@@ -103,7 +104,7 @@ export class MeetingRounds {
           book.members = book.members.filter(item => item.instanceId !== seat.instanceId);
         } else {
           seat.status = "idle";
-          seat.note = "本次回应已中止。需要时可以再点名。";
+          seat.note = MEETING_NOTICE.aborted;
         }
         break;
       }
@@ -184,8 +185,7 @@ export class MeetingRounds {
   report(job: Invitation, call: Report): void {
     const seat = seatIn(this.room, job.instanceId);
     if (call.action === "settled") {
-      this.fail(job, call.reason === "ended" ? "没有提交公开发言。可查看 Work 或重新点名。"
-        : call.reason === "aborted" ? "回应已中止。需要时可以再点名。" : "这次回应没完成。请查看 Work 后再点名。");
+      this.fail(job, MEETING_NOTICE[call.reason]);
       return;
     }
     const { book } = this;
@@ -243,7 +243,7 @@ export class MeetingRounds {
   }
 
   recover(): void {
-    for (const job of this.book.invitations) this.fail(job, LONGEST_SEAT_NOTICE);
+    for (const job of this.book.invitations) this.fail(job, MEETING_NOTICE.recovered);
     this.room.state = "paused";
     this.refresh(false);
   }
