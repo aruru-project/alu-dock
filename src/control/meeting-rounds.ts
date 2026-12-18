@@ -54,7 +54,7 @@ export class MeetingRounds {
         const { instanceId, sessionId, name, role, automatic } = action;
         room.seats.push({ instanceId, sessionId, name, ...(role === undefined ? {} : { role }), automatic, status: "idle" });
         checkRoster(room);
-        book.members.push({ instanceId, creation: invited.creationOperationId, session: invited.executor.piSessionId, seen: 0 });
+        book.members.push({ instanceId, creation: invited.creationOperationId, session: invited.executor.piSessionId, joinedAfter: room.round, seen: 0 });
         break;
       }
       case "automatic": {
@@ -140,6 +140,14 @@ export class MeetingRounds {
     if (this.book.first === "new") {
       this.book.first = "sealed";
       this.schedule("independent", members, trigger);
+    } else if (this.book.first === "sealed" && trigger) {
+      // A queued opening will already contain this post. Only members whose
+      // invitation was sent earlier need another opportunity for the update.
+      this.schedule("discussion", members.filter(id => {
+        const opening = this.book.invitations.find(job => job.instanceId === id && job.phase === "independent" && job.generation === undefined);
+        if (opening) opening.trigger = trigger;
+        return !opening;
+      }), trigger);
     } else {
       this.schedule("discussion", members, trigger);
     }
@@ -248,9 +256,25 @@ export class MeetingRounds {
     this.refresh(false);
   }
 
+  /** Public history keeps the original author. Approval and participation
+   * belong only to the seat that was present when the turn was issued. */
+  private reveal(phase: "independent" | "review"): NewEntry[] {
+    const opinions = this.store.reveal(this.room, phase);
+    for (const entry of opinions) {
+      if (entry.verdict && entry.version === this.room.planVersion && this.byCurrentSeat(entry)) {
+        seatIn(this.room, entry.author!.instanceId).verdict = entry.verdict;
+      }
+    }
+    return opinions;
+  }
+
+  private byCurrentSeat(entry: NewEntry): boolean {
+    return this.book.members.some(member => member.instanceId === entry.author?.instanceId && entry.round > member.joinedAfter);
+  }
+
   private finishReview(): void {
     if (!this.book.reviewing) return;
-    this.store.reveal(this.room, "review");
+    this.reveal("review");
     delete this.book.reviewing;
   }
 
@@ -261,16 +285,25 @@ export class MeetingRounds {
   refresh(continueDiscussion = true): void {
     const { book, room } = this;
     if (book.first === "sealed" && !book.invitations.some(job => job.phase === "independent" && !job.released)) {
-      const opinions = this.store.reveal(room, "independent");
-      book.first = opinions.length || room.planVersion ? "published" : "new";
-      if (continueDiscussion && room.state !== "closed" && room.mode === "auto" && !room.planVersion) {
-        const interested = this.automatic().filter(id => opinions.some(entry => entry.author?.instanceId === id)
+      const opinions = this.reveal("independent");
+      book.first = opinions.some(entry => entry.kind !== "pass") || room.planVersion ? "published" : "new";
+      if (book.first === "new") {
+        // A follow-up can be waiting while everybody ends without posting.
+        // It is still the first opportunity to submit independent opinions.
+        for (const job of book.invitations) {
+          if (job.phase !== "discussion" || job.generation !== undefined) continue;
+          job.phase = "independent";
+          book.first = "sealed";
+        }
+      } else if (continueDiscussion && room.state !== "closed" && room.mode === "auto" && !room.planVersion) {
+        const participants = new Set(opinions.filter(entry => this.byCurrentSeat(entry)).map(entry => entry.author!.instanceId));
+        const interested = this.automatic().filter(id => participants.has(id)
           && opinions.some(entry => entry.kind !== "pass" && entry.author?.instanceId !== id));
         this.schedule("discussion", interested);
       }
     }
     if (!book.invitations.some(job => job.phase === "review" && !job.released)) this.finishReview();
-    const next = book.invitations.find(job => !job.released);
+    const next = book.invitations.find(job => !job.released && (book.first !== "sealed" || job.phase === "independent"));
     if (next) room.phase = next.phase;
     else delete room.phase;
     if (room.state !== "closed" && room.state !== "paused") {

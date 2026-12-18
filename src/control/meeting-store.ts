@@ -26,7 +26,7 @@ export interface Invitation {
 /** The private part of a meeting never goes into a public result or a transcript entry. */
 export interface MeetingRecord {
   room: MeetingRoom;
-  members: Array<{ instanceId: string; creation: string; session: string; seen: number }>;
+  members: Array<{ instanceId: string; creation: string; session: string; joinedAfter: number; seen: number }>;
   invitations: Invitation[];
   first: "new" | "sealed" | "published";
   reviewing?: true;
@@ -182,13 +182,7 @@ export class MeetingStore {
   reveal(room: MeetingRoom, phase: "independent" | "review"): NewEntry[] {
     const entries = this.db.prepare("SELECT entry FROM meeting_sealed WHERE meeting=? AND phase=? ORDER BY rowid").all(room.id, phase)
       .map(row => decode<NewEntry>(row.entry));
-    for (const entry of entries) {
-      this.publish(room, entry);
-      if (entry.verdict && entry.version === room.planVersion) {
-        const member = room.seats.find(seat => seat.instanceId === entry.author?.instanceId);
-        if (member) member.verdict = entry.verdict;
-      }
-    }
+    for (const entry of entries) this.publish(room, entry);
     this.db.prepare("DELETE FROM meeting_sealed WHERE meeting=? AND phase=?").run(room.id, phase);
     return entries;
   }
@@ -199,17 +193,20 @@ export class MeetingStore {
     return decode<MeetingEntry>(row.entry);
   }
 
-  read(room: MeetingRoom, after = 0): MeetingPage {
+  read(room: MeetingRoom, after = 0, independent = false): MeetingPage {
     const entries: MeetingEntry[] = [];
-    let bytes = 0;
+    let bytes = 0, more = false;
     for (const row of this.db.prepare("SELECT entry FROM meeting_entries WHERE meeting=? AND sequence>? ORDER BY sequence").iterate(room.id, after)) {
       const entry = decode<MeetingEntry>(row.entry);
+      // An earlier, explicit drafting request can complete after an opening
+      // begins. Its draft is available to the owner, not to independent readers.
+      if (independent && entry.author) continue;
       bytes += encoded(entry);
-      if ((entries.length && bytes > PAGE_BYTES) || entries.length === MAX_COLLECTION) break;
+      if ((entries.length && bytes > PAGE_BYTES) || entries.length === MAX_COLLECTION) { more = true; break; }
       entries.push(entry);
       bytes++;
     }
-    return { room, entries, more: (entries.at(-1)?.sequence ?? after) < room.latestSequence };
+    return { room, entries, more };
   }
 
   /** The agenda, decision under review and newest unread contributions take
@@ -219,7 +216,7 @@ export class MeetingStore {
     const entries = new Map<number, MeetingEntry>();
     let bytes = 0, more = false;
     const add = (entry: MeetingEntry) => {
-      if (entries.has(entry.sequence)) return true;
+      if (entries.has(entry.sequence) || (book.first === "sealed" && entry.author)) return true;
       const size = encoded(entry);
       if (bytes + size > PAGE_BYTES || entries.size === MAX_COLLECTION) { more = true; return false; }
       entries.set(entry.sequence, entry);

@@ -47,6 +47,7 @@ export class MeetingService {
   private readonly operations = new OperationLedger();
   private readonly live = new Map<string, MeetingRecord>();
   private readonly selected = new Map<string, Selected>();
+  private readonly finishing = new Map<string, { peers: Set<string>; blind: boolean; cancel: AbortController }>();
   private scheduled = false;
   private readonly files: MeetingFiles;
 
@@ -86,6 +87,8 @@ export class MeetingService {
     this.stopped = true;
     for (const selected of this.selected.values()) selected.cancel.abort();
     this.selected.clear();
+    for (const guard of this.finishing.values()) guard.cancel.abort();
+    this.finishing.clear();
     this.live.clear();
     this.files.close();
     const db = await this.opening?.catch(() => undefined);
@@ -117,12 +120,13 @@ export class MeetingService {
    * its response switch with private mail. Independent judgments stay
    * independent even for an assistant who can normally see tool arguments. */
   checkPeer(source: string, target: string, reading: boolean): void {
+    if (source === target) return;
     const selection = this.selected.get(source);
-    if (!selection?.sending || source === target) return;
-    const book = this.live.get(selection.meetingId);
-    if (!book?.members.some(member => member.instanceId === target)) return;
+    const book = selection?.sending ? this.live.get(selection.meetingId) : undefined;
+    const guard = this.finishing.get(source);
+    if (!book?.members.some(member => member.instanceId === target) && !guard?.peers.has(target)) return;
     if (!reading) throw new Error("参会时请在内阁公开提问，不要私下联系或控制其他席位。");
-    if (book.first === "sealed" || book.reviewing) {
+    if (book?.first === "sealed" || book?.reviewing || guard?.blind) {
       throw new Error("请先独立判断。发言公开后，可在内阁查看其他成员的意见。");
     }
   }
@@ -151,13 +155,14 @@ export class MeetingService {
       // The owner can preview one specific session. A fellow participant
       // only gets the roster and the public discussion.
       for (const seat of book.room.seats) delete seat.sessionId;
-      const result = db.read(book.room, call.after);
+      const result = db.read(book.room, call.after, book.first === "sealed");
       if (this.remote(source)) await this.files.provide(result.entries, source);
       return { action: "read", result };
     }
 
     const selected = this.selected.get(source.id);
     if (!selected || selected.ticket !== call.ticket || selected.meetingId !== call.meetingId) return { action: call.action, accepted: false };
+    const prior = this.live.get(call.meetingId)!;
     this.edit(db, call.meetingId, chair => {
       const job = chair.book.invitations.find(item => item.id === call.ticket && item.instanceId === source.id);
       if (!job || !memberOf(chair.book, source) || job.generation !== source.runtimeGeneration) {
@@ -165,7 +170,24 @@ export class MeetingService {
       }
       chair.report(job, call);
     }, call.ticket);
+    if (call.action === "submit") this.finishBatch(source, prior);
     return { action: call.action, accepted: true };
+  }
+
+  /** The contribution is committed, not necessarily the last instruction in
+   * the outer tool (e.g. codemode). Keep protecting the same peers until
+   * the Work actually settles; this never holds up the room or the reply. */
+  private finishBatch(source: InstanceSnapshot, book: MeetingRecord): void {
+    const id = source.id;
+    const guard = {
+      peers: new Set(book.members.map(member => member.instanceId)),
+      blind: book.first === "sealed" || !!book.reviewing,
+      cancel: new AbortController(),
+    };
+    this.finishing.get(id)?.cancel.abort();
+    this.finishing.set(id, guard);
+    const done = () => { if (this.finishing.get(id) === guard) this.finishing.delete(id); };
+    void this.available(source, guard.cancel.signal).then(done, done);
   }
 
   /** A transaction decides what may happen; only after commit can a Work be woken or interrupted. */
@@ -184,7 +206,7 @@ export class MeetingService {
     for (const [who, selected] of this.selected) {
       if (selected.meetingId !== id) continue;
       const next = book.invitations.find(job => job.id === selected.ticket);
-      if (next && (book.room.state !== "paused" || next.generation !== undefined)) continue;
+      if (next && (next.generation !== undefined || this.canDispatch(book, next))) continue;
       this.selected.delete(who);
       selected.cancel.abort();
       if (selected.sending && selected.ticket !== finished) this.withdraw(book, who, selected);
@@ -209,6 +231,10 @@ export class MeetingService {
     };
   }
 
+  private canDispatch(book: MeetingRecord, job: Invitation): boolean {
+    return book.room.state !== "paused" && (book.first !== "sealed" || job.phase === "independent");
+  }
+
   private schedule(db: MeetingStore): void {
     if (this.scheduled || this.stopped || !this.live.size) return;
     this.scheduled = true;
@@ -216,10 +242,8 @@ export class MeetingService {
       this.scheduled = false;
       if (this.stopped) return;
       for (const [meetingId, book] of this.live) {
-        if (book.room.state === "paused") continue;
         for (const job of book.invitations) {
-          if (job.generation !== undefined || this.selected.has(job.instanceId)) continue;
-          if (book.first === "sealed" && job.phase !== "independent") continue;
+          if (job.generation !== undefined || this.selected.has(job.instanceId) || !this.canDispatch(book, job)) continue;
           const selected: Selected = { ticket: job.id, meetingId, cancel: new AbortController() };
           this.selected.set(job.instanceId, selected);
           void this.dispatch(db, job, selected).catch((error: unknown) => {
@@ -249,6 +273,8 @@ export class MeetingService {
   /** The owner of a source switched off Dock tools, or that Work went away.
    * It can no longer return a tool result and must not block its peers. */
   unavailable(who: string): void {
+    this.finishing.get(who)?.cancel.abort();
+    this.finishing.delete(who);
     const selected = this.selected.get(who);
     if (selected) void this.store().then(db => {
       this.offlineSelection(db, who, selected, MEETING_NOTICE.offline);
