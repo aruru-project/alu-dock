@@ -331,12 +331,13 @@ try {
   // both drafts, and an update to a seat need not add anything to the transcript.
   {
     const at = '2026-11-21T15:20:00Z'
-    const seats = [{ name: '设计', instanceId: 'work', status: 'thinking', automatic: true },
-      { name: '评审', instanceId: 'other', status: 'submitted', automatic: true }]
+    const seats = [{ name: '设计', instanceId: 'work', sessionId: 'old', status: 'thinking', automatic: true },
+      { name: '评审', instanceId: 'other', sessionId: 'other-session', status: 'submitted', automatic: true }]
     const room = { id: 'review', title: '展览设计', mode: 'auto', state: 'active', round: 2, revision: 4, latestSequence: 2, memberCount: 2, planVersion: 1, seats, updatedAt: at }
     const changed = { ...room, revision: 5, seats: [seats[0], { ...seats[1], automatic: false }] }
-    let current = room
-    meetingNative = (command, { after, action }) => {
+    let current = room, submit
+    meetingNative = (command, { after, action, operationId }) => {
+      if (command === 'meeting_act' && submit) return submit(action, operationId)
       if (command === 'meeting_list') return { meetings: [room] }
       if (command === 'meeting_read') {
         if (!after) return { room, entries: [{ sequence: 1, round: 1, kind: 'post', text: '考虑下雨', at }], more: true }
@@ -348,7 +349,7 @@ try {
     }
     const labelled = label => find(container, item => item.props['aria-label'] === label)
     const click = async label => {
-      const target = find(container, item => item.type === 'button' && (item.props['aria-label'] === label || text(item).includes(label)))
+      const target = find(labelled('内阁') ?? container, item => item.type === 'button' && (item.props['aria-label'] === label || text(item).includes(label)))
       assert.ok(!!target, 'button: ' + label)
       target.props.onClick()
       await settle()
@@ -367,8 +368,53 @@ try {
     app.workDrawerOpen = true; await settle()
     await click('内阁')
     assert.equal(labelled('会议发言').value, '我想再看看')
+    // A lost receipt followed by an offline retry must not duplicate the post.
+    const deliveries = new Set()
+    const post = async () => {
+      find(labelled('内阁'), item => item.type === 'form' && String(item.props.class).includes('composer')).props.onSubmit({ preventDefault() {} })
+      await settle()
+    }
+    submit = (_, id) => { deliveries.add(id); throw { outcomeUnknown: true } }
+    await post()
+    submit = () => { throw { code: 'connection_failed' } }
+    await post()
+    submit = (_, id) => { deliveries.add(id); return current }
+    await post()
+    assert.equal(deliveries.size, 1, 'one public post after reconnecting')
+    assert.equal(labelled('会议发言').value, '')
+
+    // A successful reply owns one whole edit, not the fields still equal to their old values.
+    let finish
+    submit = () => new Promise(resolve => { finish = () => resolve(current) })
+    const edit = (label, value) => labelled(label).props['onUpdate:modelValue'](value)
+    await click('引用第 1 条发言')
+    edit('点名回应', 'work'); edit('会议发言', '请看')
+    await post()
+    edit('点名回应', 'other')
+    finish(); await settle()
+    assert.equal(labelled('会议发言').value, '请看', 'retargeting also keeps the text')
+    assert.ok(!!labelled('取消引用'), 'the quote stays attached')
+    await post()
+    edit('会议发言', '稍后再说'); edit('会议发言', '请看')
+    finish(); await settle()
+    let outgoing
+    submit = action => { outgoing = action; return current }
+    await post()
+    assert.deepEqual([outgoing?.targetId, outgoing?.replyTo, outgoing?.text], ['other', 1, '请看'], 'undoing an edit still makes this a fresh draft')
+    // A different client can switch this Work's session between selection and invitation.
+    const invitee = { ...otherWork, id: 'joining', displayName: '场地顾问' }
+    extraListed = [invitee]
+    await click('邀请'); await click('场地顾问')
+    app.applyWorkSnapshot(atHost({ ...invitee, executor: { ...invitee.executor, piSessionId: 'replacement' } }))
+    await settle()
+    const invitation = find(container, item => item.props.id === 'meeting-seat')
+    assert.ok(!!invitation, 'invitation is still being edited')
+    invitation.props.onSubmit({ preventDefault() {} })
+    await settle()
+    assert.deepEqual([outgoing.kind, outgoing.instanceId, outgoing.sessionId], ['invite', 'joining', 'other-session'], 'the invitation names the session originally selected')
+    extraListed = []; await app.refreshWorksQuietly(); await settle()
     await click('离开内阁')
-    console.log('PASS: 内阁按成员开关回应、复制后续页方案，切回原 Work 再进会议保留两边草稿')
+    console.log('PASS: 内阁按席位独立开关、复制完整方案、断连重试只投一次，保留新草稿与邀请时选中的会话')
   }
   // #306: sending targets a Work, not a ready conversation or unrelated control.
   for (const state of ['pending', 'unknown']) {

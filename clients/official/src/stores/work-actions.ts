@@ -341,7 +341,7 @@ export const useWorkActionsStore = defineStore('work-actions', () => {
   const newWorkCompact = ref(true)
   let machineLoadEpoch = 0
 
-  watch(() => Boolean(app.payload && !app.needsPairing && !selected.value), (showList) => {
+  watch(() => Boolean(app.payload && !app.needsPairing && !selected.value && !page.meetingOpen), (showList) => {
     if (showList) app.workDrawerOpen = true
   })
   watch(() => app.workDrawerOpen, (open, wasOpen) => {

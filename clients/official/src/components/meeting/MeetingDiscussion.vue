@@ -10,20 +10,19 @@ import MeetingComposer from './MeetingComposer.vue'
 
 const props = defineProps<{ room: MeetingRoom }>()
 const meetings = useMeetingsStore()
-const { draft, pane, entries, closed, names } = storeToRefs(meetings)
+const { draft, pane, entries, closed, automaticNames } = storeToRefs(meetings)
 const scroller = ref<HTMLElement>()
 const following = ref(true)
 const byNumber = computed(() => new Map(entries.value.map(entry => [entry.sequence, entry])))
 const actionLabels = { post: '', ask: '提问', reply: '回复', pass: '无补充', speak: '', review: '审议', propose: '提交方案' }
-const automatic = computed(() => props.room.seats.filter(seat => seat.automatic).length)
 const mode = computed(() => props.room.mode)
 const hint = computed(() => {
   if (closed.value) return '会议已结束，仍可查看讨论和复制方案。'
   if (props.room.state === 'paused') return '已暂停后续回应。已开始的发言可以完成。'
+  if (!automaticNames.value.length) return '全体发言和审议只请自动回应的成员。当前无人开启，可单独点名。'
   if (props.room.state === 'active' && props.room.phase === 'independent') return '成员各自思考，首轮发言将一起公开。'
-  if (mode.value === 'manual') return '发言只记录，点名或请全体时才回应。'
-  if (!automatic.value) return '暂无自动回应的成员，可在成员面板开启。'
-  return `${automatic.value} 人自动回应 · 可随时插话`
+  const group = automaticNames.value.join('、')
+  return mode.value === 'manual' ? '发言只记录。全体发言邀请：' + group : '自动回应：' + group
 })
 function quote(entry: MeetingEntry) {
   draft.value.replyTo = entry.sequence
@@ -71,15 +70,15 @@ watch([entries, pane], async () => { if (following.value) await nextTick(jump) }
         <div v-if="entry.round && entries[i - 1]?.round !== entry.round" class="round">第 {{ entry.round }} 轮</div>
         <div class="speech" :class="{ owner: !entry.author }">
           <div class="meeting-row">
-            <strong>{{ entry.author?.name || '你' }}</strong>
+            <strong>{{ meetings.memberName(entry.author) }}</strong>
             <span v-if="actionLabels[entry.kind]" class="meeting-hint">{{ actionLabels[entry.kind] }}</span>
-            <span v-if="entry.targetId" class="meeting-tag">@{{ names.get(entry.targetId) || '已离席成员' }}</span>
+            <span v-if="entry.targetId" class="meeting-tag">@{{ meetings.targetName(entry.targetId, entry.targetName) }}</span>
             <button v-if="entry.version" class="version" @click="meetings.openPlan(entry.version)">第 {{ entry.version }} 版</button>
             <span v-if="entry.verdict" class="meeting-tag" :class="entry.verdict">{{ verdictLabels[entry.verdict] }}</span>
             <span class="meeting-hint timestamp" :title="meetingTime(entry.at, true)">{{ meetingTime(entry.at) }}</span>
             <button v-if="!closed" class="meeting-action quiet" :aria-label="`引用第 ${entry.sequence} 条发言`" title="引用" @click="quote(entry)"><Quote :size="13" /></button>
           </div>
-          <button v-if="entry.replyTo" class="reference meeting-subtle" @click="scrollTo(entry.replyTo)">{{ byNumber.get(entry.replyTo)?.author?.name || '你' }}：{{ byNumber.get(entry.replyTo)?.text || '无补充' }}</button>
+          <button v-if="entry.replyTo" class="reference meeting-subtle" @click="scrollTo(entry.replyTo)">{{ meetings.memberName(byNumber.get(entry.replyTo)?.author) }}：{{ byNumber.get(entry.replyTo)?.text || '无补充' }}</button>
           <details v-if="entry.kind === 'propose'"><summary>查看方案全文</summary><MarkdownContent class="msg-text" :source="entry.text" /></details>
           <MarkdownContent v-else-if="entry.author && entry.text" class="msg-text" :source="entry.text" />
           <p v-else-if="entry.text" class="plain">{{ entry.text }}</p>
@@ -109,7 +108,7 @@ article { max-width: 820px; margin: 0 auto 10px; }
 .reference { display: block; width: 100%; text-align: left; border-left: 2px solid var(--alu-accent); background: var(--alu-bg-raised); color: var(--alu-text-dim); margin-bottom: 6px; padding: 4px 8px; font-size: 13px; }
 summary, .version { color: var(--alu-accent); font-size: 13px; cursor: pointer; }
 .newest { align-self: center; position: relative; margin-top: -40px; background: var(--alu-tag-bg); }
-.hint { padding: 6px 16px; text-align: center; }
+.hint { padding: 6px 16px; text-align: center; max-height: 20%; overflow: auto; }
 @media (max-width: 1023px) {
   h2 { display: none; }
   .meeting-panel-head { justify-content: center; }
@@ -119,6 +118,6 @@ summary, .version { color: var(--alu-accent); font-size: 13px; cursor: pointer; 
 }
 @media (max-height: 440px) {
   .meeting-panel-head { min-height: 38px; padding-block: 1px; }
-  .hint { display: none; }
+  .hint { padding-block: 1px; }
 }
 </style>

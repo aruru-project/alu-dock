@@ -7,36 +7,59 @@ import { userErrorMessage } from '../../lib/userError'
 import { useAppStore } from '../../stores/app'
 import { useMeetingsStore } from '../../stores/meetings'
 
-const props = defineProps<{ seat: MeetingSeat }>()
+const props = defineProps<{ seat: MeetingSeat; sessionId: string }>()
 const app = useAppStore()
 const meetings = useMeetingsStore()
 const labels = { user: '你', assistant: '回答', agent: 'Agent', tool: '工具' }
 const container = ref<HTMLElement>()
-const visible = ref(false)
+const inView = ref(false)
+const foreground = ref(document.visibilityState !== 'hidden')
+const visible = computed(() => inView.value && foreground.value)
+const sessionChanged = ref(false)
 const items = shallowRef<MeetingActivityItem[]>([])
 const error = ref('')
 const loading = ref(false)
 const latest = computed(() => meetings.entries.filter(entry => entry.author?.instanceId === props.seat.instanceId).at(-1)?.sequence)
 let observer: IntersectionObserver | undefined
+let timer: number | undefined
+let again = false
+let disposed = false
+function visibility() { foreground.value = document.visibilityState !== 'hidden' }
 onMounted(() => {
-  observer = new IntersectionObserver(([entry]) => { visible.value = entry.isIntersecting })
+  document.addEventListener('visibilitychange', visibility)
+  observer = new IntersectionObserver(([entry]) => { inView.value = entry.isIntersecting })
   observer.observe(container.value!)
 })
-onUnmounted(() => observer?.disconnect())
-let serial = 0
+onUnmounted(() => {
+  disposed = true
+  window.clearTimeout(timer)
+  observer?.disconnect()
+  document.removeEventListener('visibilitychange', visibility)
+})
+
+// A long turn may have many private steps but no new public speech. Only
+// expanded, on-screen seats refresh; coalesce activity during a slow request.
 async function read() {
+  window.clearTimeout(timer)
   const context = app.connectionContext
-  if (!context || !visible.value) return
-  const current = ++serial
+  if (disposed || !context || !visible.value) return
+  if (loading.value) { again = true; return }
   loading.value = true
   try {
-    const response = await meetingActivity(context, props.seat.instanceId)
-    if (current !== serial || !app.contextMatches(context)) return
-    items.value = response.items
+    const response = await meetingActivity(context, props.seat.instanceId, props.sessionId)
+    if (disposed || !app.contextMatches(context)) return
+    sessionChanged.value = !!response.sessionChanged
+    items.value = sessionChanged.value ? [] : response.items
     error.value = ''
   } catch (cause) {
-    if (current === serial && app.contextMatches(context)) error.value = userErrorMessage(cause, '动态没有更新，可以重试或进入 Work 查看。')
-  } finally { if (current === serial) loading.value = false }
+    if (!disposed && app.contextMatches(context)) error.value = userErrorMessage(cause, '动态没有更新，可以重试或进入 Work 查看。')
+  } finally {
+    loading.value = false
+    if (!disposed && visible.value) {
+      if (again) { again = false; void read() }
+      else if (!sessionChanged.value) timer = window.setTimeout(read, 5000)
+    }
+  }
 }
 watch([visible, latest, () => props.seat.status, () => app.connectionContext?.selectionGeneration], read)
 </script>
@@ -45,6 +68,7 @@ watch([visible, latest, () => props.seat.status, () => app.connectionContext?.se
   <section ref="container" class="activity">
     <header>最近动态 · 不进入讨论<button class="meeting-action" aria-label="刷新动态" :disabled="loading" @click="read"><RefreshCw :size="14" :class="{ spinning: loading }" /></button></header>
     <p v-if="error" class="meeting-error">{{ error }}</p>
+    <p v-else-if="sessionChanged">Work 已切换会话。这里不显示新会话的动态，可进入当前 Work 查看。</p>
     <p v-else-if="!items.length">{{ loading ? '正在读取…' : '暂无动态' }}</p>
     <div v-if="items.length" class="items">
       <p v-for="(item, index) in items" :key="index"><strong>{{ labels[item.kind] }}</strong> {{ item.text }}</p>

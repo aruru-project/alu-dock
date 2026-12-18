@@ -38,17 +38,6 @@ function startEdit() {
   draft.value.editing ??= { text: plan.value?.text ?? '', baseVersion: props.room.planVersion }
   showEditor.value = true
 }
-async function publish() {
-  const current = draft.value
-  if (!current.editing) return
-  const { text, baseVersion } = current.editing
-  if (!await meetings.act({ kind: 'propose', text, baseVersion })) return
-  if (current.editing?.text === text) {
-    current.editing = undefined
-    showEditor.value = false
-    if (current === draft.value) selectedVersion.value = undefined
-  }
-}
 async function discard() {
   const current = draft.value
   if (!current.editing?.text || await surfaces.askConfirm('放弃这份草稿？', '已经发布的版本不受影响。')) current.editing = undefined
@@ -96,13 +85,13 @@ async function deliver(exportFile: boolean) {
         <button class="meeting-action quiet" @click="showEditor = false">暂存</button>
         <button class="meeting-action danger" @click="discard">放弃</button>
         <button v-if="!closed && editing.baseVersion !== room.planVersion" class="button secondary" @click="editing.baseVersion = room.planVersion">基于第 {{ room.planVersion }} 版继续</button>
-        <button v-else-if="!closed" class="button primary" :disabled="meetings.busy('propose') || !editing.text.trim()" @click="publish">提交第 {{ editing.baseVersion + 1 }} 版</button>
+        <button v-else-if="!closed" class="button primary" :disabled="meetings.busy('propose') || !editing.text.trim()" @click="meetings.publish">提交第 {{ editing.baseVersion + 1 }} 版</button>
       </div>
     </div>
     <div v-else ref="scroll" class="meeting-scroll body">
       <button v-if="editing" class="meeting-action" @click="showEditor = true">继续编辑草稿</button>
       <template v-if="plan">
-        <p class="meeting-note">{{ plan.author?.name || '你' }} · 起草 <span v-if="room.confirmedVersion === version" class="meeting-tag agree">已确认</span></p>
+        <p class="meeting-note">{{ meetings.memberName(plan.author) }} · 起草 <span v-if="room.confirmedVersion === version" class="meeting-tag agree">已确认</span></p>
         <div class="meeting-row">
           <button class="meeting-action" :disabled="saving" @click="deliver(false)"><Copy :size="14" />复制全文</button>
           <button class="meeting-action" :disabled="saving" @click="deliver(true)"><Download :size="14" />导出 .md</button>
@@ -114,7 +103,7 @@ async function deliver(exportFile: boolean) {
         <h3>第 {{ version }} 版的审议意见</h3>
         <p v-if="!reviews.length" class="meeting-note">还没有人对这一版表态。</p>
         <article v-for="entry in reviews" :key="entry.sequence">
-          <div class="meeting-row"><strong>{{ entry.author?.name }}</strong><span v-if="entry.verdict" class="meeting-tag" :class="entry.verdict">{{ verdictLabels[entry.verdict] }}</span></div>
+          <div class="meeting-row"><strong>{{ meetings.memberName(entry.author) }}</strong><span v-if="entry.verdict" class="meeting-tag" :class="entry.verdict">{{ verdictLabels[entry.verdict] }}</span></div>
           <MarkdownContent v-if="entry.text" class="msg-text" :source="entry.text" />
         </article>
       </template>
@@ -128,12 +117,12 @@ async function deliver(exportFile: boolean) {
         <div v-if="room.memberCount" class="meeting-row">
           <select v-model="author" aria-label="选择起草人">
             <option value="">选择起草人</option>
-            <option v-for="seat in room.seats" :key="seat.instanceId" :value="seat.instanceId">{{ seat.name }}</option>
+            <option v-for="seat in room.seats" :key="seat.instanceId" :value="seat.instanceId">{{ meetings.memberName(seat) }}</option>
           </select>
           <button class="button secondary" :disabled="!room.seats.some(seat => seat.instanceId === author) || meetings.busy('draft', author)" @click="meetings.act({ kind: 'draft', instanceId: author })">请起草</button>
         </div>
         <button v-if="!editing" class="meeting-action" @click="startEdit"><PenLine :size="14" />{{ plan ? '修订这版' : '自己写方案' }}</button>
-        <p v-if="room.mode === 'auto'" class="meeting-hint">自动讨论中，新方案提交后会请开启自动回应的成员审议。</p>
+        <p v-if="room.mode === 'auto' && meetings.automaticNames.length" class="meeting-hint">提交新方案后，会自动请开启自动回应的成员审议。</p>
       </div>
     </div>
     <footer v-if="plan && !closed && !(editing && showEditor)" class="meeting-row">
@@ -142,7 +131,8 @@ async function deliver(exportFile: boolean) {
         <button class="meeting-action" @click="meetings.openPlan()">回到最新版</button>
       </template>
       <template v-else>
-        <button class="meeting-action" :disabled="meetings.busy('review')" @click="meetings.act({ kind: 'review', version })">请审议</button>
+        <p class="meeting-note participants">{{ meetings.automaticNames.length ? '将邀请审议：' + meetings.automaticNames.join('、') : '无人自动回应。请先在成员面板开启，再请审议。' }}</p>
+        <button class="meeting-action" :disabled="meetings.busy('review') || !meetings.automaticNames.length" @click="meetings.act({ kind: 'review', version })">请审议</button>
         <button class="button primary" :disabled="meetings.busy('confirm')" @click="confirm">确认第 {{ version }} 版并结束</button>
       </template>
     </footer>
@@ -159,6 +149,7 @@ article .meeting-row { margin-bottom: 6px; }
 .author { margin-top: 16px; padding: 16px 0; border-top: 1px solid var(--alu-border); }
 .author select { flex: 1; }
 .author .meeting-row { margin-bottom: 8px; }
+.participants { flex-basis: 100%; max-height: 4.65em; overflow: auto; }
 footer { padding: 10px 12px; justify-content: space-between; border-top: 1px solid var(--alu-border); }
 .editing { display: flex; flex-direction: column; gap: 12px; padding: 14px; }
 textarea { width: 100%; height: 35vh; font-family: monospace; }

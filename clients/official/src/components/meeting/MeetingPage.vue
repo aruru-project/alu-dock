@@ -50,11 +50,12 @@ async function end() {
         </button>
         <button class="meeting-action quiet" :disabled="meetings.busy('end')" @click="end">结束</button>
       </template>
-      <button class="meeting-action quiet" aria-label="刷新内阁" :disabled="reading" @click="meetings.reload()"><RefreshCw :size="16" :class="{ spinning: reading }" /></button>
+      <button class="meeting-action quiet" aria-label="刷新内阁" :disabled="reading" @click="meetings.reload()"><RefreshCw :size="16" :class="{ spinning: reading || meetings.refreshingWorks }" /></button>
       <button class="meeting-action quiet" aria-label="离开内阁" title="回到工作，会议继续" @click="surfaces.meetingOpen = false"><X :size="20" /></button>
     </header>
     <div v-if="processing" role="status" class="progress">正在提交…</div>
     <div v-if="readError" class="feedback" role="alert">{{ readError }}<button class="meeting-action" @click="meetings.reload()">重试</button></div>
+    <div v-if="meetings.workError && !readError && selectedId" class="feedback" role="alert">{{ meetings.workError }}<button class="meeting-action" @click="meetings.refreshWorks">重试</button></div>
     <div v-if="actionError" class="feedback" role="alert">{{ actionError }}<button class="meeting-action" @click="meetings.dismissError">知道了</button></div>
     <MeetingList v-if="!selectedId" />
     <template v-else-if="room">

@@ -14,6 +14,7 @@ const surfaces = useSurfacesStore()
 const actions = useWorkActionsStore()
 const expanded = ref(false)
 const id = props.seat.instanceId
+const name = computed(() => meetings.memberName(props.seat))
 const work = computed(() => meetings.works.find(work => work.id === id))
 const statusLabels = { idle: '空闲', queued: '排队中', thinking: '思考中', submitted: '已提交', failed: '未完成', unavailable: '暂不可用' }
 const running = computed(() => ['thinking', 'queued'].includes(props.seat.status))
@@ -23,23 +24,23 @@ function visit() {
 }
 async function remove() {
   const room = meetings.selectedId
-  if (await surfaces.askConfirm(`移出「${props.seat.name}」？`, '已有发言和原 Work 都会保留。') && room === meetings.selectedId) {
+  if (await surfaces.askConfirm(`移出「${name.value}」？`, '已有发言和原 Work 都会保留。') && room === meetings.selectedId) {
     void meetings.act({ kind: 'remove', instanceId: id })
   }
 }
 </script>
 
 <template>
-  <article :aria-label="seat.name">
+  <article :aria-label="name">
     <header>
-      <strong>{{ seat.name }}</strong>
+      <strong>{{ name }}</strong>
       <span class="status" :class="seat.status"><i v-if="running" />{{ statusLabels[seat.status] }}</span>
     </header>
     <p v-if="seat.role" class="role">{{ seat.role }}</p>
     <p v-if="work" class="meeting-hint model"><template v-if="work.executor.model">{{ work.executor.model.provider }}/<wbr>{{ work.executor.model.id }}</template><template v-else>{{ work.displayName }}</template> {{ work.executor.thinkingLevel }}</p>
     <p v-if="seat.note" class="meeting-note">{{ seat.note }}</p>
     <div v-if="!meetings.closed" class="controls">
-      <button class="automatic" role="switch" :aria-checked="seat.automatic" :aria-label="`${seat.name}自动回应`" :disabled="meetings.busy('automatic', id)" @click="meetings.act({ kind: 'automatic', instanceId: id, automatic: !seat.automatic })">
+      <button class="automatic" role="switch" :aria-checked="seat.automatic" :aria-label="`${name}自动回应`" :disabled="meetings.busy('automatic', id)" @click="meetings.act({ kind: 'automatic', instanceId: id, automatic: !seat.automatic })">
         <span class="alu-toggle-track" :class="{ 'is-on': seat.automatic }"><i /></span>自动回应
       </button>
       <button v-if="running" class="meeting-action danger" :disabled="meetings.busy('interrupt', id)" @click="meetings.act({ kind: 'interrupt', instanceId: id })"><CircleStop :size="14" />中止</button>
@@ -53,10 +54,12 @@ async function remove() {
       <p v-if="work" class="meeting-note">{{ work.displayName }} · {{ actions.workMachineTag(work) }} {{ work.cwd }}</p>
       <p v-else class="meeting-note">工作列表里找不到这个 Work。可刷新内阁重试。</p>
       <div class="controls">
-        <button v-if="work" class="meeting-action" @click="visit">进入 Work<ExternalLink :size="14" /></button>
+        <button v-if="work" class="meeting-action" @click="visit">进入当前 Work<ExternalLink :size="14" /></button>
         <button v-if="!meetings.closed" class="meeting-action danger" :disabled="meetings.busy('remove', id)" @click="remove">移出会议</button>
       </div>
-      <MeetingActivity :seat="seat" />
+      <p v-if="!seat.sessionId" class="meeting-note">找不到入会时的会话。可进入当前 Work 查看。</p>
+      <p v-else-if="work && work.executor.piSessionId !== seat.sessionId" class="meeting-note">Work 已切换会话。这里不显示新会话的动态，可进入当前 Work 查看。</p>
+      <MeetingActivity v-else :key="seat.sessionId" :seat="seat" :session-id="seat.sessionId" />
     </template>
   </article>
 </template>

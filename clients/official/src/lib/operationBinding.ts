@@ -53,21 +53,23 @@ export function replyLost(cause: unknown): boolean {
  * operation with its first result without doing it again, so repeating one after the subject
  * moved on would report a state it is no longer in.
  */
-export function onceAfterLostReply() {
+export function onceAfterLostReply(options?: { keepLostThroughRetryFailure?: boolean }) {
   /** The latest request sent about each subject, until it is answered. */
   const latest = new Map<string, { request: string; operationId: string; replyLost: boolean }>()
   async function once<T>(subject: unknown[], request: unknown, send: (operationId: string) => Promise<T>): Promise<T> {
     const key = JSON.stringify(subject)
     const asked = JSON.stringify(request)
     const before = latest.get(key)
-    const mine = { request: asked, operationId: before?.replyLost && before.request === asked ? before.operationId : crypto.randomUUID(), replyLost: false }
+    const retry = before?.replyLost && before.request === asked
+    const mine = { request: asked, operationId: retry ? before.operationId : crypto.randomUUID(), replyLost: false }
     latest.set(key, mine)
     try {
       const result = await send(mine.operationId)
       if (latest.get(key) === mine) latest.delete(key)
       return result
     } catch (cause) {
-      if (replyLost(cause)) mine.replyLost = true
+      // A failed reconnect cannot settle the outcome of the original message.
+      if (replyLost(cause) || (options?.keepLostThroughRetryFailure && retry)) mine.replyLost = true
       else if (latest.get(key) === mine) latest.delete(key)
       throw cause
     }

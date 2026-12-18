@@ -118,8 +118,8 @@ export function meetingExport(context: ConnectionContext, name: string, text: st
 }
 
 export interface MeetingActivityItem { kind: 'user' | 'assistant' | 'agent' | 'tool'; text: string }
-export function meetingActivity(context: ConnectionContext, instanceId: string) {
-  return native<{ items: MeetingActivityItem[] }>('meeting_activity', { ...context, instanceId })
+export function meetingActivity(context: ConnectionContext, instanceId: string, sessionId: string) {
+  return native<{ items: MeetingActivityItem[]; sessionChanged?: true }>('meeting_activity', { ...context, instanceId, sessionId })
 }
 
 export async function getSystemDeviceName(): Promise<string | null> {

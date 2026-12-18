@@ -6,14 +6,11 @@ import { meetingStatus, meetingTime, modeLabels, modeHelp } from '../../lib/meet
 
 const meetings = useMeetingsStore()
 const { list, creating, creation, reading, readError, unavailable } = storeToRefs(meetings)
-function create() {
-  if (creation.value.title.trim()) void meetings.act({ kind: 'create', title: creation.value.title.trim(), mode: creation.value.mode })
-}
 </script>
 
 <template>
   <div class="meeting-scroll">
-    <form v-if="creating" class="setup" @submit.prevent="create">
+    <form v-if="creating" class="setup" @submit.prevent="meetings.create">
       <label for="topic">会议名称</label>
       <input id="topic" v-model="creation.title" type="text" placeholder="例如：夏季展览的场地选择" />
       <div>讨论方式 <span class="meeting-hint">开会后可以更改</span></div>

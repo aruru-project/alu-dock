@@ -4,16 +4,16 @@ import type { MeetingAction, MeetingEntry, MeetingMode, MeetingRoom, MeetingSumm
 import { meetingAct, meetingList, meetingPickAttachments, meetingRead } from '../lib/bridge'
 import { onceAfterLostReply } from '../lib/operationBinding'
 import { errorCode, userErrorMessage } from '../lib/userError'
-import type { AttachmentDto, Work } from '../lib/types'
+import type { AttachmentDto, ConnectionContext, Work } from '../lib/types'
 import { useAppStore } from './app'
 import { useSurfacesStore } from './surfaces'
 
 type RoomCommand<T> = T extends { meetingId: string } ? Omit<T, 'meetingId'> : never
-type Command = RoomCommand<MeetingAction>
+type Command = RoomCommand<MeetingAction> | Extract<MeetingAction, { kind: 'create' }>
 export type MeetingPane = 'seats' | 'discussion' | 'plan'
 
 function invitation() {
-  return { instanceId: '', name: '', role: '', automatic: true }
+  return { instanceId: '', sessionId: '', name: '', role: '', automatic: true }
 }
 function roomDraft() {
   return reactive({
@@ -39,6 +39,9 @@ export const useMeetingsStore = defineStore('meetings', () => {
   const inviting = ref(false)
   const creating = ref(false)
   const readError = ref('')
+  const workError = ref('')
+  const workRead = shallowRef<ConnectionContext>()
+  const refreshingWorks = computed(() => !!workRead.value && app.contextMatches(workRead.value))
   const unavailable = ref(false)
   const reading = ref(false)
   const pending = reactive(new Map<string, string>())
@@ -61,18 +64,46 @@ export const useMeetingsStore = defineStore('meetings', () => {
   const closed = computed(() => room.value?.state === 'closed')
   const works = computed(() => app.works.filter(work => !work.parentId))
   const seats = computed(() => room.value?.seats ?? [])
-  const names = computed(() => {
-    const result = new Map<string, string>()
-    for (const entry of entries.value) if (entry.author) result.set(entry.author.instanceId, entry.author.name)
-    for (const seat of seats.value) result.set(seat.instanceId, seat.name)
-    return result
+  // Numbers stay with Works even when another seat is removed. Only expose them
+  // for duplicate names, including people seen only in the earlier discussion.
+  const numbers = new Map<string, number>()
+  const identities = computed(() => {
+    const names = new Map<string, string>()
+    const first = new Map<string, string>()
+    const repeated = new Set<string>()
+    function record(id: string, name: string) {
+      names.set(id, name)
+      if (first.has(name) && first.get(name) !== id) repeated.add(name)
+      else first.set(name, id)
+    }
+    for (const entry of entries.value) {
+      if (entry.author) record(entry.author.instanceId, entry.author.name)
+      if (entry.targetId && entry.targetName) record(entry.targetId, entry.targetName)
+    }
+    for (const seat of seats.value) record(seat.instanceId, seat.name)
+    return { names, repeated }
   })
+  function memberName(person?: MeetingEntry['author']) {
+    if (!person) return '你'
+    const { name, instanceId } = person
+    return identities.value.repeated.has(name) ? `${name} · ${numbers.get(instanceId)} 号席` : name
+  }
+  function targetName(instanceId: string, historical?: string) {
+    const name = historical ?? identities.value.names.get(instanceId)
+    return name ? memberName({ name, instanceId }) : '已离席成员'
+  }
+  const automaticNames = computed(() => seats.value.filter(seat => seat.automatic).map(memberName))
+  function rememberSeat(id: string) {
+    if (!numbers.has(id)) numbers.set(id, numbers.size + 1)
+  }
   const selectedVersion = ref<number>()
   function openPlan(version?: number) {
     selectedVersion.value = version
     pane.value = 'plan'
   }
   function openRoom(id: string, initial?: MeetingRoom) {
+    numbers.clear()
+    initial?.seats.forEach(seat => rememberSeat(seat.instanceId))
     entries.value = []
     room.value = initial
     selectedId.value = id
@@ -87,6 +118,7 @@ export const useMeetingsStore = defineStore('meetings', () => {
     list.value = []
     before.value = undefined
     surfaces.meetingOpen = false
+    workError.value = ''
     openRoom('')
   }, { flush: 'sync' })
 
@@ -94,17 +126,43 @@ export const useMeetingsStore = defineStore('meetings', () => {
     if (surfaces.meetingOpen && inviting.value) selectInvitee(work)
   }
   function selectInvitee(work: Work) {
-    draft.value.invitation.instanceId = work.id
-    draft.value.invitation.name = work.displayName
+    Object.assign(draft.value.invitation, { instanceId: work.id, sessionId: work.executor.piSessionId, name: work.displayName })
+  }
+  // Observe edits only while the request is in flight. Comparing the finished
+  // strings misses a change followed by undo, and clearing fields separately
+  // can leave a new message addressed to the wrong person.
+  async function submitEdit(input: Command, readDraft: () => unknown, accepted: (room: MeetingRoom) => void) {
+    let changed = false
+    const stop = watch(readDraft, () => { changed = true }, { deep: true, flush: 'sync', once: true })
+    try {
+      const result = await act(input)
+      if (result && !changed) accepted(result)
+    } finally { stop() }
+  }
+  async function create() {
+    const current = creation.value
+    const title = current.title.trim()
+    if (!title) return
+    await submitEdit({ kind: 'create', title, mode: current.mode }, () => current, result => {
+      current.title = ''
+      if (creating.value && creation.value === current) openRoom(result.id, result)
+    })
   }
   function invite() {
     const current = draft.value
-    const choice = current.invitation
-    const { instanceId, name, role, automatic } = choice
-    void act({ kind: 'invite', instanceId, name: name.trim(), role: role.trim() || undefined, automatic }).then(ok => {
-      if (!ok || choice.instanceId !== instanceId || name !== choice.name || role !== choice.role || automatic !== choice.automatic) return
-      current.invitation = invitation()
-      if (draft.value === current) inviting.value = false
+    const { instanceId, sessionId, name, role, automatic } = current.invitation
+    return submitEdit({ kind: 'invite', instanceId, sessionId, name: name.trim(), role: role.trim() || undefined, automatic },
+      () => current.invitation, () => {
+        current.invitation = invitation()
+        if (draft.value === current) inviting.value = false
+      })
+  }
+  function publish() {
+    const current = draft.value
+    if (!current.editing) return
+    return submitEdit({ kind: 'propose', ...current.editing }, () => current.editing, () => {
+      current.editing = undefined
+      if (current === draft.value) selectedVersion.value = undefined
     })
   }
   async function attach() {
@@ -127,15 +185,15 @@ export const useMeetingsStore = defineStore('meetings', () => {
     const { text, targetId, replyTo } = current
     const files = current.files.slice()
     if (!text.trim() && !files.length) return
-    if (!await act({ kind: 'post', text, targetId: targetId || undefined, replyTo, attachments: files.length ? files.map(file => file.fileId) : undefined })) return
-    if (text === current.text) current.text = ''
-    if (targetId === current.targetId) current.targetId = ''
-    if (replyTo === current.replyTo) current.replyTo = undefined
-    current.files = current.files.filter(file => !files.includes(file))
+    await submitEdit({ kind: 'post', text, targetId: targetId || undefined, replyTo, attachments: files.length ? files.map(file => file.fileId) : undefined },
+      () => [current.text, current.targetId, current.replyTo, current.files, current.picking],
+      () => Object.assign(current, { text: '', targetId: '', replyTo: undefined, files: [] }))
   }
 
   function accept(roomUpdate: MeetingRoom) {
-    if (roomUpdate.id === selectedId.value && (!room.value || roomUpdate.revision >= room.value.revision)) room.value = roomUpdate
+    if (roomUpdate.id !== selectedId.value || (room.value && roomUpdate.revision < room.value.revision)) return
+    roomUpdate.seats.forEach(seat => rememberSeat(seat.instanceId))
+    room.value = roomUpdate
   }
   // One reader per visible destination. A command arriving during a read requests
   // a tail read, never a second in-flight fetch with the same sequence.
@@ -164,6 +222,10 @@ export const useMeetingsStore = defineStore('meetings', () => {
             const page = await meetingRead(context, id, entries.value.at(-1)?.sequence)
             if (!active) return
             accept(page.room)
+            for (const entry of page.entries) {
+              if (entry.author) rememberSeat(entry.author.instanceId)
+              if (entry.targetId) rememberSeat(entry.targetId)
+            }
             if (page.entries.length) entries.value = entries.value.concat(page.entries)
             if (!page.more) break
           }
@@ -211,17 +273,30 @@ export const useMeetingsStore = defineStore('meetings', () => {
     })
   }, { flush: 'sync' })
 
+  // A cold offline launch has no catalog for refreshWorksQuietly to update.
+  // Restore that baseline independently of reading or using the meeting.
+  async function refreshWorks() {
+    const context = app.connectionContext
+    if (!context || refreshingWorks.value || (!app.payload && app.loading)) return
+    workRead.value = context
+    workError.value = ''
+    try {
+      const ok = await (app.payload ? app.refreshWorksQuietly() : app.loadActive())
+      if (!ok && app.contextMatches(context)) workError.value = '工作列表没有更新，请检查连接后重试。'
+    } finally { if (workRead.value === context) workRead.value = undefined }
+  }
   function reload(more = false) {
     refresh(more, true)
-    if (!more && selectedId.value) void app.refreshWorksQuietly()
+    if (!more && (selectedId.value || !app.payload)) void refreshWorks()
   }
   function pendingKey(kind: MeetingAction['kind'], instanceId?: string) {
     return JSON.stringify([destination.value, kind, instanceId])
   }
   function busy(kind: MeetingAction['kind'], instanceId?: string) { return pending.has(pendingKey(kind, instanceId)) }
   const processing = computed(() => [...pending.values()].includes(destination.value))
-  const once = onceAfterLostReply()
-  async function act(input: Command | Extract<MeetingAction, { kind: 'create' }>) {
+  const command = onceAfterLostReply()
+  const submission = onceAfterLostReply({ keepLostThroughRetryFailure: true })
+  async function act(input: Command) {
     const context = app.connectionContext
     if (!context) return false
     const action: MeetingAction = input.kind === 'create' ? input : { ...input, meetingId: selectedId.value }
@@ -233,26 +308,22 @@ export const useMeetingsStore = defineStore('meetings', () => {
     try {
       // Exact retries of a post use the same request until the draft changes. A
       // fresh call/resume after the room has moved on is a new instruction.
-      const request = input.kind === 'post' || input.kind === 'create' ? action : [action, room.value?.revision]
-      const result = await once([operation], request, id => meetingAct(context, action, id))
+      const send = (id: string) => meetingAct(context, action, id)
+      const result = input.kind === 'post' || input.kind === 'create'
+        ? await submission([operation], action, send)
+        : await command([operation], [action, room.value?.revision], send)
       if (app.contextMatches(context) && destination.value === key) {
-        if (action.kind === 'create') {
-          if (creation.value.title.trim() === action.title) creation.value.title = ''
-          if (creating.value) openRoom(result.id, result)
-          else refresh()
-        } else {
-          accept(result)
-          refresh()
-        }
+        if (action.kind !== 'create') accept(result)
+        refresh()
       }
-      return true
+      return result
     } catch (cause) {
       errors.set(key, userErrorMessage(cause, '这次操作未完成。请查看最新讨论和成员状态后重试。'))
       return false
     } finally { pending.delete(operation) }
   }
 
-  return { selectedId, room, list, before, entries, seats, works, names, creation, draft, closed, pane, creating, inviting,
+  return { selectedId, room, list, before, entries, seats, works, memberName, targetName, automaticNames, creation, draft, closed, pane, creating, inviting,
     selectedVersion, readError, reading, unavailable, actionError, processing, busy, act, reload, openRoom, openPlan,
-    dismissError, invite, selectInvitee, offerCreatedWork, attach, post }
+    dismissError, refreshWorks, workError, refreshingWorks, create, invite, selectInvitee, offerCreatedWork, attach, post, publish }
 })

@@ -78,7 +78,7 @@ onMounted(async () => {
   await observation.afterLoad()
   await operations.initialize()
   await host.initializePairDeviceName()
-  if (!app.needsPairing) app.workDrawerOpen = !app.selectedWork
+  if (!app.needsPairing && !surfaces.meetingOpen) app.workDrawerOpen = !app.selectedWork
 })
 // The page's stores stop their listeners and timers with the page; a later page starts from fresh state.
 onUnmounted(() => {
