@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { createReadStream } from "node:fs";
-import type { AttachmentDto } from "../core/instance-attachments.js";
+import { MAX_ATTACHMENT_LIST_ITEMS, type AttachmentDto } from "../core/instance-attachments.js";
 import type { InstanceSnapshot } from "../core/instance-dto.js";
 import { MEETING_NOTICE } from "../core/meeting.js";
 import type { MeetingEntry } from "../core/meeting.js";
@@ -82,7 +82,12 @@ export class MeetingFiles {
       throw new AttachmentUnavailableError();
     }
     const stored = await client.uploadAttachment({ ...file, open: () => createReadStream(source.path) }, randomUUID(), instanceId);
-    if (!this.closed) this.receipts.set(key, stored.attachment);
+    if (this.inflight.get(key)?.client === client) {
+      // Cache one attachment listing's worth of receipts, not every file
+      // ever discussed. Older entries can be recovered by uploading again.
+      if (this.receipts.size >= MAX_ATTACHMENT_LIST_ITEMS) this.receipts.delete(this.receipts.keys().next().value!);
+      this.receipts.set(key, stored.attachment);
+    }
     return stored.attachment;
   }
 }

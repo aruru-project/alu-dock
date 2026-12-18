@@ -23,6 +23,7 @@ interface MeetingArgs {
 /** Only the live Worker holds a speaking opportunity. Neither the saved conversation (including
  * copies of it) nor arguments supplied by a model can select or restore one. */
 export class MeetingParticipation {
+  private submitted?: Pick<MeetingTurn, "meetingId" | "ticket">;
   private active?: Pick<MeetingTurn, "meetingId" | "ticket" | "planVersion"> & { shared: boolean; failed: boolean; guidance: string };
 
   constructor(private readonly invoke: DockToolRuntime["invoke"], private readonly finish?: () => void) {}
@@ -42,7 +43,15 @@ export class MeetingParticipation {
 
   /** A reply now also belongs to another input. Neither a seat stop nor a submission may end it. */
   joined(): void { if (this.active) this.active.shared = true; }
-  answered(failed: boolean): void { if (this.active) this.active.failed = failed; }
+  answered(failed: boolean): void {
+    // An owner's input can continue the same run without an idle transition.
+    // Its next response no longer belongs to the submitting tool batch.
+    if (this.submitted) {
+      this.notifyEnded(this.submitted, "ended");
+      this.submitted = undefined;
+    }
+    if (this.active) this.active.failed = failed;
+  }
 
   /** Undefined for a stale stop; false revokes the invitation but leaves the shared reply running. */
   interrupt(ticket: string): boolean | undefined {
@@ -53,10 +62,14 @@ export class MeetingParticipation {
   }
 
   settled(aborted: boolean, failed = false): void {
+    this.submitted = undefined;
     if (!this.active) return;
-    const { ticket, meetingId, failed: modelFailed } = this.active;
+    const invitation = this.active;
     this.active = undefined;
-    const reason = aborted ? "aborted" : failed || modelFailed ? "failed" : "ended";
+    this.notifyEnded(invitation, aborted ? "aborted" : failed || invitation.failed ? "failed" : "ended");
+  }
+
+  private notifyEnded({ meetingId, ticket }: Pick<MeetingTurn, "meetingId" | "ticket">, reason: Extract<MeetingToolCall, { action: "settled" }>["reason"]): void {
     void this.invoke({ type: "meeting", operationId: randomUUID(), call: { action: "settled", meetingId, ticket, reason } })
       .catch(() => { /* Main also retires seats when tools are disabled or the Worker disconnects. */ });
   }
@@ -68,6 +81,7 @@ export class MeetingParticipation {
     if (result.type !== "meeting" || result.result.action !== call.action) throw new Error("没有收到会议回执。请查看会议记录。");
     if (call.action === "submit" && result.result.action === "submit" && result.result.accepted && this.active?.ticket === call.ticket) {
       const terminate = !this.active.shared;
+      this.submitted = { ticket: call.ticket, meetingId: call.meetingId };
       this.active = undefined;
       if (terminate) this.finish?.();
       return { result, terminate };

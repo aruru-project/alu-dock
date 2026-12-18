@@ -47,7 +47,7 @@ export class MeetingService {
   private readonly operations = new OperationLedger();
   private readonly live = new Map<string, MeetingRecord>();
   private readonly selected = new Map<string, Selected>();
-  private readonly finishing = new Map<string, { peers: Set<string>; blind: boolean; cancel: AbortController }>();
+  private readonly finishing = new Map<string, { ticket: string; peers: Set<string>; blind: boolean; cancel: AbortController }>();
   private scheduled = false;
   private readonly files: MeetingFiles;
 
@@ -134,6 +134,12 @@ export class MeetingService {
   /** Source is authenticated by the Worker connection and, for a SubHost, the Main directory. */
   async tool(sourceId: string, request: MeetingRequest): Promise<MeetingResult> {
     const { call } = request;
+    // A shared run may move straight to the owner's next task without
+    // going idle. The original Worker identifies the batch by its ticket.
+    if (call.action === "settled" && this.finishing.get(sourceId)?.ticket === call.ticket) {
+      this.endBatch(sourceId);
+      return { type: "meeting", result: { action: "settled", accepted: true } };
+    }
     if (call.action === "list" || call.action === "read") {
       return { type: "meeting", result: await this.fromWork(sourceId, request) };
     }
@@ -156,7 +162,11 @@ export class MeetingService {
       // only gets the roster and the public discussion.
       for (const seat of book.room.seats) delete seat.sessionId;
       const result = db.read(book.room, call.after, book.first === "sealed");
-      if (this.remote(source)) await this.files.provide(result.entries, source);
+      if (this.remote(source)) {
+        const selection = this.selected.get(sourceId);
+        const signal = selection?.meetingId === call.meetingId ? selection.cancel.signal : undefined;
+        await this.files.provide(result.entries, source, signal);
+      }
       return { action: "read", result };
     }
 
@@ -170,24 +180,29 @@ export class MeetingService {
       }
       chair.report(job, call);
     }, call.ticket);
-    if (call.action === "submit") this.finishBatch(source, prior);
+    if (call.action === "submit" && prior.members.length > 1) this.finishBatch(source, prior, call.ticket);
     return { action: call.action, accepted: true };
   }
 
   /** The contribution is committed, not necessarily the last instruction in
    * the outer tool (e.g. codemode). Keep protecting the same peers until
-   * the Work actually settles; this never holds up the room or the reply. */
-  private finishBatch(source: InstanceSnapshot, book: MeetingRecord): void {
+   * the next response or idle transition, without holding up the room. */
+  private finishBatch(source: InstanceSnapshot, book: MeetingRecord, ticket: string): void {
     const id = source.id;
     const guard = {
-      peers: new Set(book.members.map(member => member.instanceId)),
+      ticket, peers: new Set(book.members.map(member => member.instanceId)),
       blind: book.first === "sealed" || !!book.reviewing,
       cancel: new AbortController(),
     };
-    this.finishing.get(id)?.cancel.abort();
+    this.endBatch(id);
     this.finishing.set(id, guard);
     const done = () => { if (this.finishing.get(id) === guard) this.finishing.delete(id); };
     void this.available(source, guard.cancel.signal).then(done, done);
+  }
+
+  private endBatch(who: string): void {
+    this.finishing.get(who)?.cancel.abort();
+    this.finishing.delete(who);
   }
 
   /** A transaction decides what may happen; only after commit can a Work be woken or interrupted. */
@@ -273,8 +288,7 @@ export class MeetingService {
   /** The owner of a source switched off Dock tools, or that Work went away.
    * It can no longer return a tool result and must not block its peers. */
   unavailable(who: string): void {
-    this.finishing.get(who)?.cancel.abort();
-    this.finishing.delete(who);
+    this.endBatch(who);
     const selected = this.selected.get(who);
     if (selected) void this.store().then(db => {
       this.offlineSelection(db, who, selected, MEETING_NOTICE.offline);

@@ -168,3 +168,36 @@ test("内阁只邀选中的会话，Host 中断后保留已交的意见、等主
     await host.stop();
   }
 });
+
+// During Cabinet testing a nested tool submitted and then woke a silenced seat.
+// Holding the restriction until idle also blocked the owner's intervening private task.
+test("内阁同一次发言不能绕过关闭的自动回应，接着处理主人插话仍可私信", { timeout: 45_000 }, async context => {
+  const team = await startNativeTeam(context, ["mail", "peer"], {
+    prefix: "alu-seat-", mainDockTools: true, settings: { codemode: { mode: "only" } },
+  });
+  const client = await team.startHost();
+  const sender = await trustOnce(trust => client.create(team.cwd, "作者", "create-author", trust));
+  const peer = await trustOnce(trust => client.create(team.cwd, "评审", "create-reviewer", trust, undefined, { model: { provider: "peer", id: "fixture" } }));
+  await client.setActiveTools(sender.id, ["codemode", "dock_meeting", "dock_send"]);
+  const { id: meetingId } = await client.actMeeting({ kind: "create", title: "评审", mode: "auto" });
+  for (const work of [sender, peer]) {
+    await client.actMeeting({ kind: "invite", meetingId, instanceId: work.id,
+      sessionId: work.executor.piSessionId, name: work.displayName, automatic: work === sender });
+  }
+  await client.actMeeting({ kind: "post", meetingId, text: "场地开放到几点？" });
+  const { mail } = team.providers;
+  const first = await mail.request(0);
+  await client.prompt(sender.id, "另请私下转告评审：下午再来。", "steer");
+  const send = (message: string) => `return await tools.dock_send(${JSON.stringify({ target: peer.id, message })})`;
+  first.tools({ id: "opinion", name: "codemode", arguments: {
+    code: `await tools.dock_meeting({action:"speak",text:"九点闭馆"}); ${send("替我表态")}`,
+  } });
+  const personal = await mail.request(1);
+  assert.ok(sees(personal, "下午再来"));
+  assert.equal((await client.meeting(meetingId)).entries.at(-1)?.text, "九点闭馆");
+  personal.tools({ id: "ordinary", name: "codemode", arguments: { code: send("下午再来") } });
+  const received = await team.providers.peer.request(0);
+  assert.ok(sees(received, "下午再来") && !sees(received, "替我表态"));
+  received.text("收到");
+  (await mail.request(2)).text("已转告");
+});
