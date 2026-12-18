@@ -39,5 +39,6 @@ export function workMessageInfo(input: unknown): WorkMessageInfo | undefined {
   if (from.relation === "child"
     ? kind !== "progress" && kind !== "result" && kind !== "stopped"
     : kind !== "task" && kind !== "message") return undefined;
-  return { kind, from, ...(stillOwed ? { stillOwed } : {}), ...(preview ? { preview } : {}) };
+  const viaMeeting = info.viaMeeting === true && from.relation === "peer" && kind === "message";
+  return { kind, from, ...(viaMeeting ? { viaMeeting } : {}), ...(stillOwed ? { stillOwed } : {}), ...(preview ? { preview } : {}) };
 }

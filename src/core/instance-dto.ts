@@ -119,7 +119,7 @@ export interface RecordUsageDto {
   note?: string;
 }
 
-/** A final report to the parent, including one sent from inside another tool.
+/** A final report to the parent or Cabinet, including one sent from inside another tool.
  * Separate from whether that tool succeeded or failed. */
 export type WorkResultDelivery = "delivered" | "unconfirmed";
 
@@ -127,6 +127,8 @@ export type WorkResultDelivery = "delivered" | "unconfirmed";
 export interface WorkMessageInfo {
   kind: "task" | "message" | "progress" | "result" | "stopped";
   from: WorkMessageSender;
+  /** The first line is the meeting's attribution, not the generic Work mail header. */
+  viaMeeting?: true;
   /** A final report answered an earlier assignment; a newer one is still outstanding. */
   stillOwed?: true;
   /** A bounded display frame. The full record is available through conversation.content. */

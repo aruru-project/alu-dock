@@ -506,6 +506,7 @@ export function createLiveConversationProjector(
         if (event.eventType === 'tool.completed') {
           const receipt = data.workResult
           if (receipt === 'delivered' || (receipt === 'unconfirmed' && !batchDelivery)) batchDelivery = receipt
+          if (receipt === 'delivered') tool.item.delivered = true
           finishTool(tool.item, data.isError === true, receipt === 'unconfirmed')
         }
         renderToolDetail(tool)
@@ -951,10 +952,10 @@ function projectWorkMessage(id: string, parts: ConversationProcessItem[], messag
   let title = '来自另一个 Work 的消息'
   if (head) {
     const end = head.text.indexOf('\n')
-    if (!message) title = (end < 0 ? head.text : head.text.slice(0, end)).replace(/^\[(.*)\]$/u, '$1')
+    if (!message || message.viaMeeting) title = (end < 0 ? head.text : head.text.slice(0, end)).replace(/^\[(.*)\]$/u, '$1')
     head.text = end < 0 ? '' : head.text.slice(end + 1)
   }
-  if (message) {
+  if (message && !message.viaMeeting) {
     const source = { parent: '父 Work', child: '子 Work', peer: '其他 Work' }[message.from.relation] ?? 'Work'
     const kind = { task: '任务', message: '消息', progress: '进展', result: '最终结果', stopped: '异常停止' }[message.kind] ?? '消息'
     title = `来自${source}「${message.from.name}」 · ${kind}${message.stillOwed ? '，你后来发的消息它还没回' : ''}`
@@ -1001,7 +1002,9 @@ function appendBlock(block: ContentBlock, id: string, groupId: string, output: C
   } else if (block.type === 'tool_result') {
     const tool = ensureTool(tools, output, block.toolCallId, block.toolName, groupId, id)
     tool.item.name = block.toolName || tool.item.name
-    finishTool(tool.item, block.isError, deliveryOf(record) === 'unconfirmed')
+    const delivery = deliveryOf(record)
+    if (delivery === 'completed') tool.item.delivered = true
+    finishTool(tool.item, block.isError, delivery === 'unconfirmed')
     const publishedFile = publishedFileFrom(block.publishedFile)
     tool.outputText = block.toolName === 'show_image' ? safeShowImageOutput(block.isError, publishedFile) : block.text
     const nestedCalls = nestedCallsFrom(block.nestedCalls)

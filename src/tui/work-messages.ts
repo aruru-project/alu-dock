@@ -14,6 +14,7 @@ export function isChildWaitResult(entry: HistoryEntryDto): boolean {
 
 export function workMessageTitle(info?: WorkMessageInfo): string {
   if (!info) return "Work message";
+  if (info.viaMeeting) return "Cabinet";
   const source = `${kindLabel[info.kind]} from ${info.from.relation} Work “${info.from.name}”`;
   return info.stillOwed ? `${source} · newer message unanswered` : source;
 }

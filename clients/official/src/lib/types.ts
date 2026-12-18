@@ -342,6 +342,7 @@ export interface AttachmentDto {
 export interface WorkMessage {
   kind: 'task' | 'message' | 'progress' | 'result' | 'stopped'
   from: { relation: 'parent' | 'child' | 'peer'; id: string; name: string }
+  viaMeeting?: true
   stillOwed?: true
   preview?: true
 }
@@ -686,7 +687,7 @@ export interface NestedToolCalls {
 export type ConversationProcessItem = (
   | { id: string; kind: 'assistant'; groupId: string; text: string; time: string; groupTime?: string }
   | { id: string; kind: 'thinking'; groupId: string; title: string; text: string; open?: boolean; groupTime?: string }
-  | { id: string; kind: 'tool'; groupId: string; toolCallId?: string; name: string; summary: string; status: 'running' | 'done' | 'error' | 'unconfirmed'; detail?: string; preview?: ToolCallPreview; nestedCalls?: NestedToolCalls; detailArgs?: unknown; detailOutputText?: string; detailOmittedFields?: string[]; groupTime?: string }
+  | { id: string; kind: 'tool'; groupId: string; toolCallId?: string; name: string; summary: string; status: 'running' | 'done' | 'error' | 'unconfirmed'; delivered?: true; detail?: string; preview?: ToolCallPreview; nestedCalls?: NestedToolCalls; detailArgs?: unknown; detailOutputText?: string; detailOmittedFields?: string[]; groupTime?: string }
   | { id: string; kind: 'image'; groupId: string; imageKey: string; mimeType: string; fileId?: string; name?: string; sizeBytes?: number; source?: ConversationImageSource; historyEntryId?: string; groupTime?: string }
   | { id: string; kind: 'notice'; groupId?: string; tone: 'info' | 'warning' | 'error'; text: string; groupTime?: string }
   /** Recorded text shown as written, such as a system prompt section or a tool definition, under what it is. */

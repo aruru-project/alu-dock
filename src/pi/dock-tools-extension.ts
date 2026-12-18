@@ -431,6 +431,11 @@ export class DockToolsBridge {
     this.nestedDeliveries.delete(callId);
   }
 
+  noteDelivery(toolCallId: string | undefined, delivery: WorkResultDelivery): void {
+    const outer = toolCallId === undefined ? undefined : this.outerCalls.get(toolCallId);
+    if (outer && this.nestedDeliveries.get(outer) !== "delivered") this.nestedDeliveries.set(outer, delivery);
+  }
+
   /** A nested call's own result isn't stored. Record the delivery on its outer tool, so
    * reopening shows the real end of this assignment even if the script went on to fail. */
   nestedDelivery(callId: string, details: unknown) {
@@ -528,10 +533,7 @@ export class DockToolsBridge {
       && (result.done || (result.unconfirmed && request.done))) {
       this.owed?.finalReport(request.readThrough ?? Number.MAX_SAFE_INTEGER, result.done === true);
       this.endAfterReport = true;
-      const outer = toolCallId === undefined ? undefined : this.outerCalls.get(toolCallId);
-      if (outer && this.nestedDeliveries.get(outer) !== "delivered") {
-        this.nestedDeliveries.set(outer, result.done ? "delivered" : "unconfirmed");
-      }
+      this.noteDelivery(toolCallId, result.done ? "delivered" : "unconfirmed");
       this.port.wake?.();
     }
     return result;
@@ -613,13 +615,17 @@ export function dockToolsExtension(bridge: DockToolsBridge): ExtensionFactory {
     const tools = bridge.role === "lead" ? LEAD_DOCK_TOOLS : bridge.role === "helper" ? [] : TOP_LEVEL_DOCK_TOOLS;
     for (const tool of tools) pi.registerTool({
       name: tool.name, label: tool.label, description: tool.description, parameters: tool.parameters,
-      execute: async (toolCallId: string, params: unknown, signal: AbortSignal | undefined, _onUpdate: unknown, ctx: PiModelContext) => piToolResult(await tool.execute(params, {
-        invoke: (request) => bridge.invoke(request),
-        meeting: bridge.meeting,
-        thinkingLevel: () => pi.getThinkingLevel(),
-        modelFacts: () => modelFacts(ctx),
-        wait: (request, waitSignal) => bridge.wait(toolCallId, request, waitSignal),
-      }, signal)),
+      execute: async (toolCallId: string, params: unknown, signal: AbortSignal | undefined, _onUpdate: unknown, ctx: PiModelContext) => {
+        const output = await tool.execute(params, {
+          invoke: (request) => bridge.invoke(request),
+          meeting: bridge.meeting,
+          thinkingLevel: () => pi.getThinkingLevel(),
+          modelFacts: () => modelFacts(ctx),
+          wait: (request, waitSignal) => bridge.wait(toolCallId, request, waitSignal),
+        }, signal);
+        if (output.terminate) bridge.noteDelivery(toolCallId, "delivered");
+        return piToolResult(output);
+      },
     } as never);
   };
 }

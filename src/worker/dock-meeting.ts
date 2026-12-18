@@ -4,6 +4,7 @@ import type { SessionManager } from "@earendil-works/pi-coding-agent";
 import { MAX_CONTROL_REQUEST_ID_CHARS, MAX_INSTANCE_ID_CHARS, MAX_SESSION_INVENTORY_CURSOR_CHARS } from "../control/protocol.js";
 import { MAX_DOCK_TOOL_MESSAGE_CHARS } from "../core/dock-tools.js";
 import type { MeetingContribution, MeetingToolCall, MeetingTurn, MeetingVerdict } from "../core/meeting.js";
+import { workResultMarker } from "../core/work-message.js";
 import { meetingGuidance, renderDockToolsResult } from "./dock-tools-client.js";
 import type { DockToolDefinition, DockToolRuntime } from "./dock-tool-definitions.js";
 
@@ -124,6 +125,6 @@ export const meetingTool: DockToolDefinition<"dock_meeting"> = {
   },
   execute: async (args: MeetingArgs, runtime, signal) => {
     const { result, terminate } = await runtime.meeting.call(args, signal);
-    return { text: renderDockToolsResult(result), terminate };
+    return { text: renderDockToolsResult(result), terminate, ...(terminate ? { details: { [workResultMarker("delivered")]: true } } : {}) };
   },
 };

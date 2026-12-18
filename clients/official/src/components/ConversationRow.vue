@@ -35,6 +35,11 @@ const hasAssistant = (parts: ConversationProcessItem[]) => parts.some((part) => 
 /** The final reply's row stays while its text is still being read, or when the run
  * ended before any text; say so instead of leaving an empty bubble. */
 const finalReplyMissing = (parts: ConversationProcessItem[]) => !parts.some((part) => partVisibleWhenCollapsed(part, true))
+function finalNotice(parts: ConversationProcessItem[]) {
+  const sent = parts.find(part => part.kind === 'tool' && part.delivered)
+  if (sent?.kind === 'tool') return sent.name === 'dock_meeting' ? '本次发言已提交到内阁。' : '结果已送达。'
+  return '回复正文未显示；点上方摘要行可查看这一轮的过程。'
+}
 const detailsOpen = (event: Event) => (event.target as { open?: boolean } | null)?.open === true
 </script>
 
@@ -51,7 +56,7 @@ const detailsOpen = (event: Event) => (event.target as { open?: boolean } | null
       <article v-else-if="row.kind === 'assistant-group'" class="conversation-row alu-msg-assistant-row" :data-conversation-id="row.id" :aria-label="`Agent 回复 ${row.time}`">
         <img src="../assets/console_icon_small.png" alt="Agent" class="alu-msg-avatar" />
         <div class="alu-msg-assistant-content">
-          <div class="alu-msg-assistant-body"><ConversationProcessParts :parts="row.parts" :streaming-parts="streamingParts" :tool-open="toolOpen" :image-resource="imageResource" :collapsed="collapsed" :final-row="finalRow" @tool-toggle="(id, event) => emit('toolToggle', id, event)" @image-request="emit('imageRequest', $event)" @image-preview="emit('imagePreview', $event)" @image-failed="emit('imageFailed', $event)" /><div v-if="collapsed && finalRow && finalReplyMissing(row.parts)" class="msg-notice">回复正文未显示；点上方摘要行可查看这一轮的过程。</div></div>
+          <div class="alu-msg-assistant-body"><ConversationProcessParts :parts="row.parts" :streaming-parts="streamingParts" :tool-open="toolOpen" :image-resource="imageResource" :collapsed="collapsed" :final-row="finalRow" @tool-toggle="(id, event) => emit('toolToggle', id, event)" @image-request="emit('imageRequest', $event)" @image-preview="emit('imagePreview', $event)" @image-failed="emit('imageFailed', $event)" /><div v-if="collapsed && finalRow && finalReplyMissing(row.parts)" class="msg-notice">{{ finalNotice(row.parts) }}</div></div>
           <div v-if="hasAssistant(row.parts) || row.time" class="msg-assistant-timestamp"><button v-if="hasAssistant(row.parts)" type="button" class="message-text-action" aria-label="查看 Agent 回复原文" @click="emit('openText', 'Agent 回复', assistantMarkdownSource(row.parts), true)"><FileText :size="12" />原文</button><span>{{ row.time }}</span></div>
         </div>
       </article>
