@@ -33,7 +33,7 @@ export interface RemoteProtocolEndpoint {
 /** Persistent remote-location backend used only by the global InstanceManager profile. */
 export interface RemoteInstanceDirectory {
   resolveInstance(instanceId: string): Promise<RemoteProtocolEndpoint | undefined>;
-  deliverWork(input: WorkDelivery): Promise<WorkDeliveryReceipt>;
+  deliverWork(input: WorkDelivery, onLink?: (lost: AbortSignal) => void): Promise<WorkDeliveryReceipt>;
   watchOnOwner?: WatchOnOwner;
   resolveHost(hostId: string): Promise<RemoteProtocolEndpoint | undefined>;
   currentSnapshot(instanceId: string): InstanceSnapshot | undefined;
@@ -173,8 +173,8 @@ export class InstanceManager {
   }
 
   /** Private Host delivery. A client command can never enter this path, even with the same operation ID. */
-  deliverWork(input: WorkDelivery): Promise<WorkDeliveryReceipt> {
-    if (this.remote?.currentSnapshot(input.instanceId)) return this.remote.deliverWork(input);
+  deliverWork(input: WorkDelivery, onLink?: (lost: AbortSignal) => void): Promise<WorkDeliveryReceipt> {
+    if (this.remote?.currentSnapshot(input.instanceId)) return this.remote.deliverWork(input, onLink);
     return this.registry.deliverWork(input);
   }
 

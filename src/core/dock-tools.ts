@@ -92,7 +92,7 @@ export type WorkMessage =
 
 export type DockToolsRequest =
   | ObservationRequest
-  | { type: "meeting"; operationId: string; call: MeetingToolCall }
+  | { type: "meeting"; operationId: string; call: MeetingToolCall; sourceGeneration?: number; sourceSession?: string }
   | { type: "machines" }
   | { type: "models" }
   | { type: "persistent"; operationId: string; target?: string; enabled?: boolean }
@@ -211,6 +211,7 @@ export type WorkDeliveryReceipt = Extract<DockToolsResult, { to: "peer" | "child
 export interface DockToolsMutationPort {
   meeting?(sourceId: string, request: Extract<DockToolsRequest, { type: "meeting" }>): Promise<Extract<DockToolsResult, { type: "meeting" }>>;
   sourceOff?(sourceId: string): void;
+  checkPeer?(sourceId: string, targetId: string, reading: boolean): void;
   /** This machine's list of models for child Works. */
   childModels(): Promise<ChildModelList>;
   setPersistent(instanceId: string, enabled: boolean, operationId: string, expectedRuntimeGeneration: number): Promise<ObservedInstanceStatus>;

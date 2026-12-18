@@ -63,6 +63,7 @@ interface InstanceObservationQueryPort {
   sourceAuthorized(instanceId: string): boolean;
   /** Host-owned Main resident identity; ordinary Works and remote assistant markers do not qualify. */
   isResidentAssistant?(instanceId: string): boolean;
+  checkPeer?(sourceId: string, targetId: string): void;
 }
 
 const HISTORY_SCAN_PAGE_ITEMS = 20;
@@ -125,6 +126,7 @@ export class InstanceObservationService {
       }
       if (request.type === "list") return this.list(sourceInstanceId, request.includeHistory === true);
       const target = this.resolveTarget(sourceInstanceId, request.target, request.type === "inspect" ? "read" : "control");
+      this.port.checkPeer?.(sourceInstanceId, target.id);
       if (request.type === "inspect") return { type: "inspect", result: await this.inspect(sourceInstanceId, target, request) };
       return this.watchLocked(sourceInstanceId, target);
     });

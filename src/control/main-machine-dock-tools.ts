@@ -58,6 +58,7 @@ export class MainMachineDockToolsAuthority {
       subscribe: (instanceId, listener) => options.instances().subscribeSnapshot(instanceId, listener),
       sourceAuthorized: (instanceId) => this.authorizedSources.has(instanceId) && (() => { try { return get(instanceId).lifecycle === "active"; } catch { return false; } })(),
       isResidentAssistant: (instanceId) => options.isResidentAssistant?.(instanceId) === true,
+      checkPeer: (source, target) => options.meetings?.().checkPeer(source, target, true),
     });
     options.controller().onInstancesDisconnected((instanceIds) => { void this.forgetInstances(instanceIds); });
   }
@@ -115,7 +116,10 @@ export class MainMachineDockToolsAuthority {
       if (result.type !== "watch" || result.status !== "completed" || !await this.onSubHost(sourceMachineId)) return result;
       return { ...result, completion: withReplyShortened(result.completion, SUBHOST_REPLY_CHARS) };
     }
-    const send: DockToolsMutationPort["send"] = (input) => this.options.instances().deliverWork(input);
+    const send: DockToolsMutationPort["send"] = (input) => {
+      this.options.meetings?.().checkPeer(sourceMainId, input.instanceId, false);
+      return this.options.instances().deliverWork(input);
+    };
     if (request.type === "spawn") {
       const resident = this.options.isResidentAssistant?.(sourceMainId) === true;
       const hostId = request.machine === undefined ? sourceMachineId : await this.spawnMachine(request, sourceMachineId, resident);
@@ -154,6 +158,7 @@ export class MainMachineDockToolsAuthority {
     }
     if (request.type === "speed") {
       const target = request.target === undefined ? source : controlTarget(source, snapshots, request.target);
+      if (request.selection !== undefined) this.options.meetings?.().checkPeer(sourceMainId, target.id, false);
       const setting = request.selection === undefined
         ? (await this.options.localClient.settings(target.id)).settings.find(item => item.key === "modelSpeed")
         : (await this.options.localClient.updateSetting(target.id, { key: "modelSpeed", value: request.selection }, request.operationId)).setting;
@@ -162,6 +167,7 @@ export class MainMachineDockToolsAuthority {
     }
     if (request.type === "interrupt" || request.type === "stop") {
       const target = controlTarget(source, snapshots, request.target);
+      this.options.meetings?.().checkPeer(sourceMainId, target.id, false);
       const result = request.type === "interrupt" ? await this.options.localClient.abort(target.id, request.operationId) : await this.options.localClient.stop(target.id, request.operationId);
       return { type: request.type, instance: observationStatus(result.instance) };
     }

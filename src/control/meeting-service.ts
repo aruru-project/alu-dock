@@ -4,7 +4,7 @@ import { createReadStream } from "node:fs";
 import type { DockToolsRequest, DockToolsResult, WorkDelivery } from "../core/dock-tools.js";
 import type { AttachmentDto } from "../core/instance-attachments.js";
 import type { InstanceSnapshot } from "../core/instance-dto.js";
-import type { MeetingAction, MeetingEntry, MeetingPage, MeetingToolCall, MeetingToolResult, MeetingTurn } from "../core/meeting.js";
+import type { MeetingAction, MeetingEntry, MeetingPage, MeetingToolResult, MeetingTurn } from "../core/meeting.js";
 import type { AttachmentService } from "./attachment-service.js";
 import { DockClient } from "./dock-client.js";
 import type { InstanceManager } from "./instance-manager.js";
@@ -115,20 +115,36 @@ export class MeetingService {
     return this.edit(db, action.meetingId, chair => chair.act(action, invited, files)).room;
   }
 
-  /** Source is authenticated by the Worker connection and, for a SubHost, the Main directory. */
-  async tool(sourceId: string, request: MeetingRequest): Promise<MeetingResult> {
-    const call = request.call;
-    if (call.action === "list" || call.action === "read") {
-      return { type: "meeting", result: await this.fromWork(sourceId, call) };
+  /** A member speaking to the room cannot take over a peer or bypass
+   * its response switch with private mail. Independent judgments stay
+   * independent even for an assistant who can normally see tool arguments. */
+  checkPeer(source: string, target: string, reading: boolean): void {
+    const selection = this.selected.get(source);
+    if (!selection?.sending || source === target) return;
+    const book = this.live.get(selection.meetingId);
+    if (!book?.members.some(member => member.instanceId === target)) return;
+    if (!reading) throw new Error("参会时请在内阁公开提问，不要私下联系或控制其他席位。");
+    const job = book.invitations.find(item => item.id === selection.ticket);
+    if (job?.phase === "independent" || job?.phase === "review") {
+      throw new Error("请先独立判断。发言公开后，可在内阁查看其他成员的意见。");
     }
-    return this.operations.run(request.operationId, "dock.meeting", { sourceId, call }, async () =>
-      ({ type: "meeting", result: await this.fromWork(sourceId, call) }));
   }
 
-  private async fromWork(sourceId: string, call: MeetingToolCall): Promise<MeetingToolResult> {
+  /** Source is authenticated by the Worker connection and, for a SubHost, the Main directory. */
+  async tool(sourceId: string, request: MeetingRequest): Promise<MeetingResult> {
+    const { call } = request;
+    if (call.action === "list" || call.action === "read") {
+      return { type: "meeting", result: await this.fromWork(sourceId, request) };
+    }
+    return this.operations.run(request.operationId, "dock.meeting", { sourceId, request }, async () =>
+      ({ type: "meeting", result: await this.fromWork(sourceId, request) }));
+  }
+
+  private async fromWork(sourceId: string, { call, sourceGeneration, sourceSession }: MeetingRequest): Promise<MeetingToolResult> {
     const db = await this.store();
     const source = this.instances.snapshot(sourceId);
-    if (!source || source.parentId !== undefined || source.lifecycle !== "active") {
+    if (!source || source.parentId !== undefined || source.lifecycle !== "active"
+      || sourceGeneration !== source.runtimeGeneration || sourceSession !== source.executor.piSessionId) {
       throw new ProtocolValidationError("meeting_not_invited", "只有已入席的顶层 Work 能参加。请由主人邀请。");
     }
     if (call.action === "list") return { action: call.action, result: db.list(call.before, { id: source.id, creation: source.creationOperationId, session: source.executor.piSessionId }) };
@@ -277,7 +293,10 @@ export class MeetingService {
       active.generation = generation;
       active.through = room.latestSequence;
     });
-    selected.sending = this.instances.deliverWork(this.delivery(book, who, { meeting: turn }));
+    selected.sending = this.instances.deliverWork(this.delivery(book, who, { meeting: turn }), lost => {
+      lost.addEventListener("abort", () => this.offlineSelection(db, who, selected,
+        "这位成员的连接已断开。请等它重新连接后再点名。"), { once: true, signal });
+    });
     await selected.sending;
   }
 

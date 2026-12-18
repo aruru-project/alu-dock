@@ -259,6 +259,7 @@ export class DockHost {
       send: (input) => this.instanceManager.deliverWork(input),
       meeting: (id, request) => this.meetings.tool(id, request),
       sourceOff: id => this.meetings.unavailable(id),
+      checkPeer: (source, target, reading) => this.meetings.checkPeer(source, target, reading),
     });
     this.faultDrainTimeoutMs = Math.max(1, options.faultDrainTimeoutMs ?? 5_000);
     this.initialize = options.initialize;

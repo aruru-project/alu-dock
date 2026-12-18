@@ -50,11 +50,15 @@ import { parseAllowedTools } from "./worker-tool-policy.js";
 export function parseDockToolsRequest(raw: unknown): DockToolsRequest {
   const value = record(raw, "Dock tools request");
   if (value.type === "meeting") {
-    exactKeys(value, ["type", "operationId", "call"], "Meeting request");
+    exactKeys(value, ["type", "operationId", "call", "sourceGeneration", "sourceSession"], "Meeting request");
     return {
       type: "meeting",
       operationId: boundedString(value.operationId, MAX_CONTROL_REQUEST_ID_CHARS, "Meeting operation ID"),
       call: parseMeetingToolCall(value.call),
+      ...(value.sourceGeneration === undefined && value.sourceSession === undefined ? {} : {
+        sourceGeneration: positiveInteger(value.sourceGeneration, "Meeting Work generation"),
+        sourceSession: boundedString(value.sourceSession, MAX_INSTANCE_ID_CHARS, "Meeting Work session"),
+      }),
     };
   }
   if (["list", "inspect", "watch", "cancel"].includes(String(value.type))) return parseObservationRequest(value);

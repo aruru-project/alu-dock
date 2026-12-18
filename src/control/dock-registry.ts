@@ -299,6 +299,7 @@ export class DockRegistry implements LocalDockToolsHostPort {
       },
       sourceAuthorized: (instanceId) => this.dockToolsEnabled(instanceId),
       isResidentAssistant: (instanceId) => this.isResidentAssistant(instanceId),
+      checkPeer: (source, target) => this.dockToolsMutationPort?.checkPeer?.(source, target, true),
     });
     this.workMessages = new WorkMessages({
       children: (parentId) => this.catalog.current().instances.filter((record) => record.parentId === parentId).map((record) => this.safeSnapshot(record)),
@@ -1120,6 +1121,7 @@ export class DockRegistry implements LocalDockToolsHostPort {
     }
     if (request.type === "speed") {
       const target = request.target === undefined ? source : this.ownChild(source, request.target) ?? controlTarget(source, this.list(), request.target);
+      if (request.selection !== undefined) mutations.checkPeer?.(source.id, target.id, false);
       if (!mutations.speed) throw new Error("这个 Host 尚不支持模型速度设置，请更新 Host。");
       return { type: "speed", setting: await mutations.speed(target.id, request.operationId, request.selection) };
     }
@@ -1142,11 +1144,15 @@ export class DockRegistry implements LocalDockToolsHostPort {
       if (child) return this.takeBack(child, request, mutations);
       if (source.parentId !== undefined) throw new Error("You can interrupt or stop only your own child Works. Name one as dock_list shows it.");
       const target = controlTarget(source, this.list(), request.target);
+      mutations.checkPeer?.(source.id, target.id, false);
       return { type: request.type, instance: await mutations[request.type](target.id, request.operationId) };
     }
     if (request.type !== "send") throw new Error("Unknown Dock tool request");
     return sendDockMessage(source, request, {
-      send: (input) => mutations.send(input),
+      send: (input) => {
+        mutations.checkPeer?.(source.id, input.instanceId, false);
+        return mutations.send(input);
+      },
       resolveTarget: (target) => controlTarget(source, this.list(), target),
     });
   }

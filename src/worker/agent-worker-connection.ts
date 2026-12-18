@@ -284,7 +284,11 @@ export class AgentWorkerConnection implements AgentWorkerConnectionPort {
         if ((result as { enabled: boolean }).enabled) this.reverseCapabilities.add("dock.tools");
         else this.reverseCapabilities.delete("dock.tools");
       } else if (capability === "dock.tools") {
-        result = await this.options.dockToolsHostPort.invokeDockTool(this.identity.instanceId, args.request as DockToolsRequest);
+        const request = args.request as DockToolsRequest;
+        // Main may not have seen the latest SubHost inventory yet. Never let a
+        // new conversation inherit the old one's invitation through that lag.
+        result = await this.options.dockToolsHostPort.invokeDockTool(this.identity.instanceId, request.type === "meeting"
+          ? { ...request, sourceGeneration: this.expectedGeneration, sourceSession: this.stateValue.sessionId } : request);
       } else if (capability === "dock.models") {
         result = await this.handleModelCall(callId, args);
       } else if (capability === "dock.assistant") {
