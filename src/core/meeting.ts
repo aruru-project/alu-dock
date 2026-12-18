@@ -25,6 +25,8 @@ export interface MeetingSummary {
 
 export interface MeetingSeat {
   instanceId: string;
+  /** Owner only. Use the invited session, not whichever one is open now. */
+  sessionId?: string;
   name: string;
   role?: string;
   automatic: boolean;
@@ -48,6 +50,8 @@ export interface MeetingEntry {
   author?: { instanceId: string; name: string };
   text: string;
   targetId?: string;
+  /** The addressee's name when this was written, even if the seat was later replaced. */
+  targetName?: string;
   replyTo?: number;
   version?: number;
   verdict?: MeetingVerdict;
@@ -69,7 +73,7 @@ export interface MeetingList {
 
 export type MeetingAction =
   | { kind: "create"; title: string; mode: MeetingMode }
-  | { kind: "invite"; meetingId: string; instanceId: string; name: string; role?: string; automatic: boolean }
+  | { kind: "invite"; meetingId: string; instanceId: string; sessionId: string; name: string; role?: string; automatic: boolean }
   | { kind: "automatic"; meetingId: string; instanceId: string; automatic: boolean }
   | { kind: "mode"; meetingId: string; mode: MeetingMode }
   | { kind: "post"; meetingId: string; text: string; targetId?: string; replyTo?: number; attachments?: string[] }
