@@ -243,6 +243,11 @@ export async function runAgentWorker(create: (init: PiWorkerInitOptions, host: W
           (preflight) => { void sender.sendEnvelope({ kind: "preflight", callId: envelope.callId, ...preflight }); },
         );
       } else if (envelope.kind === "agent_control") {
+        // Ordinary mail can cross a reload. An invitation belongs to exactly one Work session.
+        if (envelope.control.type === "work_message" && envelope.control.message.type === "message"
+          && envelope.control.message.meeting && envelope.control.message.meeting.runtimeGeneration !== generation) {
+          throw new Error("这个 Work 已切换会话或重新加载。请核对后再点名。");
+        }
         result = await agent!.control(envelope.control);
       } else {
         const hostCall = agent!.hostCall;

@@ -22,11 +22,14 @@ import {
 import { MAX_OBSERVATION_ACTIVE_WATCHES_PER_SOURCE, type ObservationNotification } from "../core/instance-observation.js";
 import {
   DOCK_TOOLS_ACTIONS, DOCK_TOOLS_COMMAND, DOCK_TOOLS_STATUS_KEY, isDockToolsAction,
+  meetingMessages,
   watchNoticeEntry,
   workMessageEntry,
   WORK_WAKE_TYPE,
   type ModelFacts,
 } from "../worker/dock-tools-client.js";
+import type { MeetingTurn } from "../core/meeting.js";
+import { MeetingParticipation } from "../worker/dock-meeting.js";
 import { ChildMessages } from "../worker/child-messages.js";
 import { dockToolOutput, toolDescription, topLevelDockTools, type DockToolDefinition, type DockToolOutput } from "../worker/dock-tool-definitions.js";
 
@@ -196,6 +199,8 @@ export class DockToolsBridge {
    */
   private turnRequested = false;
   private endAfterReport = false;
+  readonly meeting: MeetingParticipation;
+  private meetingMail?: ReturnType<typeof meetingMessages>;
   private steeringPending?: () => boolean;
   /** Kept by a child Work only. */
   private readonly owed: OwedResult | undefined;
@@ -208,6 +213,11 @@ export class DockToolsBridge {
   /** `role` is set for a child Work; a top-level Work has none. */
   constructor(initiallyEnabled: boolean, private readonly port: DockToolsCallPort, readonly role?: ChildRole, private readonly receipts?: WorkMessageReceipts) {
     this.enabledValue = initiallyEnabled;
+    this.meeting = new MeetingParticipation(request => this.invoke(request), () => {
+      // Also for contributions from inside codemode, where the inner tool result is not the batch result.
+      this.endAfterReport = true;
+      this.port.wake?.();
+    });
     this.toolNames = role === "lead" ? LEAD_DOCK_TOOL_NAMES : role === "helper" ? CHILD_DOCK_TOOL_NAMES : DOCK_TOOL_NAMES;
     this.owed = role === undefined ? undefined : new OwedResult(role === "lead");
   }
@@ -241,7 +251,12 @@ export class DockToolsBridge {
     this.steeringPending = () => session.agent.hasSteeringMessages();
     // Keep mail in our inbox through any summary. Pi appends the whole due batch
     // before one request, independently of how many user drafts that request takes.
-    session.beforeInference = append => this.handOver("request", append);
+    session.beforeInference = append => {
+      const meeting = this.meetingMail;
+      this.meetingMail = undefined;
+      meeting?.forEach(append);
+      this.handOver("request", append);
+    };
     const finish = session.agent.finishTurn;
     session.agent.finishTurn = async (turn, signal) => {
       const completed = this.endAfterReport;
@@ -266,9 +281,39 @@ export class DockToolsBridge {
     this.deliverWorkMessagesSoon();
     return () => {
       if (this.api !== api) return;
+      this.meetingMail = undefined;
+      this.meeting.settled(true);
       this.api = undefined;
       this.context = undefined;
     };
+  }
+
+  /** Standalone invitation, never a durable Work receipt or a steer into an unrelated task.
+   * Pi takes the run synchronously, then receives the attributed entries after any compaction. */
+  invite(session: AgentSession, from: WorkMessage["from"], turn: MeetingTurn): void {
+    if (!session.isIdle || this.deliveryFenceDepth || this.turnRequested || this.inbox.length || session.agent.hasQueuedMessages()) {
+      throw new Error("这个 Work 正忙，请等它空闲后再点名。");
+    }
+    if (this.role || !this.enabledValue || !session.model || !session.getCallableToolNames().includes("dock_meeting")) {
+      throw new Error("这个 Work 还不能参加讨论。请确认已选好模型并开启会议工具，再点名。");
+    }
+    const mail = meetingMessages(from, turn);
+    this.meeting.begin(turn);
+    this.meetingMail = mail;
+    void session.sendCustomMessage({ customType: WORK_WAKE_TYPE, content: "", display: false }, { triggerTurn: true })
+      .catch(() => {
+        // Failure before agent_start has no agent_settled event. A later run owns its own mail.
+        if (this.meetingMail !== mail) return;
+        this.meetingMail = undefined;
+        this.meeting.settled(false, true);
+      });
+  }
+
+  interruptMeeting(session: AgentSession, ticket: string): void {
+    const exclusive = this.meeting.interrupt(ticket);
+    if (exclusive === undefined) return;
+    this.meetingMail = undefined;
+    if (exclusive && session.isStreaming && !session.agent.hasQueuedMessages() && !this.inbox.length) void session.abort().catch(() => {});
   }
 
   receive(message: WorkMessage): void {
@@ -322,6 +367,8 @@ export class DockToolsBridge {
   }
 
   settled(aborted: boolean): void {
+    this.meetingMail = undefined;
+    this.meeting.settled(aborted);
     this.endAfterReport = false;
     // The Host tells the parent if a result is still owed; the child Work is not asked to report again.
     const unreported = this.owed?.turnEnded(aborted, this.children.waiting.length > 0);
@@ -350,11 +397,13 @@ export class DockToolsBridge {
   }
 
   messageStarted(message: ObservedMessage): void {
+    if (message.role === "user") this.meeting.joined();
     if (message.role === "assistant") this.awaitingReply = false;
   }
 
   messageEnded(message: ObservedMessage): void {
     if (message.role !== "assistant") return;
+    this.meeting.answered(message.stopReason === "error");
     this.owed?.replied(textOf(message.content), message.stopReason === "error" ? message.errorMessage ?? "" : undefined);
   }
 
@@ -402,6 +451,7 @@ export class DockToolsBridge {
         ? workMessageEntry(item.message, this.children.stillOwed(item.message), this.receipts?.workId, this.receipts?.id(item.message))
         : watchNoticeEntry(item.notification);
       append(entry);
+      this.meeting.joined();
       this.inbox.splice(i, 1);
       this.awaitingReply = true;
       if (item.kind !== "work") continue;
@@ -546,6 +596,7 @@ export function dockToolsExtension(bridge: DockToolsBridge): ExtensionFactory {
       name: tool.name, label: tool.label, description: tool.description, parameters: tool.parameters,
       execute: async (toolCallId: string, params: unknown, signal: AbortSignal | undefined, _onUpdate: unknown, ctx: PiModelContext) => piToolResult(await tool.execute(params, {
         invoke: (request) => bridge.invoke(request),
+        meeting: bridge.meeting,
         thinkingLevel: () => pi.getThinkingLevel(),
         modelFacts: () => modelFacts(ctx),
         wait: (request, waitSignal) => bridge.wait(toolCallId, request, waitSignal),

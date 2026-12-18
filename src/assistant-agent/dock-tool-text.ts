@@ -49,6 +49,9 @@ const HER_WORDS: Record<Exclude<TopLevelDockToolName, "dock_wait">, HerWords> = 
   dock_machines: {
     description: "List current Machines with their names, availability, platform, Home, and workspace roots. The Machine you run on is marked.",
   },
+  dock_meeting: {
+    description: "List meetings you are part of or read their public record. When invited, contribute once with this tool or pass. Your owner chairs the meeting; discuss the plan, do not carry it out. Keep your conversations, memory and tool activity private.",
+  },
   dock_inspect: {
     description: "Read a page of another Work’s conversation. Selected messages come whole; one too long for a page says so and continues on the next page. Source roles identify who said each message. You can also inspect another top-level Work's children directly; types=['other'] includes tool calls and results as evidence. Read only what the task needs. This does not grant control of another Work's children or access to private excluded content.",
   },

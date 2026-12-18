@@ -59,10 +59,11 @@ import { PERSISTENT_COMMAND, runPersistentCommand, setPersistent } from "../pi/p
 import { resolvePiStartingModel } from "../pi/pi-starting-model.js";
 import { TransientFileRegistry } from "../pi/transient-file-registry.js";
 import { dockAttachmentTools } from "../worker/dock-attachment-tools.js";
+import { MeetingParticipation } from "../worker/dock-meeting.js";
 import type { DockToolRuntime } from "../worker/dock-tool-definitions.js";
 import { WorkMessageReceipts } from "../pi/work-message-receipts.js";
 import type { WorkRecovery } from "../core/work-progress.js";
-import { DOCK_TOOLS_COMMAND, DOCK_TOOLS_STATUS_KEY, isDockToolsAction, watchNoticeEntry, workMessageEntry } from "../worker/dock-tools-client.js";
+import { DOCK_TOOLS_COMMAND, DOCK_TOOLS_STATUS_KEY, isDockToolsAction, meetingMessages, watchNoticeEntry, workMessageEntry } from "../worker/dock-tools-client.js";
 import type { WorkerAgent, WorkerHost } from "../worker/worker-shell.js";
 import { herDockTools } from "./dock-tool-text.js";
 import { memoryTools } from "./memory-tools.js";
@@ -163,6 +164,7 @@ class AssistantAgent implements WorkerAgent {
   private runOperationId: string | undefined;
   private readonly queue: QueuedInput[] = [];
   private readonly desk: WorkDesk;
+  private readonly meeting: MeetingParticipation;
   private readonly reminders: Reminders;
   private readonly savedState = new Map<string, string>();
   private manualCompacting = false;
@@ -217,6 +219,7 @@ class AssistantAgent implements WorkerAgent {
     );
     const worksCheckpoint = this.restoreState(workRecovery);
     if (workRecovery) this.recoveredChildReceipts = this.desk.restoreReceipts(workRecovery, this.workReceipts, worksCheckpoint);
+    this.meeting = new MeetingParticipation(request => this.desk.invoke(request));
     this.workTools = this.dockTools();
     this.engine = new AssistantSession({
       sessionManager: session, settingsManager: settings, modelRuntime: models,
@@ -574,6 +577,7 @@ class AssistantAgent implements WorkerAgent {
     preflight({ success: true, inputKind: "prompt", delivery: actual, custody: "runtime" });
     if (actual !== "prompt") {
       this.queue.push({ operationId, delivery: actual, text: modelText });
+      this.meeting.joined();
       this.engine.enqueue(userMessage, actual);
       this.publishQueue();
       return null;
@@ -587,6 +591,23 @@ class AssistantAgent implements WorkerAgent {
 
   /** Mail enters the conversation as data. It never runs a command or joins the owner's drafts. */
   private workSaid(message: WorkMessage): void {
+    // No tickets in her journal, Work notes or memory. The engine starts one reply for all
+    // quoted contributions and the invitation, without treating any of them as the owner's input.
+    if (message.type === "message" && message.meetingInterrupt !== undefined) {
+      if (this.meeting.interrupt(message.meetingInterrupt) && this.engine.isStreaming) void this.engine.abort().catch(() => {});
+      return;
+    }
+    if (message.type === "message" && message.meeting) {
+      if (this.reloading || this.engine.isStreaming || this.manualCompacting || this.disposed || this.queue.length) {
+        throw new Error("助手正忙，请等她空闲后再点名。");
+      }
+      if (!this.model || !this.host.dockToolsEnabled()) throw new Error("请先为助手选择模型并开启 Dock tools，再点名。");
+      const messages = meetingMessages(message.from, message.meeting)
+        .map(entry => customMessage(entry.customType, entry.content, entry.display, entry.details));
+      this.meeting.begin(message.meeting);
+      void this.engine.prompt(messages, "内阁邀请讨论方案");
+      return;
+    }
     if (message.type === "message" && message.delivery === "steer" && !this.engine.isStreaming) {
       throw new AgentInvalidDeliveryModeError("steer", false);
     }
@@ -627,6 +648,7 @@ class AssistantAgent implements WorkerAgent {
       catch (error) { this.reloading.wokenBy = previous; throw error; }
       return;
     }
+    this.meeting.joined();
     this.engine.arrive(message, wokenBy, delivery);
   }
 
@@ -662,6 +684,7 @@ class AssistantAgent implements WorkerAgent {
   private dockTools(): AgentTool[] {
     const runtime: DockToolRuntime = {
       invoke: (request) => this.desk.invoke(request),
+      meeting: this.meeting,
       thinkingLevel: () => this.thinkingLevel,
       modelFacts: () => ({
         ...(this.model === undefined ? {} : { current: describePiModel(this.model) }),
@@ -672,8 +695,8 @@ class AssistantAgent implements WorkerAgent {
       .map((tool) => ({
         name: tool.name, label: tool.label, description: tool.description, parameters: tool.parameters,
         execute: async (_id: string, params: unknown, signal?: AbortSignal) => {
-          const { text, details } = await tool.execute(params, runtime, signal);
-          return { content: [{ type: "text", text }], details };
+          const { text, details, terminate } = await tool.execute(params, runtime, signal);
+          return { content: [{ type: "text", text }], details, terminate };
         },
       })) as unknown as AgentTool[];
   }
@@ -775,7 +798,11 @@ class AssistantAgent implements WorkerAgent {
   private observe(event: AssistantSessionEvent): void {
     if (event.type === "context_changed") return this.publish(this.checkpoint());
     if (event.type === "auto_retry_start" || event.type === "auto_retry_end") return this.publish(event);
+    if (event.type === "message_end" && event.message.role === "assistant") {
+      this.meeting.answered(event.message.stopReason === "error");
+    }
     if (event.type === "agent_settled") {
+      this.meeting.settled(event.aborted, event.error !== undefined);
       const operationId = this.runOperationId;
       this.runOperationId = undefined;
       for (const item of this.projector.project({

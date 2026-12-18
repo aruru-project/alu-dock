@@ -586,7 +586,16 @@ export class PiAgentAdapter {
           // Switching files would acknowledge in one conversation and wake another.
           // Reload and tree navigation keep the file, so their inbox stays open.
           if (this.replacementRunning) throw new Error("This Work is changing conversations. It did not receive your message. Check the target before sending it again.");
-          bridge.receive(request.message);
+          const { message } = request;
+          if (message.type === "message" && message.meetingInterrupt !== undefined) {
+            bridge.interruptMeeting(this.requireActive().session, message.meetingInterrupt);
+          } else if (message.type === "message" && message.meeting) {
+            const binding = this.requireActive();
+            if (piIsSettling(binding) || this.treeNavigation || this.manualCompactionOperationId !== undefined) {
+              throw new Error("这个 Work 正忙，请等它空闲后再点名。");
+            }
+            bridge.invite(binding.session, message.from, message.meeting);
+          } else bridge.receive(message);
         }
         return null;
       }

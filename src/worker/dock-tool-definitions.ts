@@ -23,12 +23,14 @@ import { MAX_SOURCE_FILE_PATH_CHARS } from "../core/source-file.js";
 import { MAX_ALLOWED_TOOLS, MAX_ALLOWED_TOOL_NAME_CHARS } from "../core/worker-tool-policy.js";
 import { MAX_MODEL_ID_CHARS, MAX_MODEL_PROVIDER_CHARS } from "../control/protocol.js";
 import { DEFAULT_WAIT_SECONDS, MAX_WAIT_SECONDS, type ChildWaitResult } from "./child-messages.js";
+import { meetingTool, type MeetingParticipation } from "./dock-meeting.js";
 import { renderChildWait, renderDockToolsResult, type ModelFacts, type RenderContext } from "./dock-tools-client.js";
 
 /** What one Dock tool call needs from the Agent it runs in. */
 export interface DockToolRuntime {
   /** Asks the Host. The Agent's bridge may do more around the call, such as noting which child Works now owe a result. */
   invoke(request: DockToolsRequest): Promise<DockToolsResult>;
+  meeting: MeetingParticipation;
   /** The Agent's current thinking level; ordinary Works inherit it when delegating. */
   thinkingLevel(): ThinkingLevel;
   /** What the Agent's own model and the models it can run support, for dock_models. */
@@ -41,12 +43,13 @@ export interface DockToolRuntime {
 export interface DockToolOutput {
   text: string;
   details?: unknown;
+  terminate?: boolean;
 }
 
 /** Every Dock tool a top-level Work can have. */
 export type TopLevelDockToolName =
   | "dock_spawn" | "dock_wait" | "dock_models" | "dock_persistent" | "dock_speed" | "dock_interrupt" | "dock_stop" | "dock_list" | "dock_machines"
-  | "dock_inspect" | "dock_watch" | "dock_cancel_watch" | "dock_deliver_file" | "dock_system" | "dock_create" | "dock_send";
+  | "dock_meeting" | "dock_inspect" | "dock_watch" | "dock_cancel_watch" | "dock_deliver_file" | "dock_system" | "dock_create" | "dock_send";
 
 export interface DockToolDefinition<Name extends string = string> {
   name: Name;
@@ -275,6 +278,7 @@ export function topLevelDockTools(options: DockToolOptions = {}): Array<DockTool
       parameters: EMPTY_SCHEMA,
       execute: async (_params, runtime) => dockToolOutput(await runtime.invoke({ type: "machines" })),
     },
+    { ...meetingTool, description: toolDescription(meetingTool.description) },
     {
       name: "dock_inspect",
       label: "Inspect a Work",
