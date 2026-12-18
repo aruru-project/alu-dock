@@ -75,6 +75,7 @@ export interface PlanGoalPort {
   prompt?: (text: string, mayStart: () => boolean, stopped: () => void) => Promise<boolean>;
   cancelPending?: () => void;
   isPlanning?: () => boolean;
+  isGoalActive?: () => boolean;
   toolsChosen?: () => void;
 }
 
@@ -101,6 +102,7 @@ export function planGoalExtension(port: PlanGoalPort): ExtensionFactory {
     };
 
     const goalActive = (): boolean => state.goal?.status === "active";
+    port.isGoalActive = goalActive;
 
     const isReadOnlyTool = (name: string): boolean => {
       const tool = pi.getAllTools().find((item) => item.name === name);

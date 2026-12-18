@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import { MAX_CONTROL_REQUEST_ID_CHARS, MAX_INSTANCE_ID_CHARS, MAX_SESSION_INVENTORY_CURSOR_CHARS } from "../control/protocol.js";
 import { MAX_DOCK_TOOL_MESSAGE_CHARS } from "../core/dock-tools.js";
 import type { MeetingContribution, MeetingToolCall, MeetingTurn, MeetingVerdict } from "../core/meeting.js";
-import { renderDockToolsResult } from "./dock-tools-client.js";
+import { meetingGuidance, renderDockToolsResult } from "./dock-tools-client.js";
 import type { DockToolDefinition, DockToolRuntime } from "./dock-tool-definitions.js";
 
 interface MeetingArgs {
@@ -20,13 +20,16 @@ interface MeetingArgs {
 /** Only the live Worker holds a speaking opportunity. Neither the saved conversation (including
  * copies of it) nor arguments supplied by a model can select or restore one. */
 export class MeetingParticipation {
-  private active?: Pick<MeetingTurn, "meetingId" | "ticket" | "planVersion"> & { shared: boolean; failed: boolean };
+  private active?: Pick<MeetingTurn, "meetingId" | "ticket" | "planVersion"> & { shared: boolean; failed: boolean; guidance: string };
 
   constructor(private readonly invoke: DockToolRuntime["invoke"], private readonly finish?: () => void) {}
 
-  begin({ meetingId, ticket, planVersion }: MeetingTurn): void {
+  get guidance(): string | undefined { return this.active?.guidance; }
+
+  begin(turn: MeetingTurn): void {
+    const { meetingId, ticket, planVersion } = turn;
     if (this.active) throw new Error("这个 Work 还在参加另一轮讨论。请稍后再点名。");
-    this.active = { meetingId, ticket, planVersion, shared: false, failed: false };
+    this.active = { meetingId, ticket, planVersion, shared: false, failed: false, guidance: meetingGuidance(turn) };
   }
 
   /** A reply now also belongs to another input. Neither a seat stop nor a submission may end it. */

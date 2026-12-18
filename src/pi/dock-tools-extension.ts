@@ -200,7 +200,7 @@ export class DockToolsBridge {
   private turnRequested = false;
   private endAfterReport = false;
   readonly meeting: MeetingParticipation;
-  private meetingMail?: ReturnType<typeof meetingMessages>;
+  private meetingRun?: { mail: ReturnType<typeof meetingMessages>; stop?: "seat" | "work" };
   private steeringPending?: () => boolean;
   /** Kept by a child Work only. */
   private readonly owed: OwedResult | undefined;
@@ -252,9 +252,7 @@ export class DockToolsBridge {
     // Keep mail in our inbox through any summary. Pi appends the whole due batch
     // before one request, independently of how many user drafts that request takes.
     session.beforeInference = append => {
-      const meeting = this.meetingMail;
-      this.meetingMail = undefined;
-      meeting?.forEach(append);
+      this.meetingRun?.mail.splice(0).forEach(append);
       this.handOver("request", append);
     };
     const finish = session.agent.finishTurn;
@@ -281,7 +279,7 @@ export class DockToolsBridge {
     this.deliverWorkMessagesSoon();
     return () => {
       if (this.api !== api) return;
-      this.meetingMail = undefined;
+      this.meetingRun = undefined;
       this.meeting.settled(true);
       this.api = undefined;
       this.context = undefined;
@@ -294,26 +292,44 @@ export class DockToolsBridge {
     if (!session.isIdle || this.deliveryFenceDepth || this.turnRequested || this.inbox.length || session.agent.hasQueuedMessages()) {
       throw new Error("这个 Work 正忙，请等它空闲后再点名。");
     }
-    if (this.role || !this.enabledValue || !session.model || !session.getCallableToolNames().includes("dock_meeting")) {
-      throw new Error("这个 Work 还不能参加讨论。请确认已选好模型并开启会议工具，再点名。");
+    if (this.role || !this.enabledValue || !session.getCallableToolNames().includes("dock_meeting")) {
+      throw new Error("这个 Work 没有可用的会议工具。请开启 Dock tools 和 dock_meeting 后再点名。");
     }
-    const mail = meetingMessages(from, turn);
+    // Pi can have a placeholder model on a fresh, unconfigured installation.
+    const current = session.model;
+    if (!current || !this.context?.modelRegistry.getAvailable().some(model => model.provider === current.provider && model.id === current.id)) {
+      throw new Error("这个 Work 没有可用的模型。请选好模型后再点名。");
+    }
+    const run = { mail: meetingMessages(from, turn) };
     this.meeting.begin(turn);
-    this.meetingMail = mail;
+    this.meetingRun = run;
     void session.sendCustomMessage({ customType: WORK_WAKE_TYPE, content: "", display: false }, { triggerTurn: true })
       .catch(() => {
         // Failure before agent_start has no agent_settled event. A later run owns its own mail.
-        if (this.meetingMail !== mail) return;
-        this.meetingMail = undefined;
+        if (this.meetingRun !== run) return;
+        this.meetingRun = undefined;
         this.meeting.settled(false, true);
+        this.deliverWorkMessagesSoon();
       });
   }
 
+  get withdrawingMeeting(): boolean { return this.meetingRun?.stop === "seat"; }
+
+  /** A whole-Work stop takes precedence, even if the meeting was already unwinding. */
+  stoppingWork(): void {
+    if (this.meetingRun) this.meetingRun.stop = "work";
+  }
+
   interruptMeeting(session: AgentSession, ticket: string): void {
+    const run = this.meetingRun;
+    if (!run || run.stop) return;
     const exclusive = this.meeting.interrupt(ticket);
     if (exclusive === undefined) return;
-    this.meetingMail = undefined;
-    if (exclusive && session.isStreaming && !session.agent.hasQueuedMessages() && !this.inbox.length) void session.abort().catch(() => {});
+    run.mail.length = 0;
+    if (exclusive && session.isStreaming && !session.agent.hasQueuedMessages() && !this.inbox.length) {
+      run.stop = "seat";
+      void session.abort().catch(() => {});
+    }
   }
 
   receive(message: WorkMessage): void {
@@ -321,6 +337,8 @@ export class DockToolsBridge {
       throw new AgentInvalidDeliveryModeError("steer", false);
     }
     this.receipts?.receive(message);
+    // Include mail taken immediately by dock_wait, or taken later from the inbox by a new wait.
+    this.meeting.joined();
     // A dock_wait in progress took it as its result: it reaches the model there.
     if (this.children.receive(message)) {
       this.owed?.childMessage();
@@ -367,7 +385,8 @@ export class DockToolsBridge {
   }
 
   settled(aborted: boolean): void {
-    this.meetingMail = undefined;
+    const seatOnly = this.withdrawingMeeting;
+    this.meetingRun = undefined;
     this.meeting.settled(aborted);
     this.endAfterReport = false;
     // The Host tells the parent if a result is still owed; the child Work is not asked to report again.
@@ -376,7 +395,7 @@ export class DockToolsBridge {
       .catch(() => { /* Dock tools are off or the Host is gone: no one can be told. */ });
     // Pi's abort leaves no automatic continuation after the user stops a turn, and these messages join
     // that rule. Otherwise what came after the last step, or went unanswered, starts the next turn.
-    if (aborted) this.holdAfterStop();
+    if (aborted && !seatOnly) this.holdAfterStop();
     // Pi defers what is sent while it settles; deliver once it is done.
     this.deliverWorkMessagesSoon();
   }
@@ -656,10 +675,16 @@ function registerWorkMessages(pi: ExtensionAPI, bridge: DockToolsBridge): void {
   pi.on("tool_execution_start", (event) => bridge.toolStarted(event.toolCallId, event.parentToolCallId));
   pi.on("tool_execution_end", (event) => bridge.toolEnded(event.toolCallId));
   pi.on("tool_result", (event) => bridge.nestedDelivery(event.toolCallId, event.details));
-  // The marker that starts a turn for an idle Work is not something the model reads.
-  pi.on("context", (event) => event.messages.some(isWorkWake)
-    ? { messages: event.messages.filter((message) => !isWorkWake(message)) }
-    : undefined);
+  // The invitation is only for the current inference. Never replay its instructions from a
+  // previous turn or a copied conversation. The transcript itself remains attributed Work mail.
+  pi.on("context", (event) => {
+    const wake = event.messages.findLastIndex(isWorkWake);
+    if (wake < 0) return;
+    const messages = [...event.messages];
+    const guidance = bridge.meeting.guidance;
+    if (guidance) messages[wake] = { role: "custom", customType: "dock-meeting-turn", display: false, content: guidance, timestamp: Date.now() };
+    return { messages: messages.filter(message => !isWorkWake(message)) };
+  });
 }
 
 function isWorkWake(message: { role: string; customType?: string }): boolean {

@@ -448,7 +448,10 @@ export class PiAgentAdapter {
         // agent_settled and reports nothing about it until much later. Decide only
         // now, after every read above, and hand the input to Pi without waiting
         // in between: a reply can finish while attachments are being read.
-        if ((context?.type === "command" || context?.type === "host_queue") && (piIsSettling(binding) || piIsFinishingStoppedStart(binding))) {
+        // Pi snapshots the queued drafts when abort starts. A prompt arriving while a withdrawn
+        // seat's tools drain would otherwise join the stopped run with nobody left to answer it.
+        if ((context?.type === "command" || context?.type === "host_queue")
+          && (piIsSettling(binding) || piIsFinishingStoppedStart(binding) || this.options.dockToolsBridge?.withdrawingMeeting)) {
           // Like input during compaction, the Host keeps it in its Queue, where it
           // can be taken back, and hands it over once Pi publishes agent_settled.
           // A Host Queue hand-off goes back the same way: waiting here would make
@@ -590,6 +593,8 @@ export class PiAgentAdapter {
           if (message.type === "message" && message.meetingInterrupt !== undefined) {
             bridge.interruptMeeting(this.requireActive().session, message.meetingInterrupt);
           } else if (message.type === "message" && message.meeting) {
+            if (this.options.planGoalPort?.isPlanning?.()) throw new Error("这个 Work 正在只读规划。请用 /dock-plan 退出规划后再点名。");
+            if (this.options.planGoalPort?.isGoalActive?.()) throw new Error("这个 Work 正在推进目标。请等目标完成或用 /dock-goal 暂停后再点名。");
             const binding = this.requireActive();
             if (piIsSettling(binding) || this.treeNavigation || this.manualCompactionOperationId !== undefined) {
               throw new Error("这个 Work 正忙，请等它空闲后再点名。");
@@ -948,6 +953,7 @@ export class PiAgentAdapter {
   }
   async abort(): Promise<void> {
     this.options.planGoalPort?.cancelPending?.();
+    this.options.dockToolsBridge?.stoppingWork();
     const binding = this.active;
     if (!binding) return;
     const { session } = binding;

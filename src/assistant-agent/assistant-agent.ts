@@ -4,7 +4,7 @@ import { join, resolve } from "node:path";
 import type { AgentMessage, AgentTool } from "@earendil-works/pi-agent-core";
 import { clampThinkingLevel, getSupportedThinkingLevels, type Api, type ImageContent, type Model, type TextContent } from "@earendil-works/pi-ai";
 import {
-  ASSISTANT_STATUS_NOTE, AssistantSession, HandoffError, SessionManager, SettingsManager,
+  ASSISTANT_DOCK_NOTE, ASSISTANT_STATUS_NOTE, AssistantSession, HandoffError, SessionManager, SettingsManager,
   type AssistantSessionEvent, type ModelRuntime, type SessionEntry,
 } from "@earendil-works/pi-coding-agent";
 
@@ -170,6 +170,7 @@ class AssistantAgent implements WorkerAgent {
   private manualCompacting = false;
   /** The messages themselves are already in the conversation. Only their wake-up waits. */
   private reloading?: { wokenBy?: string };
+  private withdrawingSeat?: { wokenBy?: string };
   /** What clients are shown of her conversation: from the hand-over record before the latest one on. */
   private readonly shown: RecentConversation;
   /** The last entry already counted in `metricsValue`. */
@@ -308,7 +309,7 @@ class AssistantAgent implements WorkerAgent {
       ...(sessionFile === undefined ? {} : { sessionFile }),
       ...(durable ? { durableSessionFile: sessionFile } : {}),
       isStreaming: this.engine.isStreaming,
-      ...(this.reloading?.wokenBy && this.model && !this.disposed ? { hasPendingMail: true } : {}),
+      ...((this.reloading?.wokenBy || this.withdrawingSeat?.wokenBy) && this.model && !this.disposed ? { hasPendingMail: true } : {}),
       isCompacting: this.manualCompacting,
       modelState: this.modelState(),
       metrics: this.metrics(),
@@ -594,17 +595,26 @@ class AssistantAgent implements WorkerAgent {
     // No tickets in her journal, Work notes or memory. The engine starts one reply for all
     // quoted contributions and the invitation, without treating any of them as the owner's input.
     if (message.type === "message" && message.meetingInterrupt !== undefined) {
-      if (this.meeting.interrupt(message.meetingInterrupt) && this.engine.isStreaming) void this.engine.abort().catch(() => {});
+      if (this.meeting.interrupt(message.meetingInterrupt) && this.engine.isStreaming) void this.withdrawSeat();
       return;
     }
     if (message.type === "message" && message.meeting) {
       if (this.reloading || this.engine.isStreaming || this.manualCompacting || this.disposed || this.queue.length) {
         throw new Error("助手正忙，请等她空闲后再点名。");
       }
-      if (!this.model || !this.host.dockToolsEnabled()) throw new Error("请先为助手选择模型并开启 Dock tools，再点名。");
+      if (!this.model || !this.availableModel(this.model)) throw new Error("助手没有可用的模型。请选好模型后再点名。");
+      if (!this.host.dockToolsEnabled()) throw new Error("助手的 Dock tools 已关闭。请用 /dock-tools on 开启后再点名。");
       const messages = meetingMessages(message.from, message.meeting)
         .map(entry => customMessage(entry.customType, entry.content, entry.display, entry.details));
-      this.meeting.begin(message.meeting);
+      const meeting = this.meeting;
+      meeting.begin(message.meeting);
+      // This Worker-owned note is not a transcript entry from a speaker. Pi omits it on
+      // context rebuild and handoff. A queued owner message can also continue the same
+      // reply before that rebuild: expose the instructions only while the seat is live.
+      messages.push({
+        role: "custom", customType: ASSISTANT_DOCK_NOTE, display: false, timestamp: Date.now(),
+        get content() { return meeting.guidance ?? "本次内阁邀请已结束。"; },
+      });
       void this.engine.prompt(messages, "内阁邀请讨论方案");
       return;
     }
@@ -649,6 +659,7 @@ class AssistantAgent implements WorkerAgent {
       return;
     }
     this.meeting.joined();
+    if (this.withdrawingSeat) this.withdrawingSeat.wokenBy ??= wokenBy;
     this.engine.arrive(message, wokenBy, delivery);
   }
 
@@ -742,7 +753,22 @@ class AssistantAgent implements WorkerAgent {
     this.publish({ type: "queue_update", steering, followUp });
   }
 
+  /** Pi saves non-draft mail on abort, but starts again only for queued drafts. A seat stop
+   * does not stop the assistant: wake once for the saved mail if nothing else started her. */
+  private async withdrawSeat(): Promise<void> {
+    const withdrawal: { wokenBy?: string } = {};
+    this.withdrawingSeat = withdrawal;
+    await this.engine.abort().catch(() => { /* A stopped or unavailable engine has no reply to await. */ });
+    if (this.withdrawingSeat !== withdrawal) return;
+    this.withdrawingSeat = undefined;
+    if (withdrawal.wokenBy && !this.engine.isStreaming && this.model && !this.disposed) {
+      void this.engine.prompt([], withdrawal.wokenBy);
+    }
+  }
+
   private async abort(): Promise<void> {
+    this.withdrawingSeat = undefined;
+    this.meeting.settled(true);
     this.extensions.abortCommands();
     await this.engine.abort();
   }
@@ -798,6 +824,9 @@ class AssistantAgent implements WorkerAgent {
   private observe(event: AssistantSessionEvent): void {
     if (event.type === "context_changed") return this.publish(this.checkpoint());
     if (event.type === "auto_retry_start" || event.type === "auto_retry_end") return this.publish(event);
+    if (event.type === "message_end" && event.message.role === "custom" && event.message.customType === ASSISTANT_DOCK_NOTE) {
+      this.engine.invalidateContext();
+    }
     if (event.type === "message_end" && event.message.role === "assistant") {
       this.meeting.answered(event.message.stopReason === "error");
     }
@@ -965,7 +994,7 @@ class RecentConversation implements PiConversationSource {
     // They are neither conversation records nor sources of text for conversation.content.
     const branch = this.session.getBranch().filter(entry =>
       !(entry.type === "custom" && entry.customType === WORKS_STATE_TYPE)
-      && !(entry.type === "custom_message" && entry.customType === ASSISTANT_STATUS_NOTE));
+      && !(entry.type === "custom_message" && (entry.customType === ASSISTANT_STATUS_NOTE || entry.customType === ASSISTANT_DOCK_NOTE)));
     let records = 0;
     for (let index = branch.length - 1; index >= 0; index -= 1) {
       if (branch[index]!.type === "compaction" && ++records === 2) return branch.slice(index);
