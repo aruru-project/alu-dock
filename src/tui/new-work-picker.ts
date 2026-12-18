@@ -1,8 +1,8 @@
-import { ProcessTerminal, TuiMainScreen, type Component, type Focusable, type Terminal } from "@earendil-works/pi-tui";
+import type { Terminal } from "@earendil-works/pi-tui";
 import type { DockClient } from "../control/dock-client.js";
 import { modelKey, withoutHiddenModels } from "../control/model-visibility.js";
 import { PERSISTENT_CAPABILITY, type ModelRef } from "../control/protocol.js";
-import { parseTerminalMouseEvent } from "./mouse-input.js";
+import { runHubSurface } from "./hub-surface.js";
 import { persistentModelHint } from "./persistent.js";
 import { SearchablePicker } from "./searchable-picker.js";
 
@@ -14,14 +14,14 @@ export function choosePersistentModel(
   terminal?: Terminal,
   retry?: StartingModel,
 ): Promise<StartingModel | undefined> {
-  return runNewWorkPicker(terminal, (rows, redraw, finish) => {
+  return runHubSurface(terminal, (tui, finish) => {
     let active = true;
     const previous = retry?.model ? `${retry.model.provider}/${retry.model.id}` : "Pi default";
     const picker = new SearchablePicker([], {
       title: retry ? "Persistent unavailable · choose again" : "Choose a model for Persistent",
       body: retry ? `${previous} doesn't support Persistent. Choose another model or regular mode.` : "Checking Persistent support…",
-      maxRows: rows,
-      requestRender: redraw,
+      maxRows: () => tui.terminal.rows,
+      requestRender: () => tui.requestRender(),
     });
     const regular = { value: "regular", label: "Use regular mode", description: previous };
     const useDefault = { value: "default", label: retry && !retry.model ? "Retry Pi default" : "Pi default", description: "checked at startup" };
@@ -63,38 +63,4 @@ export function choosePersistentModel(
     }
     return { surface: picker, load, dispose: () => { active = false; } };
   });
-}
-
-/** Hub lends its terminal; direct commands and creation retries restore the shell before Work. */
-export async function runNewWorkPicker<T>(
-  terminal: Terminal | undefined,
-  create: (rows: () => number, redraw: () => void, finish: (value?: T) => void) => {
-    surface: Component & Focusable;
-    load(): Promise<void>;
-    dispose(): void;
-  },
-): Promise<T | undefined> {
-  const term = terminal ?? new ProcessTerminal();
-  const tui = new TuiMainScreen(term);
-  let finish!: (value?: T) => void;
-  const choice = new Promise<T | undefined>(resolve => { finish = resolve; });
-  const picker = create(() => term.rows, () => tui.requestRender(), finish);
-  const signal = () => finish();
-  process.once("SIGINT", signal); process.once("SIGTERM", signal);
-  const removeMouse = tui.addInputListener(data => {
-    const mouse = parseTerminalMouseEvent(data);
-    if (!mouse) return undefined;
-    if (mouse.kind === "wheel") picker.surface.handleInput?.(mouse.direction === "up" ? "\x1b[A" : "\x1b[B");
-    return { consume: true };
-  });
-  try {
-    if (!terminal) term.write("\x1b[?1049h");
-    term.clearScreen(); tui.addChild(picker.surface); tui.setFocus(picker.surface); tui.start();
-    void picker.load();
-    return await choice;
-  } finally {
-    picker.dispose(); removeMouse(); tui.stop();
-    process.off("SIGINT", signal); process.off("SIGTERM", signal);
-    if (!terminal) term.write("\x1b[?1049l");
-  }
 }

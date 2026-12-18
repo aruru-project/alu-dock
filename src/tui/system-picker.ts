@@ -2,7 +2,7 @@ import { Key, matchesKey, truncateToWidth, wrapTextWithAnsi, type Component, typ
 import { ControlClientError, type DockClient } from "../control/dock-client.js";
 import type { SystemCandidate, SystemCatalogResult } from "../control/protocol.js";
 import { DocumentReader, safeDocumentText } from "./document-reader.js";
-import { runNewWorkPicker } from "./new-work-picker.js";
+import { runHubSurface } from "./hub-surface.js";
 import { paint } from "./theme.js";
 
 export interface SystemChoice { cwd: string; selection?: SystemCandidate; defaultSaved: boolean }
@@ -102,8 +102,8 @@ export class SystemPicker implements Component, Focusable {
 }
 
 export function chooseSystem(client: SystemClient, cwd: string, terminal?: Terminal, options: SystemPickerOptions = {}): Promise<SystemChoice | undefined> {
-  return runNewWorkPicker(terminal, (rows, redraw, finish) => {
-    const surface = new SystemPicker(client, cwd, rows, redraw, options);
+  return runHubSurface(terminal, (tui, finish) => {
+    const surface = new SystemPicker(client, cwd, () => tui.terminal.rows, () => tui.requestRender(), options);
     surface.onFinish = finish;
     return { surface, load: () => surface.load(true), dispose: () => surface.dispose() };
   });

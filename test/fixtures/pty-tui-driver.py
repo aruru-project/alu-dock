@@ -143,7 +143,7 @@ def main() -> int:
                         pass
                 os.write(fd, b"\x03" if action == "hub-narrow" else b"\x1b")  # Keyboard leave without mutation.
             elif action == "hub-click-leave":
-                y = hub_item_y(40, 120, 7, 8)
+                y = hub_item_y(40, 120, 8, 9)
                 os.write(fd, f"\x1b[<0;30;{y}M".encode("ascii"))
             elif action == "hub-signal":
                 os.kill(pid, signal.SIGTERM)

@@ -37,6 +37,7 @@ import { humanRelativeTime } from "../human-time.js";
 import { humanErrorText } from "../human-control-error.js";
 import { sessionDisplayName } from "../session-display.js";
 import { AluHubBrand } from "./alu-mascot.js";
+import { runCabinet } from "./cabinet.js";
 import { ExtensionTextDialog } from "./extension-text-dialog.js";
 import { mouseTrackingSequences, parseTerminalMouseEvent } from "./mouse-input.js";
 import { paint, selectListTheme } from "./theme.js";
@@ -53,6 +54,7 @@ const SESSION_INVENTORY = "hub:sessions";
 const SETTINGS = "hub:settings";
 const DEVICES = "hub:devices";
 const MACHINES = "hub:machines";
+const CABINET = "hub:cabinet";
 const EXIT_HUB = "hub:exit";
 const MORE_INSTANCES = "hub:instances-more";
 const MORE_SESSIONS = "hub:sessions-more";
@@ -122,7 +124,7 @@ export async function runDockHub(
         inventoryLoaded,
         machines,
       );
-      const selected = await selectMenu(
+      let selected = await selectMenu(
         terminal,
         "Alu Dock Hub",
         `Project · ${terminalSafe(contextCwd)}`,
@@ -130,6 +132,13 @@ export async function runDockHub(
         "↑↓ choose · Enter open · Esc leave Hub",
       );
       if (signalRequested || !selected || selected === EXIT_HUB) return { kind: "exit" };
+      if (selected === CABINET) {
+        const choice = await runCabinet(terminal, client);
+        if (signalRequested) return { kind: "exit" };
+        if (!choice) continue;
+        if (choice !== "new") return choice;
+        selected = NEW_INSTANCE;
+      }
       if (selected === NEW_INSTANCE) {
         const workspace = await chooseWorkspaceDirectory(terminal, client, contextCwd);
         if (signalRequested) return { kind: "exit" };
@@ -307,6 +316,7 @@ export function buildDockHubEntries(
     },
     { value: SETTINGS, label: "Settings", description: "Attachments and Dock role" },
     { value: DEVICES, label: "Devices", description: "Connect and manage remote devices" },
+    { value: CABINET, label: "Cabinet · 内阁", description: "Discuss plans with your Works" },
     { value: EXIT_HUB, label: "Leave Hub", description: "Return to the shell" },
   ];
 }
