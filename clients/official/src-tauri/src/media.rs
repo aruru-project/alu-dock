@@ -8,8 +8,6 @@ use crate::errors::{CommandError, image_error, lifecycle_error};
 use crate::file_delivery::{LocalSaveResult, save_to_picked_file};
 use crate::observation::FollowState;
 use aludock_client_core::PublishedFileDto;
-#[cfg(target_os = "android")]
-use std::io::Read;
 
 pub(crate) const MAX_RENDERABLE_IMAGE_BYTES: u64 =
     aludock_client_core::MAX_ATTACHMENT_PREVIEW_BYTES;

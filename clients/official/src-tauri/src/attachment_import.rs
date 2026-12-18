@@ -14,10 +14,6 @@ use aludock_client_core::{
 use serde::Deserialize;
 use serde::Serialize;
 use serde_json::Value;
-#[cfg(target_os = "android")]
-use std::fs;
-#[cfg(target_os = "android")]
-use std::io::Read;
 use std::sync::{Arc, Mutex};
 use tauri::Emitter;
 #[cfg(target_os = "android")]
