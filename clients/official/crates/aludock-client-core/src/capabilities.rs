@@ -215,6 +215,8 @@ pub(crate) const SYSTEM_TEMPLATES: &[&str] = &[CORE_V2, "system.templates.v1"];
 pub(crate) const HOST_SYSTEM_DEFAULT: &[&str] = &[CORE_V2, "system.host-default.v1"];
 pub(crate) const MODEL_VISIBILITY: &[&str] = &[CORE_V2, "model.visibility.v1"];
 pub(crate) const CHILD_MODELS: &[&str] = &[CORE_V2, "model.children.v1"];
+pub(crate) const MODEL_INPUTS_V1: &str = "model.capabilities.v1";
+pub(crate) const MODEL_INPUTS: &[&str] = &[CORE_V2, MODEL_INPUTS_V1];
 /// The Host takes `assistant` on `instance.create` and `system.default.set` (card #295).
 pub(crate) const INSTANCE_ASSISTANT_V1: &str = "instance.assistant.v1";
 /// The assistant's persona, notes, preview and conversations; only Main offers them.

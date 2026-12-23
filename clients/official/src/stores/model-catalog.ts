@@ -43,14 +43,14 @@ export const useModelCatalogStore = defineStore('model-catalog', () => {
     flight.request = getModelVisibility(context, targetHostId).then((answer) => {
       // A save confirmed during this read is the Machine's newer hidden list; the models still come from the read.
       const result = flight.savedHidden ? { ...answer, hidden: flight.savedHidden, fileProblem: undefined } : answer
-      catalogs.value.set(key, { state: 'ready', result })
+      if (flights.get(key) === flight) catalogs.value.set(key, { state: 'ready', result })
       return result
     }, (cause: unknown) => {
       const code = cause && typeof cause === 'object' && 'code' in cause ? cause.code : ''
       // Keep what the cache holds now (including saves applied meanwhile), not a snapshot from before the read.
-      catalogs.value.set(key, { state: code === 'capability_missing' ? 'unsupported' : 'failed', result: catalogs.value.get(key)?.result, error: cause })
+      if (flights.get(key) === flight) catalogs.value.set(key, { state: code === 'capability_missing' ? 'unsupported' : 'failed', result: catalogs.value.get(key)?.result, error: cause })
       throw cause
-    }).finally(() => { flights.delete(key) })
+    }).finally(() => { if (flights.get(key) === flight) flights.delete(key) })
     flights.set(key, flight)
     return flight.request
   }
@@ -67,5 +67,13 @@ export const useModelCatalogStore = defineStore('model-catalog', () => {
     }
   }
 
-  return { catalogs, forTarget, read, applyHidden }
+  function invalidate(connectionId: string) {
+    for (const key of catalogs.value.keys()) {
+      if ((JSON.parse(key) as [string, string | null])[0] !== connectionId) continue
+      catalogs.value.delete(key)
+      flights.delete(key)
+    }
+  }
+
+  return { catalogs, forTarget, read, applyHidden, invalidate }
 })

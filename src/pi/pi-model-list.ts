@@ -1,9 +1,11 @@
-import { getSupportedThinkingLevels, type Model, type Api } from "@earendil-works/pi-ai";
+import { canRouteCodexInputs, getSupportedThinkingLevels, type Model, type Api } from "@earendil-works/pi-ai";
 import { getPersistentCapability } from "@earendil-works/pi-coding-agent";
 import type { DescribedModel } from "../worker/dock-tools-client.js";
+import { modelKey } from "../core/model-capabilities.js";
 import type { AgentModelInfo } from "../core/agent-worker.js";
 import type { ModelSpeedTier } from "../core/model-speed.js";
 import {
+  type ModelCapabilitiesResult, type ModelCapabilityChange, type ModelCapabilityInfo,
   MAX_MODEL_ID_CHARS,
   MAX_MODEL_LIST_BYTES,
   MAX_MODEL_LIST_ITEMS,
@@ -31,7 +33,7 @@ export function describePiModel(model: Model<Api>): DescribedModel {
 /** Pi's selectable models in picker order (provider, then display name), within the protocol's model-list bounds. */
 export function projectPiModelList(available: readonly Model<Api>[], speeds?: (model: Model<Api>) => ModelSpeedTier[]): PiModelListBody {
   const models = available
-    .filter((model) => validReference(model.provider, MAX_MODEL_PROVIDER_CHARS) && validReference(model.id, MAX_MODEL_ID_CHARS))
+    .filter(validModel)
     .map((model) => ({
       provider: model.provider,
       id: model.id,
@@ -41,7 +43,32 @@ export function projectPiModelList(available: readonly Model<Api>[], speeds?: (m
       ...(speeds === undefined ? {} : { speedTiers: speeds(model) }),
     }))
     .sort((left, right) => left.provider.localeCompare(right.provider) || left.name.localeCompare(right.name) || left.id.localeCompare(right.id));
-  const projected: AgentModelInfo[] = [];
+  return boundedList(models);
+}
+
+/** Settings show all eligible channels, including hidden models. Keep an
+ * unavailable saved channel editable even when its extension is not loaded. */
+export function projectPiCapabilities(available: readonly Model<Api>[], settings: readonly ModelCapabilityChange[]): ModelCapabilitiesResult {
+  const rows = new Map<string, ModelCapabilityInfo>();
+  for (const { provider, id, persistent = false, agentMessage = false } of settings) {
+    rows.set(modelKey({ provider, id }), { provider, id, persistent, agentMessage });
+  }
+  for (const model of available) {
+    if (!validModel(model) || !canRouteCodexInputs(model)) continue;
+    rows.set(modelKey(model), {
+      provider: model.provider, id: model.id, name: displayName(model.name, model.id),
+      persistent: !!getPersistentCapability(model), agentMessage: model.codexInputs?.agentMessage === true,
+    });
+  }
+  return boundedList([...rows.values()]);
+}
+
+function validModel(model: Model<Api>): boolean {
+  return validReference(model.provider, MAX_MODEL_PROVIDER_CHARS) && validReference(model.id, MAX_MODEL_ID_CHARS);
+}
+
+function boundedList<T>(models: T[]) {
+  const projected: T[] = [];
   let bytes = 2;
   for (const model of models.slice(0, MAX_MODEL_LIST_ITEMS)) {
     const itemBytes = Buffer.byteLength(JSON.stringify(model), "utf8") + (projected.length === 0 ? 0 : 1);

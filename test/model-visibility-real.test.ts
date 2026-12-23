@@ -26,6 +26,11 @@ test("Main's model lists: hiding a model leaves every picker, and the child Work
   const mainStateRoot = join(root, "main-dock-state");
   await Promise.all([cwd, mainAgent, subAgent, join(root, "main-sessions"), join(root, "sub-sessions")].map((path) => mkdir(path, { recursive: true })));
   await writeFile(join(mainAgent, "auth.json"), JSON.stringify({ openai: { type: "api_key", key: "unused-no-model" } }));
+  const relay = { provider: "new-relay", id: "new-model" };
+  await writeFile(join(mainAgent, "models.json"), JSON.stringify({ providers: {
+    [relay.provider]: { api: "openai-responses", apiKey: "unused", baseUrl: "http://127.0.0.1:1/v1",
+      models: [{ id: relay.id, name: "Local test", reasoning: true, input: ["text"], contextWindow: 64_000, maxTokens: 4_096 }] },
+  } }));
   // Extensions start Pi through process.argv[1]; in the model listing process it must be Pi's CLI,
   // or such an extension would start the listing process again and again.
   const launches = join(root, "extension-launch-targets.txt");
@@ -42,7 +47,7 @@ export default function() { appendFileSync(${JSON.stringify(launches)}, process.
   const service = new ModelServiceProcess({ agentDir: mainAgent, stateDirectory: mainStateRoot, environment: { ...env, PI_CODING_AGENT_DIR: mainAgent } });
   context.after(() => service.stop());
   await service.start();
-  const catalog = createPiModelCatalogReader({ agentDir: mainAgent, homeDir: home, environment: async () => ({ ...env, PI_CODING_AGENT_DIR: mainAgent }) });
+  const catalog = createPiModelCatalogReader({ agentDir: mainAgent, modelCapabilities: () => service.modelCapabilities.current, homeDir: home, environment: async () => ({ ...env, PI_CODING_AGENT_DIR: mainAgent }) });
   const visibility = new ModelVisibilityService(new ModelVisibilityStore(mainStateRoot), catalog);
   const childModels = new ChildModelsService(new ChildModelsStore(mainStateRoot), catalog, visibility);
   const mainState = new MainMachineState(join(root, "main-machines"), "Main");
@@ -55,7 +60,7 @@ export default function() { appendFileSync(${JSON.stringify(launches)}, process.
   const mainRegistry = new DockRegistry((input) => createPiInstance({ ...input, agentDir: mainAgent, sessionDir: join(root, "main-sessions"), workerEnvironment: { ...env, PI_CODING_AGENT_DIR: mainAgent }, modelHostPort: service }));
   const controller = new MainMachineController({ state: mainState, settingsState: settings, bindAddress: "127.0.0.1",
     mainHostEpoch: mainRegistry.hostEpoch, localSnapshots: () => mainRegistry.list(), models: { service, visibility, childModels } });
-  const main = new DockHost({ socketPath: join(root, "main.sock"), registry: mainRegistry, remoteInstances: controller, modelVisibility: visibility, childModels, childModelsEditor: childModels });
+  const main = new DockHost({ socketPath: join(root, "main.sock"), registry: mainRegistry, remoteInstances: controller, modelCapabilities: service.capabilityStore.editor(catalog), modelVisibility: visibility, childModels, childModelsEditor: childModels });
   // Built as the SubHost Host builds itself in src/cli.ts.
   const subHostEpoch = randomUUID();
   let subRegistry!: DockRegistry;
@@ -87,6 +92,25 @@ export default function() { appendFileSync(${JSON.stringify(launches)}, process.
     const work = await client.create(cwd, "Picker", undefined, undefined, laptop.hostId);
     const full = await client.models(work.id);
     assert.equal(await listed(work.id), true);
+
+    // A new model/channel used to require an engine release. An edit on Main
+    // reaches an already-open remote Work and a newly created one.
+    await client.setModel(work.id, relay.provider, relay.id);
+    const offered = async () => (await client.modelCapabilities()).models.find(item => item.provider === relay.provider);
+    assert.deepEqual(await offered(), { ...relay, name: "Local test", persistent: false, agentMessage: false });
+    await client.setModelCapabilities([{ ...relay, persistent: true }]);
+    await waitFor(async () => (await client.status(work.id)).executor.persistent?.enabled === false);
+    await client.setPersistent(work.id, true);
+    const fresh = await client.create(cwd, "New Work", undefined, undefined, laptop.hostId, { model: relay, persistent: true });
+    assert.equal(fresh.executor.persistent?.enabled, true);
+    assert.deepEqual((await client.modelVisibility()).models.find(item => item.provider === relay.provider)?.persistent, { overridesThinking: true });
+    await client.setModelCapabilities([{ ...relay, agentMessage: true }]);
+    assert.deepEqual(await offered(), { ...relay, name: "Local test", persistent: true, agentMessage: true });
+    await client.setModelCapabilities([{ ...relay, persistent: false }]);
+    // Re-enabling support right away must not leave existing sessions switched on.
+    await client.setModelCapabilities([{ ...relay, persistent: true }]);
+    await waitFor(async () => (await client.status(work.id)).executor.persistent?.enabled === false);
+    assert.equal((await client.status(fresh.id)).executor.persistent?.enabled, false);
 
     // Hidden from the SubHost's page, it is gone from both machines' pickers: there is one list.
     assert.deepEqual((await client.setModelVisibility([hiddenModel], laptop.hostId)).hidden, [hiddenModel]);

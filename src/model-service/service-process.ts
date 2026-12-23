@@ -1,6 +1,8 @@
 import { homedir } from "node:os";
 import { fileURLToPath } from "node:url";
 
+import type { ModelCapabilityFeed } from "../core/model-capabilities.js";
+import { ModelCapabilityStore } from "./capabilities.js";
 import { SupervisedService } from "../control/service-supervisor.js";
 import { captureWorkspaceShellEnvironment } from "../platform/workspace-shell-environment.js";
 import type { ModelAuthRequest, ModelAuthResult, ModelAuthState, ModelConfiguration, ModelServiceRequest } from "./protocol.js";
@@ -8,6 +10,7 @@ import { MODEL_SERVICE_AGENT_DIR_ENV, MODEL_SERVICE_STATE_DIR_ENV } from "./serv
 
 /** What a Host offers its Workers for model access: Main's configuration and credentials. */
 export interface ModelHostPort {
+  readonly modelCapabilities?: ModelCapabilityFeed;
   configuration(signal: AbortSignal): Promise<ModelConfiguration>;
   authState(signal: AbortSignal): Promise<ModelAuthState>;
   auth(request: ModelAuthRequest, signal: AbortSignal): Promise<ModelAuthResult>;
@@ -50,8 +53,11 @@ const DEFAULT_ENTRY = fileURLToPath(new URL("./service-entry.js", import.meta.ur
  */
 export class ModelServiceProcess implements ModelHostPort {
   private readonly service: SupervisedService;
+  readonly capabilityStore: ModelCapabilityStore;
+  get modelCapabilities(): ModelCapabilityFeed { return this.capabilityStore.feed; }
 
   constructor(options: ModelServiceProcessOptions) {
+    this.capabilityStore = new ModelCapabilityStore(options.stateDirectory);
     this.service = new SupervisedService({
       label: "The model service on Main",
       entry: options.entry ?? DEFAULT_ENTRY,

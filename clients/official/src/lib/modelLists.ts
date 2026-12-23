@@ -1,4 +1,4 @@
-import type { ModelInfo, ModelRef } from './types'
+import type { ModelCapabilityChange, ModelInfo, ModelRef } from './types'
 
 /** One row of the Host settings model lists. */
 export interface ModelListRow {
@@ -16,6 +16,34 @@ export function modelKey(model: ModelRef) {
 
 function row(model: ModelRef, info?: ModelInfo): ModelListRow {
   return { key: modelKey(model), provider: model.provider, id: model.id, name: info?.name || model.id, unavailable: !info }
+}
+
+/** A save or a retained draft changes individual switches, never another device's other edits. */
+export function applyCapabilityChanges(base: ModelCapabilityChange[], changes: ModelCapabilityChange[]) {
+  const rows = new Map(base.map(row => [modelKey(row), row]))
+  for (const change of changes) {
+    const key = modelKey(change)
+    rows.set(key, { ...rows.get(key), ...change })
+  }
+  return [...rows.values()]
+}
+
+export function capabilityChanges(saved: readonly ModelCapabilityChange[], draft: readonly ModelCapabilityChange[], uncertain?: readonly ModelCapabilityChange[]) {
+  const original = new Map(saved.map(row => [modelKey(row), row]))
+  // If the previous reply was lost, even a switch restored to its old value
+  // must be sent again. Leave every other device's unrelated edits alone.
+  const unconfirmed = uncertain && new Map(uncertain.map(row => [modelKey(row), row]))
+  const changes: ModelCapabilityChange[] = []
+  for (const model of draft) {
+    const key = modelKey(model)
+    const before = original.get(key)
+    const pending = unconfirmed?.get(key)
+    const change: ModelCapabilityChange = { provider: model.provider, id: model.id }
+    if (pending?.persistent !== undefined || model.persistent !== before?.persistent) change.persistent = model.persistent
+    if (pending?.agentMessage !== undefined || model.agentMessage !== before?.agentMessage) change.agentMessage = model.agentMessage
+    if (change.persistent !== undefined || change.agentMessage !== undefined) changes.push(change)
+  }
+  return changes
 }
 
 /** Splits the machine's models into the shown and hidden columns for one draft of the hidden list. */

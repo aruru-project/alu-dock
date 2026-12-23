@@ -2,6 +2,7 @@ import { readFile } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
 
 import type { AgentModelInfo } from "../core/agent-worker.js";
+import { modelKey } from "../core/model-capabilities.js";
 import { writePrivateStateFile } from "../platform/private-state.js";
 import {
   MAX_HIDDEN_MODELS_BYTES,
@@ -30,9 +31,14 @@ export interface ModelVisibilityPort {
   set(hidden: readonly ModelRef[]): Promise<ModelVisibilitySetResult>;
 }
 
+export { modelKey };
+
+/** Only machines that accept Main's input overrides can offer them for new Works. */
+export type CatalogInputs = "main" | "defaults";
+
 /** The models a new Work on this machine can select, produced by the Agent adapter without a Work. */
 export interface ModelCatalogReader {
-  read(): Promise<ModelList>;
+  read(inputs?: CatalogInputs): Promise<ModelList>;
 }
 
 export interface HiddenModelsFile {
@@ -46,9 +52,9 @@ export function modelVisibilityStateRoot(catalogPath: string): string {
   return dirname(resolve(catalogPath));
 }
 
-/** A model list setting on Main could not be read or saved: the hidden list or the child Work list. */
+/** Main could not read or save a model setting. */
 export class ModelVisibilityError extends Error {
-  constructor(readonly code: "model_catalog_unavailable" | "model_visibility_write_failed" | "child_models_write_failed", message: string, readonly retryable: boolean, options?: ErrorOptions) {
+  constructor(readonly code: "model_catalog_unavailable" | "model_visibility_write_failed" | "child_models_write_failed" | "model_capabilities_write_failed", message: string, readonly retryable: boolean, options?: ErrorOptions) {
     super(message, options);
     this.name = "ModelVisibilityError";
   }
@@ -124,23 +130,19 @@ export class ModelVisibilityService implements ModelVisibilityPort {
     return this.store.read();
   }
 
-  async get(): Promise<ModelVisibilityResult> {
-    const [catalog, file] = await Promise.all([this.readCatalog(), this.store.read()]);
+  async get(inputs: CatalogInputs = "main"): Promise<ModelVisibilityResult> {
+    const [catalog, file] = await Promise.all([readModelCatalog(this.catalog, inputs), this.store.read()]);
     return { ...catalog, hidden: file.hidden, ...(file.problem === undefined ? {} : { fileProblem: file.problem }) };
   }
 
   async set(hidden: readonly ModelRef[]): Promise<ModelVisibilitySetResult> {
     return { hidden: await this.store.write(hidden) };
   }
-
-  private readCatalog(): Promise<ModelList> {
-    return readModelCatalog(this.catalog);
-  }
 }
 
-export async function readModelCatalog(catalog: ModelCatalogReader): Promise<ModelList> {
+export async function readModelCatalog(catalog: ModelCatalogReader, inputs: CatalogInputs = "main"): Promise<ModelList> {
   try {
-    return await catalog.read();
+    return await catalog.read(inputs);
   } catch (error) {
     throw new ModelVisibilityError("model_catalog_unavailable", "暂时读不到这台机器上可选的模型。请稍后再试；如果一直这样，请确认这台机器上能正常新建 Work。", true, { cause: error });
   }
@@ -167,9 +169,5 @@ function normalizeHiddenModels(hidden: readonly ModelRef[]): ModelRef[] {
 function formatHiddenModelsFile(hidden: readonly ModelRef[]): string {
   if (hidden.length === 0) return "{\n  \"hiddenModels\": []\n}\n";
   return `{\n  "hiddenModels": [\n${hidden.map((model) => `    ${JSON.stringify({ provider: model.provider, id: model.id })}`).join(",\n")}\n  ]\n}\n`;
-}
-
-export function modelKey(model: ModelRef): string {
-  return `${model.provider}\u0000${model.id}`;
 }
 
