@@ -96,7 +96,8 @@ export const useModelListsStore = defineStore('model-lists', () => {
   async function runSave<T extends Omit<CapabilitySave, 'state' | 'message' | 'acknowledged'> | Omit<SystemSave, 'state' | 'message' | 'acknowledged'> | Omit<ModelListSave, 'state' | 'message' | 'acknowledged'>>(
     identity: T, run: (submission: T) => Promise<void>,
   ) {
-    if (saves.value.get(identity.key)?.state === 'pending') return
+    const previous = saves.value.get(identity.key)
+    if (previous?.state === 'pending') return
     const submission = reactive({ ...identity, state: 'pending', message: '正在保存，关闭设置不会取消保存。', acknowledged: false }) as T & HostSettingSave
     saves.value.set(identity.key, submission)
     try {
@@ -106,10 +107,12 @@ export const useModelListsStore = defineStore('model-lists', () => {
     } catch (cause) {
       const unknown = !!cause && typeof cause === 'object'
         && (('code' in cause && cause.code === 'effect_unknown') || ('outcomeUnknown' in cause && cause.outcomeUnknown === true))
-      submission.state = unknown ? 'unknown' : 'failed'
+      // Refusing a retry doesn't resolve the earlier unconfirmed switches.
+      const unresolved = identity.list === 'capabilities' && previous?.state === 'unknown'
+      submission.state = unknown || unresolved ? 'unknown' : 'failed'
       submission.message = unknown
         ? '连接中断，没收到保存结果。'
-        : userErrorMessage(cause, outcomes[identity.list].failed)
+        : userErrorMessage(cause, outcomes[identity.list].failed) + (unresolved ? ' 上次的保存结果仍未确认。' : '')
     }
   }
 

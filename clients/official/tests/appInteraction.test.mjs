@@ -1459,8 +1459,17 @@ try {
     await click(dialog(), '保存')
     assert.deepEqual(calls.findLast(call => call.command === 'set_model_capabilities').args.changes, [{ ...luna, persistent: true }])
     assert.equal(flag('原生 Agent 消息').props.checked, true)
+    // A reply was lost after Main applied the change. Returning to the last
+    // known value and saving used to send an empty patch, leaving Main on the opposite setting.
+    saveModelCapabilitiesNative = async () => { throw { code: 'effect_unknown', outcomeUnknown: true } }
+    flag('持续模式').props.onChange(); await settle()
+    await click(dialog(), '保存')
+    flag('持续模式').props.onChange(); await settle()
+    saveModelCapabilitiesNative = async () => ({ changes: [{ ...luna, persistent: true }] })
+    await click(dialog(), '保存')
+    assert.deepEqual(calls.findLast(call => call.command === 'set_model_capabilities').args.changes, [{ ...luna, persistent: true }])
     await click(dialog(), '关闭')
-    console.log('PASS: reopening and retrying a failed capability save keeps another client’s change to the other switch')
+    console.log('PASS: retrying a failed or unconfirmed capability save submits the desired switch and keeps another client’s edit')
 
     machinesFixture = [{ hostId: 'main', name: '工作站', kind: 'main', available: true }, { hostId: 'sub', name: '笔记本', kind: 'subhost', available: true }]
     const chosen = { kind: 'dock-template', name: 'review.json' }

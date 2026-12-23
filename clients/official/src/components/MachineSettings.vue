@@ -103,8 +103,11 @@ function save() {
   if (!active.value.canSave) return
   const connection = requireConnectionContext(app)
   const hostName = app.activeHost?.displayName ?? '本机'
-  if (section.value === 'capabilities') void submissions.saveCapabilities(connection, `${hostName} · 模型能力`, capabilityChanges(capabilities.saved, capabilities.draft))
-  else if (section.value === 'children') void submissions.saveChildren(connection, `${hostName} · 子 Work 模型名单`, children.draft)
+  if (section.value === 'capabilities') {
+    const last = capabilities.submission
+    const patch = capabilityChanges(capabilities.saved, capabilities.draft, last?.state === 'unknown' ? last.models : undefined)
+    void submissions.saveCapabilities(connection, `${hostName} · 模型能力`, patch)
+  } else if (section.value === 'children') void submissions.saveChildren(connection, `${hostName} · 子 Work 模型名单`, children.draft)
   else void submissions.saveHidden(connection, `${hostName} · 隐藏模型`, hidden.draft)
 }
 

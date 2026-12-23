@@ -28,14 +28,19 @@ export function applyCapabilityChanges(base: ModelCapabilityChange[], changes: M
   return [...rows.values()]
 }
 
-export function capabilityChanges(saved: readonly ModelCapabilityChange[], draft: readonly ModelCapabilityChange[]) {
+export function capabilityChanges(saved: readonly ModelCapabilityChange[], draft: readonly ModelCapabilityChange[], uncertain?: readonly ModelCapabilityChange[]) {
   const original = new Map(saved.map(row => [modelKey(row), row]))
+  // If the previous reply was lost, even a switch restored to its old value
+  // must be sent again. Leave every other device's unrelated edits alone.
+  const unconfirmed = uncertain && new Map(uncertain.map(row => [modelKey(row), row]))
   const changes: ModelCapabilityChange[] = []
   for (const model of draft) {
-    const before = original.get(modelKey(model))
+    const key = modelKey(model)
+    const before = original.get(key)
+    const pending = unconfirmed?.get(key)
     const change: ModelCapabilityChange = { provider: model.provider, id: model.id }
-    if (model.persistent !== before?.persistent) change.persistent = model.persistent
-    if (model.agentMessage !== before?.agentMessage) change.agentMessage = model.agentMessage
+    if (pending?.persistent !== undefined || model.persistent !== before?.persistent) change.persistent = model.persistent
+    if (pending?.agentMessage !== undefined || model.agentMessage !== before?.agentMessage) change.agentMessage = model.agentMessage
     if (change.persistent !== undefined || change.agentMessage !== undefined) changes.push(change)
   }
   return changes
