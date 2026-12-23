@@ -14,7 +14,9 @@ import { InMemoryCredentialStore } from "@earendil-works/pi-ai";
 
 import { configurePiNetwork } from "./configure-pi-network.js";
 import { DEFAULT_MODEL_SPEED_SUPPORT, supportedModelSpeeds, type ModelSpeedSupport } from "../core/model-speed.js";
-import { projectPiModelList, type PiModelListBody } from "./pi-model-list.js";
+import { projectPiCapabilities, projectPiModelList } from "./pi-model-list.js";
+import { piModelInputs } from "./pi-model-capabilities.js";
+import type { ModelCapabilityChange } from "../control/protocol.js";
 
 export type PiLoginInteraction = Parameters<ModelRuntime["login"]>[2];
 export type PiLoginType = Parameters<ModelRuntime["login"]>[1];
@@ -135,11 +137,15 @@ export async function inspectPiEnvironment(options: PiEnvironmentOptions = {}): 
  * The models a new Work on this computer can select, in the same list shape a Work reports.
  * It applies Pi's process-wide network setup like a Worker, so call it only from its own process.
  */
-export async function listAvailablePiModels(options: PiEnvironmentOptions = {}, speedSupport: ModelSpeedSupport = DEFAULT_MODEL_SPEED_SUPPORT): Promise<PiModelListBody> {
-  const environment = await openPiEnvironment(options);
+export async function listAvailablePiModels(options: PiEnvironmentOptions, speedSupport: ModelSpeedSupport = DEFAULT_MODEL_SPEED_SUPPORT, settings: readonly ModelCapabilityChange[] = []) {
+  const environment = await openPiEnvironment(options, settings);
   try {
     configurePiNetwork(environment.settings);
-    return projectPiModelList(await environment.runtime.getAvailable(), model => supportedModelSpeeds(speedSupport, model));
+    const available = await environment.runtime.getAvailable();
+    return {
+      body: projectPiModelList(available, model => supportedModelSpeeds(speedSupport, model)),
+      capabilities: projectPiCapabilities(available, settings),
+    };
   } finally {
     environment.close();
   }
@@ -197,7 +203,7 @@ export async function installPiPackage(
   return { source, agentDir };
 }
 
-async function openPiEnvironment(options: PiEnvironmentOptions): Promise<{
+async function openPiEnvironment(options: PiEnvironmentOptions, inputs?: readonly ModelCapabilityChange[]): Promise<{
   agentDir: string;
   settings: SettingsManager;
   runtime: ModelRuntime;
@@ -212,6 +218,7 @@ async function openPiEnvironment(options: PiEnvironmentOptions): Promise<{
   const modelRuntime = options.modelsFromMain
     ? await ModelRuntime.create({ credentials: new InMemoryCredentialStore(), modelsPath: null, allowModelNetwork: false })
     : await ModelRuntime.create({
+      resolveCodexInputs: inputs && piModelInputs(inputs),
       authPath: join(agentDir, "auth.json"),
       modelsPath: join(agentDir, "models.json"),
       allowModelNetwork: false,

@@ -365,6 +365,11 @@ export class PiAgentAdapter {
   get modelFallbackMessage(): string | undefined { return this.options.runtime.modelFallbackMessage; }
   getGitBranch(): string | undefined { return this.requireActive().gitBranchObserver?.branch; }
   currentSession(): AgentSession { return this.requireActive().session; }
+
+  modelCapabilitiesChanged(): void {
+    this.active?.session.persistent.modelChanged();
+    this.staged?.session.persistent.modelChanged();
+  }
   getExtensionCommandNames(): string[] {
     return this.requireActive().session.extensionRunner.getRegisteredCommands()
       .map((command) => command.invocationName)
@@ -1374,6 +1379,7 @@ export class PiAgentAdapter {
       bashTasks: new Set(),
       deferredBash: new Set(),
     };
+    session.persistent.modelChanged();
     session.persistent.onChange = () => {
       if (token.active) this.publishFromBinding(binding, { type: "dock_model_state_changed" });
     };

@@ -24,6 +24,8 @@ pub struct HostInfo {
     pub supports_create_directory: bool,
     #[serde(skip)]
     pub supports_persistent: bool,
+    #[serde(skip)]
+    pub supports_model_capabilities: bool,
     pub state: String,
     pub host: HostIdentity,
     pub catalog: Value,
@@ -84,6 +86,10 @@ impl DockClient {
             .capabilities
             .iter()
             .any(|capability| capability == capabilities::PERSISTENT_V1);
+        result.supports_model_capabilities = hello
+            .capabilities
+            .iter()
+            .any(|capability| capability == capabilities::MODEL_INPUTS_V1);
         Ok(result)
     }
 }

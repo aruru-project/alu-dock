@@ -20,6 +20,7 @@ import { MainMachineController } from "../../src/control/machine-transport.js";
 import { MainMachineDockToolsAuthority, MainMachineDockToolsPort } from "../../src/control/main-machine-dock-tools.js";
 import { ProjectTrustCoordinator } from "../../src/control/project-trust.js";
 import { createPiInstance, resolvePiReopenTarget } from "../../src/pi/create-pi-instance.js";
+import { createPiModelCatalogReader } from "../../src/pi/pi-model-catalog.js";
 import { ModelServiceProcess } from "../../src/model-service/service-process.js";
 import { AssistantServiceProcess } from "../../src/assistant/service-process.js";
 import type { ExtractionTiming } from "../../src/assistant/extraction.js";
@@ -142,7 +143,10 @@ export function nativeTeamHost(root: string, options: NativeTeamOptions) {
           isResidentAssistant: (id) => registry.isResidentAssistant(id),
         });
       }
-      team.host = new DockHost({ socketPath: join(root, "dock.sock"), registry, initialize: () => registry.initializeCatalog(), ...(options.mainDockTools ? { remoteInstances: controller } : {}), childModels: new ChildModelsStore(root), ...(assistantService === undefined ? {} : { assistant: assistantService }), ...(attachmentService === undefined ? {} : { attachmentService }) });
+      const modelCapabilities = modelService?.capabilityStore.editor(createPiModelCatalogReader({
+        agentDir, homeDir: home, environment: async () => environment, modelCapabilities: () => modelService.modelCapabilities.current,
+      }));
+      team.host = new DockHost({ socketPath: join(root, "dock.sock"), registry, modelCapabilities, initialize: () => registry.initializeCatalog(), ...(options.mainDockTools ? { remoteInstances: controller } : {}), childModels: new ChildModelsStore(root), ...(assistantService === undefined ? {} : { assistant: assistantService }), ...(attachmentService === undefined ? {} : { attachmentService }) });
       await team.host.start();
       team.client = new DockClient({ socketPath: join(root, "dock.sock"), timeoutMs: 5_000, longMutationTimeoutMs: 10_000 });
       if (assistantService !== undefined) await team.assistantWork();

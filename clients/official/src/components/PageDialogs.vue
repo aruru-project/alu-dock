@@ -186,10 +186,10 @@ const appBuildIdentity = import.meta.env.VITE_ALUDOCK_BUILD_IDENTITY
   .app-settings-surface { width: 100%; height: min(92vh, 760px); min-height: 0; border-right: 0; border-bottom: 0; border-left: 0; border-radius: 18px 18px 0 0; }
 }
 /* Host 设置 edits settings kept on one machine; it needs room for two model lists. */
-.machine-settings-surface { position: relative; display: grid; width: min(980px, calc(100vw - 48px)); height: min(720px, calc(100vh - 48px)); min-height: 480px; grid-template-rows: 68px minmax(0, 1fr) auto; overflow: hidden; border: 1px solid var(--alu-border); border-radius: 16px; background: var(--alu-window-bg); box-shadow: var(--alu-settings-shadow); }
+.machine-settings-surface { position: relative; display: grid; width: min(980px, calc(100vw - 48px)); height: min(720px, calc(100vh - 48px)); min-height: 0; grid-template-rows: 68px minmax(0, 1fr) auto; overflow: hidden; border: 1px solid var(--alu-border); border-radius: 16px; background: var(--alu-window-bg); box-shadow: var(--alu-settings-shadow); }
 .machine-settings-surface::before { position: absolute; z-index: 2; top: 0; right: 0; left: 0; height: 1px; background: linear-gradient(90deg, transparent 4%, var(--alu-window-edge-glint) 30%, var(--alu-accent) 75%, transparent 96%); content: ''; opacity: .64; pointer-events: none; }
 @media (max-width: 640px) {
-  .machine-settings-surface { width: 100%; height: min(94vh, 820px); min-height: 0; border-right: 0; border-bottom: 0; border-left: 0; border-radius: 18px 18px 0 0; }
+  .machine-settings-surface { width: 100%; height: min(94vh, 820px); border-right: 0; border-bottom: 0; border-left: 0; border-radius: 18px 18px 0 0; }
 }
 /* The assistant's page: her documents need room to read and write. */
 .assistant-surface { position: relative; display: grid; width: min(980px, calc(100vw - 48px)); height: min(760px, calc(100vh - 48px)); min-height: 480px; grid-template-rows: 68px minmax(0, 1fr) auto; overflow: hidden; border: 1px solid var(--alu-border); border-radius: 16px; background: var(--alu-window-bg); box-shadow: var(--alu-settings-shadow); }

@@ -245,6 +245,8 @@ pub fn run() {
             work::set_model_visibility,
             work::host_system_default,
             work::set_host_system_default,
+            work::model_capabilities,
+            work::set_model_capabilities,
             work::child_models,
             work::set_child_models,
             work::assistant_info,

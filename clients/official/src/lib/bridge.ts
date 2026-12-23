@@ -43,6 +43,9 @@ import type {
   ModelsResult,
   ModelVisibilityResult,
   ModelVisibilitySetResult,
+  ModelCapabilityChange,
+  ModelCapabilitiesResult,
+  ModelCapabilitiesSetResult,
   ChildModelsResult,
   ChildModelsSetResult,
   NativeMedia,
@@ -628,6 +631,14 @@ export async function getModelVisibility(context: ConnectionContext, targetHostI
 
 export async function setModelVisibility(hidden: ModelRef[], context: ConnectionContext, targetHostId?: string): Promise<ModelVisibilitySetResult> {
   return native<ModelVisibilitySetResult>('set_model_visibility', { ...context, targetHostId: targetHostId ?? null, hidden })
+}
+
+export async function getModelCapabilities(context: ConnectionContext): Promise<ModelCapabilitiesResult> {
+  return native<ModelCapabilitiesResult>('model_capabilities', { ...context })
+}
+
+export async function setModelCapabilities(changes: ModelCapabilityChange[], context: ConnectionContext): Promise<ModelCapabilitiesSetResult> {
+  return native<ModelCapabilitiesSetResult>('set_model_capabilities', { ...context, changes })
 }
 
 /** The list exists only on Main, so there is no machine to choose. */

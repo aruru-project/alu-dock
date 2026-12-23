@@ -183,6 +183,7 @@ class AssistantAgent implements WorkerAgent {
   private onDisk = false;
   private disposed: Promise<AgentCleanupResult> | undefined;
   private readonly unsubscribeSpeedSupport: () => void;
+  private readonly unsubscribeCapabilities?: () => void;
 
   constructor(
     private readonly cwd: string,
@@ -253,6 +254,7 @@ class AssistantAgent implements WorkerAgent {
       onEvent: event => this.observe(event),
     });
     this.engine.persistent.onChange = () => this.publish({ type: "dock_model_state_changed" });
+    this.unsubscribeCapabilities = host.modelCapabilities?.subscribe(() => this.engine.persistent.modelChanged());
   }
 
   get persistedName(): string | undefined { return this.session.getSessionName(); }
@@ -494,6 +496,7 @@ class AssistantAgent implements WorkerAgent {
     this.disposed ??= (async () => {
       const cleanupErrors: string[] = [];
       this.unsubscribeSpeedSupport();
+      this.unsubscribeCapabilities?.();
       this.reminders.stop();
       this.extensions.abortCommands();
       try { await this.engine.dispose(); } catch (error) { cleanupErrors.push(`abort: ${error instanceof Error ? error.message : String(error)}`); }
@@ -664,7 +667,7 @@ class AssistantAgent implements WorkerAgent {
       invoke: (request) => this.desk.invoke(request),
       thinkingLevel: () => this.thinkingLevel,
       modelFacts: () => ({
-        ...(this.model === undefined ? {} : { current: describePiModel(this.model) }),
+        ...(this.model === undefined ? {} : { current: describePiModel(this.models.streamModel(this.model)) }),
         describe: (ref) => { const model = this.models.getModel(ref.provider, ref.id); return model ? describePiModel(model) : undefined; },
       }),
     };

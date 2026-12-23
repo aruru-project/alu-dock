@@ -2,6 +2,8 @@ import { readFile } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
 
 import type { AgentModelInfo } from "../core/agent-worker.js";
+import { modelKey } from "../core/model-capabilities.js";
+export { modelKey };
 import { writePrivateStateFile } from "../platform/private-state.js";
 import {
   MAX_HIDDEN_MODELS_BYTES,
@@ -48,7 +50,7 @@ export function modelVisibilityStateRoot(catalogPath: string): string {
 
 /** A model list setting on Main could not be read or saved: the hidden list or the child Work list. */
 export class ModelVisibilityError extends Error {
-  constructor(readonly code: "model_catalog_unavailable" | "model_visibility_write_failed" | "child_models_write_failed", message: string, readonly retryable: boolean, options?: ErrorOptions) {
+  constructor(readonly code: "model_catalog_unavailable" | "model_visibility_write_failed" | "child_models_write_failed" | "model_capabilities_write_failed", message: string, readonly retryable: boolean, options?: ErrorOptions) {
     super(message, options);
     this.name = "ModelVisibilityError";
   }
@@ -167,9 +169,5 @@ function normalizeHiddenModels(hidden: readonly ModelRef[]): ModelRef[] {
 function formatHiddenModelsFile(hidden: readonly ModelRef[]): string {
   if (hidden.length === 0) return "{\n  \"hiddenModels\": []\n}\n";
   return `{\n  "hiddenModels": [\n${hidden.map((model) => `    ${JSON.stringify({ provider: model.provider, id: model.id })}`).join(",\n")}\n  ]\n}\n`;
-}
-
-export function modelKey(model: ModelRef): string {
-  return `${model.provider}\u0000${model.id}`;
 }
 

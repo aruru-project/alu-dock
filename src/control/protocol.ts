@@ -282,6 +282,8 @@ export const MODEL_VISIBILITY_CAPABILITY = "model.visibility.v1" as const;
 export const MAX_HIDDEN_MODELS_BYTES = MAX_CONTROL_LINE_BYTES - MAX_MODEL_LIST_BYTES - 64 * 1024;
 /** Read and replace Main's list of models the user shows Agents for child Works (`dock_models`). */
 export const CHILD_MODELS_CAPABILITY = "model.children.v1" as const;
+/** Per-channel input settings on Main. Independent of a session's persistent.set. */
+export const MODEL_CAPABILITIES_CAPABILITY = "model.capabilities.v1" as const;
 /** The user's child Work model list; `dock_models` describes each entry, so it stays short. */
 export const MAX_CHILD_MODELS = 50;
 /**
@@ -361,6 +363,7 @@ export const IMPLEMENTED_CAPABILITIES = [
   MULTIPLEX_CAPABILITY,
   MODEL_VISIBILITY_CAPABILITY,
   CHILD_MODELS_CAPABILITY,
+  MODEL_CAPABILITIES_CAPABILITY,
   INSTANCE_ASSISTANT_CAPABILITY,
   ASSISTANT_CAPABILITY,
 ] as const;
@@ -441,6 +444,8 @@ export type ControlRequest =
   | Request<"thinking.set", SessionCommandTarget & { level: ThinkingLevel }>
   | Request<"model.visibility.get", { hostId?: string }>
   | Request<"model.visibility.set", { operationId: string; hostId?: string; hidden: ModelRef[] }>
+  | Request<"model.capabilities.get", Record<string, never>>
+  | Request<"model.capabilities.set", { operationId: string; changes: ModelCapabilityChange[] }>
   | Request<"model.children.get", Record<string, never>>
   | Request<"model.children.set", { operationId: string; models: ModelRef[] }>
   | Request<"tool.list", { instanceId: string }>
@@ -548,6 +553,8 @@ const CONTROL_REQUEST_DESCRIPTORS = {
   "model.visibility.get": { target: "directory", effect: "query", transport: "unary" },
   "model.visibility.set": { target: "directory", effect: "command", transport: "unary" },
   // No hostId: the list exists only on Main, so the connected Host answers.
+  "model.capabilities.get": { target: "directory", effect: "query", transport: "unary" },
+  "model.capabilities.set": { target: "directory", effect: "command", transport: "unary" },
   "model.children.get": { target: "directory", effect: "query", transport: "unary" },
   "model.children.set": { target: "directory", effect: "command", transport: "unary" },
   "tool.list": { target: "instance", effect: "query", transport: "unary" },
@@ -857,6 +864,11 @@ export interface ModelsResult { models: AgentModelInfo[]; availableThinkingLevel
 export interface ModelConfigurationResult { instance: InstanceSnapshot; settingsWrite: { persisted: true } }
 /** One exact model on one machine, as Pi names it: provider plus model id. */
 export interface ModelRef { provider: string; id: string }
+/** A change names exactly the switches that were edited. Other models and switches stay untouched. */
+export interface ModelCapabilityChange extends ModelRef { persistent?: boolean; agentMessage?: boolean }
+export interface ModelCapabilityInfo extends ModelRef { name?: string; persistent: boolean; agentMessage: boolean }
+export interface ModelCapabilitiesResult { models: ModelCapabilityInfo[]; total: number; truncated: boolean; fileProblem?: string }
+export interface ModelCapabilitiesSetResult { changes: ModelCapabilityChange[] }
 /**
  * The machine's selectable models plus its hidden list. `fileProblem` explains a hand-edited list
  * that could not be read; until it is saved again that Host hides nothing.
@@ -1026,6 +1038,7 @@ export function capabilityForRequest(type: ControlRequest["type"]): Capability {
   if (type === "resource.content") return RESOURCE_CONTENT_CAPABILITY;
   if (type === "resource.get" || type === "command.catalog") return "resources.v1";
   if (type === "model.visibility.get" || type === "model.visibility.set") return MODEL_VISIBILITY_CAPABILITY;
+  if (type === "model.capabilities.get" || type === "model.capabilities.set") return MODEL_CAPABILITIES_CAPABILITY;
   if (type === "model.children.get" || type === "model.children.set") return CHILD_MODELS_CAPABILITY;
   if (type === "persistent.set") return PERSISTENT_CAPABILITY;
   if (type.startsWith("assistant.")) return ASSISTANT_CAPABILITY;
@@ -1386,6 +1399,8 @@ export function parseControlRequest(input: unknown): ControlRequest {
       ...sessionTarget("level"), level: enumeration(params.level, "params.level", THINKING_LEVELS, "invalid_request"),
     } };
     case "model.visibility.get": exact(params, ["hostId"], "invalid_request"); return { ...base, type, params: { hostId: hostId() } };
+    case "model.capabilities.get": exact(params, [], "invalid_request"); return { ...base, type, params: {} };
+    case "model.capabilities.set": exact(params, ["operationId", "changes"], "invalid_request"); return { ...base, type, params: { operationId: operationId(), changes: parseModelCapabilityChanges(params.changes, "invalid_request") } };
     case "model.children.get": exact(params, [], "invalid_request"); return { ...base, type, params: {} };
     case "model.children.set": exact(params, ["operationId", "models"], "invalid_request"); return { ...base, type, params: { operationId: operationId(), models: parseChildModelRefs(params.models, "params.models", "invalid_request") } };
     case "model.visibility.set": exact(params, ["operationId", "hostId", "hidden"], "invalid_request"); return { ...base, type, params: { operationId: operationId(), hostId: hostId(), hidden: parseModelRefs(params.hidden, "params.hidden", "invalid_request") } };
@@ -2210,6 +2225,41 @@ export function parseModelVisibilityResult(input: unknown): ModelVisibilityResul
 export function parseModelVisibilitySetResult(input: unknown): ModelVisibilitySetResult {
   const value = object(input, "model visibility set result"); exact(value, ["hidden"]);
   return { hidden: parseModelRefs(value.hidden, "hidden") };
+}
+/** The same entries cross the client, machine and Worker boundaries and live in Main's file. */
+export function parseModelCapabilityChanges(input: unknown, code = "invalid_response"): ModelCapabilityChange[] {
+  const changes = array(input, "changes", MAX_MODEL_LIST_ITEMS, code).map((item, index) => {
+    const field = `changes[${index}]`;
+    const value = object(item, field, code);
+    exact(value, ["provider", "id", "persistent", "agentMessage"], code);
+    if (value.persistent === undefined && value.agentMessage === undefined) throw validation(code, `${field} names no switch`);
+    return {
+      ...parseModelRef({ provider: value.provider, id: value.id }, field, code),
+      ...(value.persistent === undefined ? {} : { persistent: boolean(value.persistent, "persistent", code) }),
+      ...(value.agentMessage === undefined ? {} : { agentMessage: boolean(value.agentMessage, "agentMessage", code) }),
+    };
+  });
+  if (Buffer.byteLength(JSON.stringify(changes), "utf8") > MAX_MODEL_LIST_BYTES) throw validation(code, "Model capability settings are too large");
+  return changes;
+}
+export function parseModelCapabilitiesResult(input: unknown): ModelCapabilitiesResult {
+  const value = object(input, "model capabilities");
+  exact(value, ["models", "total", "truncated", "fileProblem"]);
+  const models = array(value.models, "models", MAX_MODEL_LIST_ITEMS).map((item, index) => {
+    const model = object(item, `models[${index}]`);
+    exact(model, ["provider", "id", "name", "persistent", "agentMessage"]);
+    return {
+      ...parseModelRef({ provider: model.provider, id: model.id }, `models[${index}]`),
+      ...(model.name === undefined ? {} : { name: string(model.name, "name", MAX_MODEL_NAME_CHARS) }),
+      persistent: boolean(model.persistent, "persistent"), agentMessage: boolean(model.agentMessage, "agentMessage"),
+    };
+  });
+  return { models, ...parseCollectionCompleteness(value, models.length),
+    ...(value.fileProblem === undefined ? {} : { fileProblem: string(value.fileProblem, "fileProblem", MAX_MESSAGE) }) };
+}
+export function parseModelCapabilitiesSetResult(input: unknown): ModelCapabilitiesSetResult {
+  const value = object(input, "model capabilities result"); exact(value, ["changes"]);
+  return { changes: parseModelCapabilityChanges(value.changes) };
 }
 /** The child Work list in a request or a Host response. */
 export function parseChildModelRefs(input: unknown, field: string, code = "invalid_response"): ModelRef[] {

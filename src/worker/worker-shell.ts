@@ -4,6 +4,7 @@ import { randomUUID } from "node:crypto";
 import { controlRequestDescriptor } from "../control/protocol.js";
 import { parsePiWorkerInit, type PiWorkerInitOptions } from "../pi/pi-worker-launch.js";
 import { WorkerUiLifecycleCancelledError } from "../pi/worker-extension-ui.js";
+import { ModelCapabilityFeed } from "../core/model-capabilities.js";
 import { keepsConversationInbox } from "../core/agent-worker.js";
 import type {
   AgentCommandPreflightResult, AgentEvent, AgentInvokeContext, AgentRequest, AgentWorkerControl, AgentWorkerState,
@@ -51,6 +52,7 @@ export interface WorkerAgent {
 /** What the Host lets this Worker ask of it. */
 export interface WorkerHost {
   readonly identity: WorkerIdentity;
+  readonly modelCapabilities?: ModelCapabilityFeed;
   /** One call to the Host. An aborted UI call is cancelled there; an aborted model call releases its caller at once. */
   call(capability: UiCapability | DockCapability, args: Record<string, unknown>, signal?: AbortSignal): Promise<unknown>;
   dockToolsEnabled(): boolean;
@@ -85,6 +87,7 @@ export async function runAgentWorker(create: (init: PiWorkerInitOptions, host: W
   const hostCalls = new Map<string, PendingHostCall>();
   let nextHostCall = 0;
   let agent: WorkerAgent | undefined;
+  const modelCapabilities = new ModelCapabilityFeed();
   let shutdownPromise: Promise<void> | undefined;
   let hostCapabilities = new Set<ReverseWorkerCapability>(["dock.identity"]);
 
@@ -142,7 +145,7 @@ export async function runAgentWorker(create: (init: PiWorkerInitOptions, host: W
   const dockContext = await callHost("dock.identity", {});
   hostCapabilities = verifyDockContext(dockContext, identity, generation);
   const host: WorkerHost = {
-    identity,
+    identity, modelCapabilities,
     call: callHost,
     dockToolsEnabled: () => hostCapabilities.has("dock.tools"),
     configureDockTools: async (enabled) => {
@@ -213,6 +216,10 @@ export async function runAgentWorker(create: (init: PiWorkerInitOptions, host: W
   });
 
   async function handleHostEnvelope(envelope: WorkerEnvelope, frameGeneration: number, scope: ReturnType<typeof workerCallScope>): Promise<void> {
+    if (envelope.kind === "model_capabilities") {
+      modelCapabilities.replace(envelope.models);
+      return;
+    }
     if (envelope.kind === "response") {
       const pending = hostCalls.get(envelope.callId);
       if (!pending) return;

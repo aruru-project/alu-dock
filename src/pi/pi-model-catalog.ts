@@ -6,8 +6,7 @@ import { fileURLToPath } from "node:url";
 import { getAgentDir } from "@earendil-works/pi-coding-agent";
 
 import type { ModelSpeedSupport } from "../core/model-speed.js";
-import type { ModelCatalogReader } from "../control/model-visibility.js";
-import { parseModelCatalogBody } from "../control/protocol.js";
+import { parseModelCapabilitiesResult, parseModelCatalogBody, type ModelCapabilityChange } from "../control/protocol.js";
 import { piWorkerRuntimeEnvironment } from "./pi-runtime-environment.js";
 import { definedEnvironment, terminateDetachedProcessTree } from "../worker/worker-process.js";
 import { captureWorkspaceShellEnvironment } from "../platform/workspace-shell-environment.js";
@@ -24,6 +23,7 @@ export interface PiModelCatalogOptions {
   agentDir?: string;
   /** Dock supplies its support data; the Pi listing process never reads Dock configuration files. */
   speedSupport?: () => Promise<ModelSpeedSupport>;
+  modelCapabilities?: () => readonly ModelCapabilityChange[] | undefined;
   homeDir?: string;
   /** Deterministic process-boundary tests supply the environment a Worker would receive. */
   environment?: () => Promise<NodeJS.ProcessEnv>;
@@ -37,14 +37,14 @@ export interface PiModelCatalogOptions {
  * shell variables and extension-provided models match what a Work's picker shows.
  * Concurrent reads share one process.
  */
-export function createPiModelCatalogReader(options: PiModelCatalogOptions): ModelCatalogReader {
+export function createPiModelCatalogReader(options: PiModelCatalogOptions) {
   const homeDir = options.homeDir ?? homedir();
   const agentDir = resolve(options.agentDir ?? getAgentDir());
   const entry = options.entry ?? fileURLToPath(new URL("./pi-model-catalog-entry.js", import.meta.url));
   const budgetMs = options.budgetMs ?? CATALOG_BUDGET_MS;
-  let pending: ReturnType<ModelCatalogReader["read"]> | undefined;
+  let pending: { settings?: readonly ModelCapabilityChange[]; result: ReturnType<typeof readOnce> } | undefined;
 
-  async function readOnce() {
+  async function readOnce(settings: readonly ModelCapabilityChange[] = []) {
     const deadline = Date.now() + budgetMs;
     const environment = await (options.environment
       ?? (() => captureWorkspaceShellEnvironment(homeDir, { timeoutMs: Math.min(SHELL_CAPTURE_LIMIT_MS, budgetMs) })))();
@@ -69,10 +69,10 @@ export function createPiModelCatalogReader(options: PiModelCatalogOptions): Mode
         child.once("error", (error) => { clearTimeout(timer); rejectMessage(error); });
         // "close" follows the IPC channel, so an answer sent before exit has already arrived.
         child.once("close", (code, signal) => { clearTimeout(timer); rejectMessage(new Error(`Pi model listing ended without an answer (${signal ?? `exit ${code ?? "unknown"}`})`)); });
-        child.send({ speedSupport }, error => { if (error) { clearTimeout(timer); rejectMessage(error); } });
+        child.send({ speedSupport, settings }, error => { if (error) { clearTimeout(timer); rejectMessage(error); } });
       });
-      const record = message !== null && typeof message === "object" ? message as { ok?: unknown; body?: unknown; message?: unknown } : {};
-      if (record.ok === true) return parseModelCatalogBody(record.body);
+      const record = message !== null && typeof message === "object" ? message as { ok?: unknown; body?: unknown; capabilities?: unknown; message?: unknown } : {};
+      if (record.ok === true) return { list: parseModelCatalogBody(record.body), capabilities: parseModelCapabilitiesResult(record.capabilities) };
       throw new Error(typeof record.message === "string" ? `Pi could not list its models: ${record.message}` : "Pi model listing answered in an unknown shape");
     } finally {
       // Answer first; the process and anything an extension started are cleaned up afterwards.
@@ -80,10 +80,16 @@ export function createPiModelCatalogReader(options: PiModelCatalogOptions): Mode
     }
   }
 
+  function read() {
+    const settings = options.modelCapabilities?.();
+    if (!pending || pending.settings !== settings) {
+      const result = readOnce(settings).finally(() => { if (pending?.result === result) pending = undefined; });
+      pending = { settings, result };
+    }
+    return pending.result;
+  }
   return {
-    read() {
-      pending ??= readOnce().finally(() => { pending = undefined; });
-      return pending;
-    },
+    read: async () => (await read()).list,
+    readCapabilities: async () => (await read()).capabilities,
   };
 }

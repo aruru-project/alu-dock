@@ -1,10 +1,12 @@
 <script setup lang="ts">
 import { computed, reactive, ref, watch } from 'vue'
-import { Eye, EyeOff, FileText, ListChecks, Plus, Server, X } from '@lucide/vue'
-import { getChildModels } from '../lib/bridge'
+import { Eye, EyeOff, FileText, ListChecks, Plus, Server, SlidersHorizontal, X } from '@lucide/vue'
+import { getChildModels, getModelCapabilities } from '../lib/bridge'
+import type { ModelCapabilitiesResult, ModelCapabilityChange } from '../lib/types'
+import ModelCapabilities from './ModelCapabilities.vue'
 import { currentConnectionCall, requireConnectionContext } from '../lib/hostResult'
 import { useModelListEditor } from '../lib/modelListEditor'
-import { addModels, childModelColumns, modelRowMatches, modelVisibilityColumns, orderedListChanges, removeModels, type ModelListRow } from '../lib/modelLists'
+import { addModels, applyCapabilityChanges, capabilityChanges, childModelColumns, modelRowMatches, modelVisibilityColumns, orderedListChanges, removeModels, type ModelListRow } from '../lib/modelLists'
 import { useAppStore } from '../stores/app'
 import { useSurfacesStore, type MachineSettingsSection } from '../stores/surfaces'
 import { useModelCatalogStore } from '../stores/model-catalog'
@@ -12,7 +14,7 @@ import { useModelListsStore } from '../stores/model-lists'
 import MachineSettingsResults from './MachineSettingsResults.vue'
 import HostSystemSettings from './HostSystemSettings.vue'
 
-// Both model lists exist on Main; the system section instead edits the selected machine.
+// Model settings live on Main; the system section instead edits the selected machine.
 const emit = defineEmits<{ close: []; dirty: [dirty: boolean] }>()
 const app = useAppStore()
 const surfaces = useSurfacesStore()
@@ -51,7 +53,19 @@ const children = reactive(useModelListEditor({
   discardSubmission: submissions.discard,
   loadFailure: '暂时读不到 Main 上的模型。请稍后重试。',
 }))
-const active = computed(() => section.value === 'hidden' ? hidden : children)
+const capabilities = reactive(useModelListEditor<ModelCapabilitiesResult, ModelCapabilityChange>({
+  submission: () => submissions.forCapabilities(app.activeConnectionId ?? ''),
+  read: () => currentConnectionCall(app, getModelCapabilities),
+  listOf: result => result.models,
+  apply: applyCapabilityChanges,
+  changes: (saved, draft) => capabilityChanges(saved, draft).length,
+  confirmed: result => ({ ...result, fileProblem: undefined }),
+  shown: () => surfaces.machineSettingsOpen && section.value === 'capabilities',
+  markSuccessSeen: submissions.markSuccessSeen,
+  discardSubmission: submissions.discard,
+  loadFailure: '暂时读不到模型能力设置，请稍后重试。',
+}))
+const active = computed(() => section.value === 'capabilities' ? capabilities : section.value === 'hidden' ? hidden : children)
 
 const columns = computed(() => modelVisibilityColumns(hidden.result?.models ?? [], hidden.draft))
 const shownRows = computed(() => columns.value.shown.filter((row) => modelRowMatches(row, shownQuery.value)))
@@ -62,24 +76,24 @@ const listedRows = computed(() => childColumns.value.listed.filter((row) => mode
 const childLimit = computed(() => children.result?.limit ?? 0)
 const childListFull = computed(() => !!children.result && children.draft.length >= childLimit.value)
 
-watch(() => hidden.dirty || children.dirty || systemDirty.value, (value) => emit('dirty', value), { immediate: true, flush: 'sync' })
+watch(() => hidden.dirty || children.dirty || capabilities.dirty || systemDirty.value, (value) => emit('dirty', value), { immediate: true, flush: 'sync' })
 
 watch([
   () => app.connectionContext?.connectionId,
   () => app.connectionContext?.selectionGeneration,
 ], () => { void hidden.load() }, { immediate: true })
 
-// Main's child Work list is read the first time its section opens, and again after the connection changes.
-let childrenReadFor = ''
+// Read optional settings only when opening their section.
+const readFor = { children: '', capabilities: '' }
 watch([
   () => app.connectionContext?.connectionId,
   () => app.connectionContext?.selectionGeneration,
   section,
 ], ([connectionId, generation, current]) => {
   const reading = JSON.stringify([connectionId ?? null, generation ?? null])
-  if (current !== 'children' || reading === childrenReadFor) return
-  childrenReadFor = reading
-  void children.load()
+  if ((current !== 'children' && current !== 'capabilities') || reading === readFor[current]) return
+  readFor[current] = reading
+  void (current === 'children' ? children : capabilities).load()
 }, { immediate: true })
 
 // A hidden model leaves the child Work choices too; the draft and its section stay as they are.
@@ -89,7 +103,8 @@ function save() {
   if (!active.value.canSave) return
   const connection = requireConnectionContext(app)
   const hostName = app.activeHost?.displayName ?? '本机'
-  if (section.value === 'children') void submissions.saveChildren(connection, `${hostName} · 子 Work 模型名单`, children.draft)
+  if (section.value === 'capabilities') void submissions.saveCapabilities(connection, `${hostName} · 模型能力`, capabilityChanges(capabilities.saved, capabilities.draft))
+  else if (section.value === 'children') void submissions.saveChildren(connection, `${hostName} · 子 Work 模型名单`, children.draft)
   else void submissions.saveHidden(connection, `${hostName} · 隐藏模型`, hidden.draft)
 }
 
@@ -115,6 +130,7 @@ function removeChild(row: ModelListRow) { children.edit(removeModels(children.dr
     <nav class="machine-settings-nav" aria-label="设置分类">
       <span class="machine-settings-nav-label">Host</span>
       <button type="button" class="machine-settings-nav-item" :class="{ 'is-active': section === 'hidden' }" :aria-current="section === 'hidden' ? 'page' : undefined" @click="section = 'hidden'"><EyeOff :size="16" /><span>模型显示</span></button>
+      <button v-if="app.payload?.host.supportsModelCapabilities" type="button" class="machine-settings-nav-item" :class="{ 'is-active': section === 'capabilities' }" :aria-current="section === 'capabilities' ? 'page' : undefined" @click="section = 'capabilities'"><SlidersHorizontal :size="16" /><span>模型能力</span></button>
       <button type="button" class="machine-settings-nav-item" :class="{ 'is-active': section === 'children' }" :aria-current="section === 'children' ? 'page' : undefined" @click="section = 'children'"><ListChecks :size="16" /><span>子 Work 模型</span></button>
       <button type="button" class="machine-settings-nav-item" :class="{ 'is-active': section === 'system' }" :aria-current="section === 'system' ? 'page' : undefined" @click="section = 'system'"><FileText :size="16" /><span>默认 system</span></button>
     </nav>
@@ -159,6 +175,23 @@ function removeChild(row: ModelListRow) { children.edit(removeModels(children.dr
             </div>
           </section>
         </div>
+      </template>
+    </main>
+
+    <main v-else-if="section === 'capabilities'" class="machine-settings-content model-capabilities">
+      <div class="machine-settings-intro">
+        <h3>模型能力</h3>
+        <p>按渠道和型号设置。只勾选通道支持的 Codex 功能，否则请求可能被拒绝。</p>
+        <p>持续模式需在每个 Work 单独开启。在这里取消勾选会关闭它，并唤醒等待中的 Work。</p>
+        <p>原生 Agent 消息会标明发件人和收件人。关闭后，消息仍带文字署名。</p>
+      </div>
+      <MachineSettingsResults embedded :exclude-key="capabilities.submission?.key" />
+      <div v-if="capabilities.loading" class="machine-settings-status" role="status">正在读取模型能力…</div>
+      <div v-else-if="capabilities.loadError" class="machine-settings-error" role="alert"><span>{{ capabilities.loadError }}</span><button type="button" class="button secondary" @click="capabilities.load">重试</button></div>
+      <template v-else-if="capabilities.result">
+        <p v-if="capabilities.result.fileProblem" class="machine-settings-note is-warning" role="status">{{ capabilities.result.fileProblem }}</p>
+        <p v-if="capabilities.result.truncated" class="machine-settings-note">仅列出 {{ capabilities.result.models.length }}/{{ capabilities.result.total }} 个模型。未列出的可以手动填写。</p>
+        <ModelCapabilities :models="capabilities.draft" :saving="capabilities.saving" @edit="capabilities.edit" />
       </template>
     </main>
 
@@ -220,12 +253,13 @@ function removeChild(row: ModelListRow) { children.edit(removeModels(children.dr
 .machine-settings-close { display: grid; width: 34px; height: 34px; flex: 0 0 auto; cursor: pointer; border: 1px solid transparent; border-radius: 8px; color: var(--alu-text-muted); place-items: center; }
 .machine-settings-close:hover { border-color: var(--alu-border); background: var(--alu-hover); color: var(--alu-text); }
 .machine-settings-layout { display: grid; min-height: 0; grid-template-columns: 170px minmax(0, 1fr); }
-.machine-settings-nav { display: flex; flex-direction: column; gap: 6px; padding: 20px 12px; border-right: 1px solid var(--alu-border); background: var(--alu-bg); }
+.machine-settings-nav { display: flex; min-height: 0; overflow-y: auto; flex-direction: column; gap: 6px; padding: 20px 12px; border-right: 1px solid var(--alu-border); background: var(--alu-bg); }
 .machine-settings-nav-label { display: block; padding: 0 9px 10px; color: var(--alu-text-faint); font-size: var(--alu-micro-size); font-weight: 750; letter-spacing: .13em; text-transform: uppercase; }
 .machine-settings-nav-item { display: flex; width: 100%; min-height: 42px; align-items: center; gap: 9px; padding: 0 10px; cursor: pointer; border: 1px solid transparent; border-radius: 9px; color: var(--alu-text-muted); font-size: var(--alu-meta-size); text-align: left; }
 .machine-settings-nav-item:hover:not(.is-active) { background: var(--alu-hover); color: var(--alu-text); }
 .machine-settings-nav-item.is-active { border-color: var(--alu-highlight-border); background: var(--alu-highlight-bg); color: var(--alu-highlight); }
 .machine-settings-content { display: flex; min-width: 0; min-height: 0; flex-direction: column; gap: 14px; padding: 22px 24px; overflow: hidden; }
+.machine-settings-content.model-capabilities { overflow-y: auto; }
 .machine-settings-intro h3 { margin: 0 0 6px; color: var(--alu-text); font-size: 18px; font-weight: 650; }
 .machine-settings-intro p { max-width: 620px; margin: 0; color: var(--alu-text-muted); font-size: var(--alu-meta-size); line-height: 1.7; }
 .machine-settings-status { color: var(--alu-text-muted); font-size: var(--alu-meta-size); }
@@ -254,11 +288,12 @@ function removeChild(row: ModelListRow) { children.edit(removeModels(children.dr
 .machine-settings-footer-status { color: var(--alu-text-muted); font-size: var(--alu-meta-size); }
 @media (max-width: 640px) {
   .machine-settings-layout { grid-template-columns: 1fr; grid-template-rows: auto minmax(0, 1fr); }
-  .machine-settings-nav { flex-direction: row; padding: 8px 10px; border-right: 0; border-bottom: 1px solid var(--alu-border); }
+  .machine-settings-nav { flex-direction: row; flex-wrap: wrap; padding: 8px 10px; border-right: 0; border-bottom: 1px solid var(--alu-border); }
   .machine-settings-nav-label { display: none; }
-  .machine-settings-nav-item { width: auto; min-height: 36px; }
+  .machine-settings-nav-item { width: auto; flex: 1 1 40%; min-height: 36px; }
   .machine-settings-content { padding: 16px 14px; overflow-y: auto; }
   .model-columns { grid-template-columns: 1fr; grid-template-rows: minmax(260px, 1fr) minmax(220px, 1fr); }
   .machine-settings-footer { flex-wrap: wrap; padding: 10px 14px; }
+  .machine-settings-footer-status { flex-basis: 0; }
 }
 </style>

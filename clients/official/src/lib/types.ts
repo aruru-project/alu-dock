@@ -160,6 +160,7 @@ export interface HostCatalog {
 export interface HostSummary {
   supportsCreateDirectory?: boolean
   supportsPersistent?: boolean
+  supportsModelCapabilities?: boolean
   state: string
   hostEpoch: string
   dockVersion: string
@@ -557,6 +558,10 @@ export interface ModelsResult {
 
 /** One exact model on one machine: provider plus model id. */
 export interface ModelRef { provider: string; id: string }
+export interface ModelCapabilityInfo extends ModelRef { name?: string; persistent: boolean; agentMessage: boolean }
+export interface ModelCapabilityChange extends ModelRef { persistent?: boolean; agentMessage?: boolean }
+export interface ModelCapabilitiesResult { models: ModelCapabilityInfo[]; total: number; truncated: boolean; fileProblem?: string }
+export interface ModelCapabilitiesSetResult { changes: ModelCapabilityChange[] }
 /** A machine's selectable models and the ones its Host leaves out of every model list. */
 export interface ModelVisibilityResult {
   models: ModelInfo[]

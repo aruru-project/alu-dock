@@ -114,6 +114,18 @@ export class AgentWorkerConnection implements AgentWorkerConnectionPort {
       this.process.child.once("exit", () => clearTimeout(watchdog));
     });
     this.process.child.on("exit", (code, signal) => this.handleExit(code, signal));
+    const inputs = options.modelHostPort?.modelCapabilities;
+    if (inputs) {
+      // Ordered before the identity reply that starts the Agent, then updated in
+      // place. This is configuration, not a timed operation on a busy Work.
+      const publish = () => {
+        if (this.expectedExit || this.unavailable) return;
+        void this.sender.sendEnvelope({ kind: "model_capabilities", models: inputs.current }).catch(error => this.failTransport(error));
+      };
+      const unsubscribe = inputs.subscribe(publish);
+      this.process.child.once("exit", unsubscribe);
+      if (inputs.current.length) publish();
+    }
     options.extensionUiBroker.bindRemoteEndpoint({ setToolsExpanded: (expanded) => { void this.callUi("ui.setToolsExpanded", { expanded }, "request").catch(() => {}); } });
     options.extensionUiBroker.bindWidgetRenderer({
       render: (viewport) => { void this.callUi("ui.viewport", { width: viewport.width, height: viewport.height }, "request").catch(() => {}); },
