@@ -15,7 +15,7 @@ export class UnconfirmedParentDelivery extends Error {
 /** Who receives a Work message: a Work this Host runs, or the parent on Main of a child Work here. */
 export interface WorkMessageRecipient {
   readonly id: string;
-  deliverWorkMessage(message: WorkMessage, current?: () => boolean): Promise<void>;
+  deliverWorkMessage(message: WorkMessage): Promise<void>;
 }
 
 /** The Work that hands a child Work its work, as the child Work knows it. */
@@ -206,22 +206,16 @@ export class WorkMessages {
     }
     // The run can start before the parent's send receipt. Check what was actually
     // handed over only at delivery, behind any final result already in flight.
-    ledger.activity ??= new ChildActivity(async (text, current) => {
+    ledger.activity ??= new ChildActivity(async ({ text, noticeId }, current) => {
       const parent = this.port.parent(instance.snapshot());
       if (!parent) return;
-      try {
-        // The Worker knows which turn actually carries the assignment. An old
-        // missing result alone doesn't make the user's later question the parent's work.
-        const relevant = () => current() && !ledger.takingBack && ledger.handed > Math.max(ledger.answered, ledger.closed)
-          && instance.workingForParent();
-        await this.inOrder(parent.id, async () => {
-          if (!relevant()) return;
-          await parent.deliverWorkMessage({ type: "child_quiet", from: this.childSender(instance.snapshot(), ledger), text }, relevant);
-        });
-      } catch (error) {
-        // An uncertain receipt may already have woken Main. Do not resend it.
-        if (!(error instanceof UnconfirmedParentDelivery)) throw error;
-      }
+      await this.deliver(parent, () => {
+        // An old missing result alone doesn't make the user's later question
+        // the parent's work. Check the Worker's current turn on each attempt.
+        if (!current() || ledger.takingBack || ledger.handed <= Math.max(ledger.answered, ledger.closed)
+          || !instance.workingForParent()) return undefined;
+        return { type: "child_quiet", from: this.childSender(instance.snapshot(), ledger), text, noticeId };
+      });
     }, this.port.childQuietMs);
     ledger.activity.observe(snapshot, event);
   }

@@ -86,7 +86,7 @@ export type WorkMessage =
    */
   | { type: "message"; from: WorkMessageSender; text: string; task?: true; delivery?: "followUp" | "steer" | "auto"; done?: true; number?: number; settlesThrough?: number }
   /** Dock observed a quiet child. Not a claim by the child or a final result. */
-  | { type: "child_quiet"; from: WorkMessageSender; text: string; settlesThrough?: never }
+  | { type: "child_quiet"; from: WorkMessageSender; text: string; noticeId: string; settlesThrough?: never }
   /** Dock's notice that a child Work stopped while it still owed this Work a result, for the messages handed to it through `settlesThrough`. */
   | { type: "child_stopped"; from: WorkMessageSender; reason: ChildStopReason; error?: string; lastWords?: string; settlesThrough?: number };
 

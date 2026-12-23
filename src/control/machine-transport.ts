@@ -1808,7 +1808,6 @@ export class SubHostMachineConnection {
   /** Messages from child Works here to the resident assistant on Main, until Main delivered them. */
   private readonly parentMessages = new Map<string, {
     record: Extract<MachineWireRecord, { kind: "machine_parent_message" }>;
-    current?: () => boolean;
     resolve(): void;
     reject(error: Error): void;
     reconnectTimer?: NodeJS.Timeout;
@@ -1892,7 +1891,9 @@ export class SubHostMachineConnection {
     for (const pending of this.sourceOffRequests.values()) pending.reject(new Error("Main went offline before Dock tools were disabled"));
     this.sourceOffRequests.clear();
     for (const [id, pending] of this.parentMessages) {
-      if (this.stopped) this.finishParentMessage(id, new UnconfirmedParentDelivery());
+      // A quiet notice has no caller awaiting a receipt. Release the queue;
+      // ChildActivity retries with the same ID only if this silence persists.
+      if (this.stopped || pending.record.message.type === "child_quiet") this.finishParentMessage(id, new UnconfirmedParentDelivery());
       else pending.reconnectTimer ??= setTimeout(() => this.finishParentMessage(id, new UnconfirmedParentDelivery()), MAIN_CONNECTION_WAIT_MS);
     }
     for (const pending of this.modelQuestions.values()) pending.reject(new ModelServiceUnavailableError("Main went offline before it answered the model question"));
@@ -1930,16 +1931,16 @@ export class SubHostMachineConnection {
   }
 
   /** A child Work here tells its parent, the resident assistant on Main, something; done once Main delivered it (card #676). */
-  deliverToMainParent(parentId: string, message: WorkMessage, current?: () => boolean): Promise<void> {
+  deliverToMainParent(parentId: string, message: WorkMessage): Promise<void> {
     const socket = this.socket;
     if (!this.ready || !socket || socket.destroyed) return Promise.reject(new Error("This Machine is not connected to Main, where the Work that created you runs. Send it again once the connection is back."));
     if (!supportsMachineV2(socket)) return Promise.reject(new Error(UPDATE_FOR_MESSAGES));
     // Older peers reject unknown message types and would close the whole link.
     if (message.type === "child_quiet" && socket.alpnProtocol !== MACHINE_V3) return Promise.resolve();
-    const requestId = randomUUID();
+    const requestId = message.type === "child_quiet" ? message.noticeId : randomUUID();
     return new Promise<void>((resolve, reject) => {
       const record = { kind: "machine_parent_message" as const, requestId, parentId, message };
-      this.parentMessages.set(requestId, { record, current, resolve, reject });
+      this.parentMessages.set(requestId, { record, resolve, reject });
       this.writeParentMessage(socket, record);
     });
   }
@@ -2086,9 +2087,7 @@ export class SubHostMachineConnection {
             // Replay only to the same Main that owns the original receipts. A new Main
             // interrupts these Works instead; do not start a second delivery there.
             for (const [id, pending] of this.parentMessages) {
-              if (pending.record.message.type === "child_quiet" && (socket.alpnProtocol !== MACHINE_V3 || !pending.current?.())) {
-                this.finishParentMessage(id);
-              } else if (restarted || !supportsMachineV2(socket)) this.finishParentMessage(id, new UnconfirmedParentDelivery());
+              if (restarted || !supportsMachineV2(socket)) this.finishParentMessage(id, new UnconfirmedParentDelivery());
               else this.writeParentMessage(socket, pending.record);
             }
             if (restarted) {

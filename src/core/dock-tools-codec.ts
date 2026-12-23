@@ -191,8 +191,9 @@ export function parseWorkMessage(raw: unknown): WorkMessage {
     };
   }
   if (value.type === "child_quiet" && from.relation === "child") {
-    exactKeys(value, ["type", "from", "text"], "Child inactivity notice");
-    return { type: "child_quiet", from, text: boundedString(value.text, MAX_DOCK_TOOL_MESSAGE_CHARS, "Child inactivity notice") };
+    exactKeys(value, ["type", "from", "text", "noticeId"], "Child inactivity notice");
+    return { type: "child_quiet", from, noticeId: boundedString(value.noticeId, 128, "Notice ID"),
+      text: boundedString(value.text, MAX_DOCK_TOOL_MESSAGE_CHARS, "Child inactivity notice") };
   }
   exactKeys(value, ["type", "from", "reason", "error", "lastWords", "settlesThrough"], "Work message");
   if (value.type !== "child_stopped" || from.relation !== "child") throw new Error("Work message type is invalid");

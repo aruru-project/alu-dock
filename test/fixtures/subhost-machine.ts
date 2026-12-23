@@ -102,7 +102,7 @@ registry = new DockRegistry(async (input) => realPiDockTools
   reopenTargetResolver: { resolve: resolvePiReopenTarget },
   attachmentHostPort: attachmentService,
   dockToolsHostPort: dockTools,
-  mainParent: { deliver: (parentId, message, current) => upstream.deliverToMainParent(parentId, message, current) },
+  mainParent: { deliver: (parentId, message) => upstream.deliverToMainParent(parentId, message) },
   systemService: new SystemService(homeDir ?? dirname(statePath), createPiSystemTemplateProvider(realPiDockTools ? agentDir! : join(dirname(statePath), "pi"))),
 });
 await registry.initializeCatalog();

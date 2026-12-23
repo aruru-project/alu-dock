@@ -393,7 +393,7 @@ async function serve(socketPath: string, socketExplicit: boolean, args: string[]
       reopenTargetResolver: { resolve: resolvePiReopenTarget },
       attachmentHostPort: attachmentService,
       dockToolsHostPort: dockToolsPort,
-      mainParent: { deliver: (parentId, message, current) => upstreamConnection.deliverToMainParent(parentId, message, current) },
+      mainParent: { deliver: (parentId, message) => upstreamConnection.deliverToMainParent(parentId, message) },
     });
     host = new DockHost({
       socketPath: join(dirname(catalogPath as string), "subhost-private.sock"),
