@@ -398,9 +398,8 @@ export function createLiveConversationProjector(
       case 'message.completed': {
         const messageId = String(data.messageId || `message-${event.sequence}`)
         const blocks = Array.isArray(data.content) ? (data.content as ContentBlock[]) : []
-        const text = blockText(blocks, 'text')
-        const thinking = blockText(blocks, 'thinking')
         if (data.role === 'system' && data.workMessage) {
+          const text = blockText(blocks, 'text')
           if (turn?.continuation && !turnHasItems && canWake) adoptTurn(event.sequence, event.occurredAt)
           const id = `live-${messageId}`
           items.push(projectWorkMessage(id, [{ id: `${id}-text`, kind: 'assistant', groupId: id, text, time: time() }], data.workMessage as WorkMessage))
@@ -435,6 +434,7 @@ export function createLiveConversationProjector(
         }
 
         if (data.role !== 'assistant') {
+          const text = blockText(blocks, 'text')
           if (text) items.push({ id: `live-${messageId}`, kind: 'notice', tone: data.error ? 'error' : 'info', text })
           break
         }
@@ -442,8 +442,9 @@ export function createLiveConversationProjector(
         batchDelivery = undefined
         const groupId = `live-message:${messageId}`
         const textItem = messageItems.get(`${messageId}:text`)
+        const text = blockText(blocks, 'text', textItem?.kind === 'assistant' ? textItem.text : undefined)
         if (textItem?.kind === 'assistant') {
-          textItem.text = completedText(textItem.text, text)
+          textItem.text = text
           textItem.groupTime = time()
         } else if (text) {
           const item: ConversationItem = { id: `live-${messageId}`, kind: 'assistant', groupId, text, time: time(), groupTime: time() }
@@ -451,8 +452,9 @@ export function createLiveConversationProjector(
           messageItems.set(`${messageId}:text`, item)
         }
         const thinkingItem = messageItems.get(`${messageId}:thinking`)
+        const thinking = blockText(blocks, 'thinking', thinkingItem?.kind === 'thinking' ? thinkingItem.text : undefined)
         if (thinkingItem?.kind === 'thinking') {
-          thinkingItem.text = completedText(thinkingItem.text, thinking)
+          thinkingItem.text = thinking
           thinkingItem.groupTime = time()
           thinkingItem.open = false
         } else if (thinking) {
@@ -1212,14 +1214,21 @@ function projectUserMessage(blocks: ContentBlock[], attachments: AttachmentDto[]
   }
 }
 
-// Completion carries bounded previews. Keep the rest of this same message's stream
-// when the preview is its prefix; a corrected or cleared answer still replaces it.
-function completedText(streamed: string, completed: string) {
-  return completed && streamed.length > completed.length && streamed.startsWith(completed) ? streamed : completed
-}
+function blockText(blocks: ContentBlock[], type: 'text' | 'thinking', streamed?: string) {
+  const parts = blocks.filter((block): block is Extract<ContentBlock, { type: 'text' | 'thinking' }> => block.type === type).map(block => block.text)
+  const text = parts.join('')
+  if (!streamed || !text || streamed.length <= text.length) return text
 
-function blockText(blocks: ContentBlock[], type: 'text' | 'thinking') {
-  return blocks.filter((block): block is Extract<ContentBlock, { type: 'text' | 'thinking' }> => block.type === type).map((block) => block.text).join('')
+  // Each completed block can be clipped independently. Deltas give us their
+  // concatenation, so require a matching start and every later preview in order.
+  let offset = 0
+  for (const part of parts) {
+    if (!part) continue
+    const start = streamed.indexOf(part, offset)
+    if (start < 0 || (offset === 0 && start !== 0)) return text
+    offset = start + part.length
+  }
+  return streamed
 }
 
 function attachmentArray(value: unknown): AttachmentDto[] {
