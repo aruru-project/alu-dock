@@ -94,6 +94,8 @@ class OwedResult {
     this.owed = Math.max(progress.answered, progress.closed) < Math.max(progress.handed, parentRead);
   }
 
+  get workingForParent(): boolean { return this.owed && this.carriesParentWork; }
+
   /** Sent with a final result: a newer parent message is still owed after it (card #674). */
   get parentMessagesRead(): number { return this.read; }
 
@@ -222,6 +224,7 @@ export class DockToolsBridge {
 
   /** The number of the parent's latest message this child Work has read, sent with its final result. */
   get parentMessagesRead(): number { return this.owed?.parentMessagesRead ?? 0; }
+  get workingForParent(): boolean { return this.owed?.workingForParent === true; }
 
   get enabled(): boolean { return this.enabledValue; }
 
@@ -275,7 +278,8 @@ export class DockToolsBridge {
     if (message.type === "message" && message.delivery === "steer" && this.context?.isIdle()) {
       throw new AgentInvalidDeliveryModeError("steer", false);
     }
-    this.receipts?.receive(message);
+    // Never replay a transient inactivity notice after a crash.
+    if (message.type !== "child_quiet") this.receipts?.receive(message);
     // A dock_wait in progress took it as its result: it reaches the model there.
     if (this.children.receive(message)) {
       this.owed?.childMessage();

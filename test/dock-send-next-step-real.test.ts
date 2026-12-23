@@ -43,6 +43,48 @@ test("a reopened parent sees the result it acknowledged while busy and does not 
   assert.equal(parent.requests.length, 3, "Reading the recovered result starts no model turn");
 });
 
+// #703 review: the Host's own reminder killed a busy parent after the Work mail
+// deadline, taking its entire child tree with it.
+test("a parent busy past the reminder deadline resumes and gets its child's result", { timeout: 30_000 }, async context => {
+  const team = await startNativeTeam(context, ["parent", "child"], {
+    prefix: "alu-busy-parent-", childQuietMs: 800, workerRequestMs: 1_000,
+  });
+  await mkdir(join(team.agentDir, "extensions"));
+  await writeFile(join(team.agentDir, "extensions", "busy.ts"), `
+    export default function(pi) {
+      pi.registerTool({ name: "busy", label: "Busy", description: "Busy", parameters: { type: "object", properties: {} },
+        async execute() {
+          Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 2700);
+          return { content: [{ type: "text", text: "Resumed." }] };
+        },
+      });
+    }
+  `);
+  const client = await team.startHost();
+  const owner = await trustOnce(trust => client.create(team.cwd, "Parent", "owner", trust));
+  const { parent, child } = team.providers;
+  await client.prompt(owner.id, "Get a review.");
+  (await parent.request(0)).tools({ id: "spawn", name: "dock_spawn", arguments: {
+    name: "Reviewer", task: "Review.", model: { provider: "child", id: "fixture" }, allowedTools: [],
+  } });
+  const review = await child.request(0);
+  (await parent.request(1)).tools({ id: "busy", name: "busy", arguments: {} });
+  // An IPC delivery can reach the Worker just after it starts the next request.
+  let index = 2;
+  let resumed = await parent.request(index++);
+  if (!JSON.stringify(resumed.body.messages).includes("Dock 自动提醒")) {
+    resumed.text("Back.");
+    resumed = await parent.request(index++);
+  }
+  assert.match(JSON.stringify(resumed.body.messages), /Dock 自动提醒/u);
+  resumed.text("Waiting for the result.");
+  await waitFor(async () => (await client.status(owner.id)).execution === "idle", "The busy parent did not resume");
+  review.tools({ id: "result", name: "dock_send", arguments: { message: "REVIEW_RESULT", done: true } });
+  const result = await parent.request(index);
+  assert.match(JSON.stringify(result.body.messages), /REVIEW_RESULT/u);
+  result.text("Done.");
+});
+
 // #703: an erroneous script ran silently for tens of minutes. The parent had no reason
 // to look until the child reported or stopped, neither of which the script could do.
 test("a quiet child script wakes a waiting parent once and can still return its result", { timeout: 30_000 }, async context => {
@@ -65,8 +107,8 @@ test("a quiet child script wakes a waiting parent once and can still return its 
   const notice = woken.body.messages?.at(-1);
   assert.equal(notice?.role, "tool");
   const report = JSON.parse(String(notice.content).split("\n").at(-1)!);
-  assert.equal(report.kind, "progress");
-  assert.equal(report.from.id, worker.id);
+  assert.equal(report.kind, "quiet");
+  assert.equal(report.child.id, worker.id);
   assert.match(report.content, /bash/u);
   assert.doesNotMatch(report.content, /SCRIPT_OUTPUT|FINISHED/u);
   assert.equal((await client.status(worker.id)).execution, "running");

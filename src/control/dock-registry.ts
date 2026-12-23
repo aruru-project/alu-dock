@@ -118,7 +118,7 @@ export interface ReopenTargetResolver {
  * her; what they tell her goes through Main.
  */
 export interface MainParentPort {
-  deliver(parentId: string, message: WorkMessage): Promise<void>;
+  deliver(parentId: string, message: WorkMessage, current?: () => boolean): Promise<void>;
 }
 
 /** Main's child Works on other Machines, whose parent runs here (card #676). */
@@ -324,9 +324,9 @@ export class DockRegistry implements LocalDockToolsHostPort {
     const parentId = child.parentId;
     // The private upstream envelope identifies this Work by its local ID.
     // Main checks the original grant before applying the public sender address.
-    return { id: parentId, deliverWorkMessage: (message) => port.deliver(parentId, {
+    return { id: parentId, deliverWorkMessage: (message, current) => port.deliver(parentId, {
       ...message, from: { ...message.from, id: child.id },
-    }) };
+    }, current) };
   }
 
   private readonly trustPreflight: CreateTrustPreflight | undefined;

@@ -158,7 +158,7 @@ test("a coordinator and its child Works talk in messages that say whose they are
 
 // Card #666: a child Work that stopped without its result left its parent waiting, unless the parent read it back.
 test("a child Work that stops without giving its parent the result is reported to the parent, unless the user started that turn", { timeout: 60_000 }, async (context) => {
-  const team = await startNativeTeam(context, ["coordinator", "reviewer"], { prefix: "alu-native-stop-" });
+  const team = await startNativeTeam(context, ["coordinator", "reviewer"], { prefix: "alu-native-stop-", childQuietMs: 1_200 });
   const { coordinator, reviewer } = team.providers;
   const client = await team.startHost();
   /** Answers the coordinator's requests from `start` on until one shows `text`, and returns it unanswered. */
@@ -211,7 +211,10 @@ test("a child Work that stops without giving its parent the result is reported t
 
   // User decision (card #666): a turn the user starts by talking to the child Work does not count.
   await client.prompt(child.id, "USER_QUESTION: what did you check?", "auto", "user-chat");
-  (await reviewer.request(3)).text("I checked the naming.");
+  const personal = await reviewer.request(3);
+  // #703: even a long private follow-up isn't a stalled assignment, despite the earlier missing result.
+  await new Promise(resolve => setTimeout(resolve, 1_600));
+  personal.text("I checked the naming.");
   await waitFor(async () => (await client.status(child.id)).execution === "idle", "The reviewer did not settle after the user's question");
   await new Promise((resolve) => setTimeout(resolve, 500));
   assert.equal(coordinator.requests.length, answered, "The coordinator is not told about the user's own conversation with its child Work");

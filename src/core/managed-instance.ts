@@ -578,6 +578,8 @@ export class ManagedInstance {
 
   private agentState() { return this.session.state(); }
 
+  workingForParent(): boolean { return this.agentState().workingForParent === true; }
+
   /** A private delivery can already be starting a reply before run.started reaches the committed snapshot. */
   workerBusy(): boolean {
     const state = this.agentState();

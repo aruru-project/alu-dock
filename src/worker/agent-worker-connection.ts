@@ -192,13 +192,16 @@ export class AgentWorkerConnection implements AgentWorkerConnectionPort {
     const timeoutMs = deadline === "none" ? undefined : deadline === "request" ? this.process.timeouts.requestMs
       : deadline === "mutation" ? this.process.timeouts.mutationMs : deadline === "control" ? this.process.timeouts.controlMs : this.process.timeouts.gracefulShutdownMs;
     const query = envelope.kind === "agent_request" && controlRequestDescriptor(envelope.request.type).effect === "query";
+    const notice = envelope.kind === "agent_control" && envelope.control.type === "work_message"
+      && envelope.control.message.type === "child_quiet";
     return new Promise<unknown>((resolve, reject) => {
       const timer = timeoutMs === undefined ? undefined : setTimeout(() => {
-        if (query) {
-          // PR review P1: a read waiting on Main is not evidence that the Worker's running work died.
-          // Keep the deadline, release this reader, and let the existing cancelled-reply path discard it.
+        if (query || notice) {
+          // A slow query or a late acknowledgement of Dock's own reminder
+          // must not kill the Work. Discard late replies; never resend a notice.
           this.pending.delete(callId);
-          reject(new AgentQueryTimeoutError());
+          if (notice) resolve(null);
+          else reject(new AgentQueryTimeoutError());
         } else {
           this.failTransport(new AgentWorkerUnavailableError(`Worker ${label} deadline exceeded`));
         }
@@ -207,7 +210,7 @@ export class AgentWorkerConnection implements AgentWorkerConnectionPort {
         scope: workerCallScope(envelope) });
       void this.sender.sendEnvelope({ ...envelope, callId } as WorkerEnvelope).catch((error) => {
         // A genuine send failure is still a transport failure, even if this query already timed out.
-        if (query || this.pending.has(callId)) this.failTransport(error);
+        if (query || notice || this.pending.has(callId)) this.failTransport(error);
       });
     });
   }

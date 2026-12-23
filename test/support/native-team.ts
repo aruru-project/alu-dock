@@ -50,6 +50,8 @@ interface NativeTeamOptions {
   attachments?: boolean;
   /** Let a real child go quiet without holding the test open for minutes. */
   childQuietMs?: number;
+  /** Exercise delivery to a busy Worker with its real deadline shortened. */
+  workerRequestMs?: number;
   /** Shorter waits for her memory passes. */
   assistantTiming?: Partial<ExtractionTiming>;
 }
@@ -110,6 +112,7 @@ export function nativeTeamHost(root: string, options: NativeTeamOptions) {
           ...input, agentDir, sessionDir,
           onWorkerSpawn: (pid) => workerPids.push(pid),
           workerEnvironment: environment,
+          ...(options.workerRequestMs === undefined ? {} : { workerTimeouts: { requestMs: options.workerRequestMs } }),
           modelHostPort: modelService,
           assistantHostPort: runningAssistant && {
             request: (request, source, signal) => runningAssistant.request(request, { ...source, machine: "Main" }, signal),

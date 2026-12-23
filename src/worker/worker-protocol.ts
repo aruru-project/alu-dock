@@ -700,10 +700,11 @@ function validateWorkerErrorDetails(code: WorkerErrorDto["code"], details: Recor
 
 function parseAgentWorkerState(raw: unknown): AgentWorkerState {
   const value = record(raw, "Worker Agent state");
-  exactKeys(value, ["sessionId", "sessionFile", "durableSessionFile", "isStreaming", "isPreparing", "hasPendingMail", "isCompacting", "gitBranch", "modelState", "metrics", "extensionCommands"], "Worker Agent state");
+  exactKeys(value, ["sessionId", "sessionFile", "durableSessionFile", "isStreaming", "isPreparing", "hasPendingMail", "workingForParent", "isCompacting", "gitBranch", "modelState", "metrics", "extensionCommands"], "Worker Agent state");
   boundedString(value.sessionId, 128, "Agent session ID"); optionalString(value.sessionFile, 16_384); optionalString(value.durableSessionFile, 16_384); optionalString(value.gitBranch, 256);
   if (typeof value.isStreaming !== "boolean" || typeof value.isCompacting !== "boolean" || (value.isPreparing !== undefined && typeof value.isPreparing !== "boolean")) throw new Error("Worker Agent lifecycle state is invalid");
   optionalBoolean(value.hasPendingMail, "Pending Work mail");
+  if (value.workingForParent !== undefined && value.workingForParent !== true) throw new Error("Invalid delegated Work state");
   if (!Array.isArray(value.extensionCommands)) throw new Error("Worker Agent projection state is invalid");
   validateJsonValue(value.modelState); validateJsonValue(value.metrics);
   const model = record(value.modelState, "Worker model state");

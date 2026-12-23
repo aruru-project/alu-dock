@@ -37,6 +37,12 @@ export class ChildActivity {
         break;
       case "message.completed":
         if (event.data.role !== "assistant" && event.data.role !== "tool") return;
+        // Some streams announce a call ID before the tool's name.
+        for (const block of event.data.content) {
+          if (block.type !== "tool_call") continue;
+          const call = this.tools.get(block.toolCallId);
+          if (call) call.name = block.toolName;
+        }
         break;
       case "run.started":
       case "run.retry_started":
@@ -87,7 +93,7 @@ export class ChildActivity {
     const where = tool ? `，最后的工具是 ${JSON.stringify(tool)}` : "";
     const elapsed = Math.round((performance.now() - this.lastProgress) / 1_000);
     const duration = elapsed < 60 ? `${elapsed} 秒` : `${Math.floor(elapsed / 60)} 分钟`;
-    const text = `[Dock 自动提醒] 子 Work 仍在运行，已连续 ${duration} 没有可见进展${where}。可用 dock_inspect 查看现场，再决定是否干预。`;
+    const text = `仍在运行，已连续 ${duration} 没有可见进展${where}。可用 dock_inspect 查看现场，再决定是否干预。`;
     // Recheck when the message reaches the front of the parent's inbox.
     void this.report(text, () => this.notice === notice).catch(() => { notice.retry = true; });
   }

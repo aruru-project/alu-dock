@@ -62,8 +62,10 @@ const MACHINE_LISTENER_RETRY_MS = 1_000;
 // The machine hello is closed on older releases. Negotiate before either side sends a new
 // private record; peers that offer no ALPN keep their existing machine link and operations.
 const MACHINE_V2 = "aludock-machine-v2";
+const MACHINE_V3 = "aludock-machine-v3";
+const MACHINE_PROTOCOLS = [MACHINE_V3, MACHINE_V2];
 export function supportsMachineV2(socket: Pick<TLSSocket, "alpnProtocol">): boolean {
-  return socket.alpnProtocol === MACHINE_V2;
+  return socket.alpnProtocol === MACHINE_V2 || socket.alpnProtocol === MACHINE_V3;
 }
 
 function needsMachineV2(request: DockToolsRequest): boolean {
@@ -433,7 +435,7 @@ export class MainMachineController implements RemoteInstanceDirectory {
     const identity = this.listenerIdentity;
     if (!identity) throw new Error("Machine identity is unavailable");
     const server = createServer({
-      ALPNProtocols: [MACHINE_V2],
+      ALPNProtocols: MACHINE_PROTOCOLS,
       key: identity.privateKeyPem,
       cert: identity.certificatePem,
       requestCert: true,
@@ -1806,6 +1808,7 @@ export class SubHostMachineConnection {
   /** Messages from child Works here to the resident assistant on Main, until Main delivered them. */
   private readonly parentMessages = new Map<string, {
     record: Extract<MachineWireRecord, { kind: "machine_parent_message" }>;
+    current?: () => boolean;
     resolve(): void;
     reject(error: Error): void;
     reconnectTimer?: NodeJS.Timeout;
@@ -1927,14 +1930,16 @@ export class SubHostMachineConnection {
   }
 
   /** A child Work here tells its parent, the resident assistant on Main, something; done once Main delivered it (card #676). */
-  deliverToMainParent(parentId: string, message: WorkMessage): Promise<void> {
+  deliverToMainParent(parentId: string, message: WorkMessage, current?: () => boolean): Promise<void> {
     const socket = this.socket;
     if (!this.ready || !socket || socket.destroyed) return Promise.reject(new Error("This Machine is not connected to Main, where the Work that created you runs. Send it again once the connection is back."));
     if (!supportsMachineV2(socket)) return Promise.reject(new Error(UPDATE_FOR_MESSAGES));
+    // Older peers reject unknown message types and would close the whole link.
+    if (message.type === "child_quiet" && socket.alpnProtocol !== MACHINE_V3) return Promise.resolve();
     const requestId = randomUUID();
     return new Promise<void>((resolve, reject) => {
       const record = { kind: "machine_parent_message" as const, requestId, parentId, message };
-      this.parentMessages.set(requestId, { record, resolve, reject });
+      this.parentMessages.set(requestId, { record, current, resolve, reject });
       this.writeParentMessage(socket, record);
     });
   }
@@ -2024,7 +2029,7 @@ export class SubHostMachineConnection {
   private async openConnection(): Promise<void> {
     const record = this.record as SubHostUpstreamRecord;
     const socket = connect({
-      ALPNProtocols: [MACHINE_V2],
+      ALPNProtocols: MACHINE_PROTOCOLS,
       host: this.options.address,
       port: this.options.port,
       key: record.identity.privateKeyPem,
@@ -2081,7 +2086,9 @@ export class SubHostMachineConnection {
             // Replay only to the same Main that owns the original receipts. A new Main
             // interrupts these Works instead; do not start a second delivery there.
             for (const [id, pending] of this.parentMessages) {
-              if (restarted || !supportsMachineV2(socket)) this.finishParentMessage(id, new UnconfirmedParentDelivery());
+              if (pending.record.message.type === "child_quiet" && (socket.alpnProtocol !== MACHINE_V3 || !pending.current?.())) {
+                this.finishParentMessage(id);
+              } else if (restarted || !supportsMachineV2(socket)) this.finishParentMessage(id, new UnconfirmedParentDelivery());
               else this.writeParentMessage(socket, pending.record);
             }
             if (restarted) {

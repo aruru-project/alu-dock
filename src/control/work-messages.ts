@@ -15,7 +15,7 @@ export class UnconfirmedParentDelivery extends Error {
 /** Who receives a Work message: a Work this Host runs, or the parent on Main of a child Work here. */
 export interface WorkMessageRecipient {
   readonly id: string;
-  deliverWorkMessage(message: WorkMessage): Promise<void>;
+  deliverWorkMessage(message: WorkMessage, current?: () => boolean): Promise<void>;
 }
 
 /** The Work that hands a child Work its work, as the child Work knows it. */
@@ -210,11 +210,13 @@ export class WorkMessages {
       const parent = this.port.parent(instance.snapshot());
       if (!parent) return;
       try {
-        await this.deliver(parent, () => {
-          if (!current() || ledger.takingBack || ledger.handed <= Math.max(ledger.answered, ledger.closed)) return undefined;
-          // A Dock-generated progress update on the child's existing channel:
-          // wakes an idle parent or dock_wait, never settles the assignment.
-          return { type: "message", from: this.childSender(instance.snapshot(), ledger), text };
+        // The Worker knows which turn actually carries the assignment. An old
+        // missing result alone doesn't make the user's later question the parent's work.
+        const relevant = () => current() && !ledger.takingBack && ledger.handed > Math.max(ledger.answered, ledger.closed)
+          && instance.workingForParent();
+        await this.inOrder(parent.id, async () => {
+          if (!relevant()) return;
+          await parent.deliverWorkMessage({ type: "child_quiet", from: this.childSender(instance.snapshot(), ledger), text }, relevant);
         });
       } catch (error) {
         // An uncertain receipt may already have woken Main. Do not resend it.
