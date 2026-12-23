@@ -43,7 +43,7 @@ let startPairingNative, cancelPairingNative, downloadNative
 let abortNative, compactNative, stopNative, modelNative, dequeueNative, submitNative, respondNative, sharedRespondNative, catalogNative, runCatalogNative, toolsNative, extensionBinding, allowExtension = false
 let binding, failCatalog = false, revision = 0, frames = 0, beforeBatchFrame = 0, immediateAck = false, releaseHistory, saveResult = 'cancelled', restoredImageCount = 0
 let savedHosts = ['host', 'spare'], hostCatalogRevision = 1, failHostRemoval = false, failFollowStart = false, failAck = false
-let bootstrapNative, hostCatalogNative, deliveryListNative
+let bootstrapNative, hostCatalogNative, deliveryListNative, deliveryPreviewNative
 let machinesFixture = [], modelVisibilityNative, saveModelVisibilityNative, childModelsNative, saveChildModelsNative
 let hostSystemNative, workSystemNative, settingsNative, updateSettingNative, persistentNative
 // Card #295: Main keeps the assistant; the spare Host is an older Main without her.
@@ -174,6 +174,7 @@ const invoke = async (command, args = {}) => {
   if (command === 'start_conversation_follow') { if (failFollowStart) throw { code: 'connection_failed', message: '暂时连不上这项工作，请重试。' }; binding = { ...args }; return }
   if (command === 'list_deliverables') return deliveryListNative ? deliveryListNative(args) : args.instanceId === 'work' ? [{ deliveryRef: 'report', name: 'report.pdf', sizeBytes: 10 }] : []
   if (command === 'download_deliverable') return downloadNative(args)
+  if (command === 'preview_deliverable') return deliveryPreviewNative(args)
   if (command === 'restored_image_count') return restoredImageCount
   if (command === 'attachment_snapshot') {
     const cut = { revision: ++jobsRevision, jobs: structuredClone([...nativeJobs.values()].filter(job => job.workId === args.workId)) }
@@ -1011,6 +1012,30 @@ try {
   downloadNative = () => new Promise((_resolve, reject) => { rejectDownload = reject })
   const deliveryTray = () => find(container, item => item.props['aria-labelledby'] === 'delivery-tray-title')
   find(container, item => item.props['aria-label'] === '打开文件列表').props.onClick(); await settle()
+  {
+    const files = [{ deliveryRef: 'note', name: '说明.md', sizeBytes: 8 }, { deliveryRef: 'log', name: '日志.txt', sizeBytes: 7 }]
+    deliveryListNative = async () => files
+    let finishLog
+    deliveryPreviewNative = args => args.deliverable.deliveryRef === 'note'
+      ? new TextEncoder().encode('# 交付').buffer
+      : new Promise(resolve => { finishLog = () => resolve(new TextEncoder().encode('old log').buffer) })
+    const refresh = () => find(deliveryTray(), item => item.props['aria-label'] === '刷新当前 Work 的文件').props.onClick()
+    const preview = name => find(deliveryTray(), item => item.props['aria-label'] === `预览 ${name}`)
+    refresh(); await settle()
+    assert.ok(preview('说明.md'), 'a delivered Markdown document opens without saving it first')
+    preview('说明.md').props.onClick(); await settle()
+    assert.ok(text(container).includes('# 交付'))
+    find(container, item => item.props['aria-label'] === '关闭文件预览').props.onClick(); await settle()
+    assert.equal(deliveryTray().props['aria-hidden'], false)
+    assert.ok(find(deliveryTray(), item => item.props['aria-label'] === '下载 说明.md'), 'preview does not mark the file downloaded')
+    preview('日志.txt').props.onClick(); await settle()
+    app.selectWork('other'); await settle()
+    finishLog(); await settle()
+    assert.ok(!text(container).includes('old log'), 'a late preview stays out of the next Work')
+    deliveryListNative = undefined
+    app.selectWork('work'); await settle()
+    console.log('PASS: preview a delivered file in the App, return to the pending list, and switch Work during another read')
+  }
   find(deliveryTray(), item => item.props['aria-label'] === '下载 report.pdf').props.onClick(); await settle()
   app.selectWork('other'); await settle()
   rejectDownload({ code: 'io_error', message: '保存位置暂时不可用，请重试。' }); await settle()

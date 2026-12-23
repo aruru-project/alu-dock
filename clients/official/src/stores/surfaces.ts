@@ -2,6 +2,7 @@ import { defineStore } from 'pinia'
 import { computed, nextTick, onScopeDispose, ref, shallowReactive, watch } from 'vue'
 import { controlSectionAvailable, type ControlSection } from '../lib/localCommands'
 import { isResidentAssistant } from '../lib/uiBoundaries'
+import type { DeliverableDto } from '../lib/types'
 import { useAppStore } from './app'
 import { useExtensionUiStore } from './extension-ui'
 export type ImagePreview =
@@ -71,14 +72,17 @@ export const useSurfacesStore = defineStore('surfaces', () => {
   const imageSaveStatus = ref<{ tone: 'success' | 'error'; text: string } | null>(null)
 
   const deliveryOpen = ref(false)
+  const deliveryPreview = ref<DeliverableDto | null>(null)
+  watch([deliveryOpen, () => app.activeConnectionId, () => app.connectionContext?.selectionGeneration, () => app.selectedWorkId],
+    () => { deliveryPreview.value = null }, { flush: 'sync' })
   const workspaceBrowserOpen = ref(false)
 
   const dockToolsTrigger = ref<HTMLButtonElement | null>(null)
   const dockToolsPopoverStyle = ref<Record<string, string>>({})
-  type Surface = 'image' | 'text' | 'expanded' | 'control' | 'app-settings' | 'machine-settings' | 'assistant' | 'directory-host' | 'confirm' | 'project-trust'
+  type Surface = 'image' | 'text' | 'delivery-preview' | 'expanded' | 'control' | 'app-settings' | 'machine-settings' | 'assistant' | 'directory-host' | 'confirm' | 'project-trust'
   const surfaceElements = shallowReactive(new Map<Surface, HTMLElement>())
   const modalSurface = computed(() => {
-    for (const key of ['project-trust', 'confirm', 'machine-settings', 'assistant', 'directory-host', 'app-settings', 'control', 'expanded', 'text', 'image'] as const) {
+    for (const key of ['project-trust', 'confirm', 'machine-settings', 'assistant', 'directory-host', 'app-settings', 'control', 'expanded', 'delivery-preview', 'text', 'image'] as const) {
       const element = surfaceElements.get(key)
       if (element) return element
     }
@@ -116,6 +120,7 @@ export const useSurfacesStore = defineStore('surfaces', () => {
     drawer: () => app.workDrawerOpen,
     'workspace-browser': () => workspaceBrowserOpen.value,
     delivery: () => deliveryOpen.value,
+    'delivery-preview': () => !!deliveryPreview.value,
     directory: () => directoryOpen.value,
     control: () => commandOpen.value,
     'app-settings': () => appSettingsOpen.value,
@@ -155,6 +160,7 @@ export const useSurfacesStore = defineStore('surfaces', () => {
     else if (layer === 'confirm') settleConfirm(false)
     else if (layer === 'drawer') app.workDrawerOpen = false
     else if (layer === 'workspace-browser') workspaceBrowserOpen.value = false
+    else if (layer === 'delivery-preview') deliveryPreview.value = null
     else if (layer === 'delivery') deliveryOpen.value = false
     else if (layer === 'directory') directoryOpen.value = false
     else if (layer === 'control') commandOpen.value = false
@@ -273,6 +279,7 @@ export const useSurfacesStore = defineStore('surfaces', () => {
 
   function closeModal() {
     if (projectTrustDialog.value) { settleProjectTrust(null); return }
+    if (deliveryPreview.value) { deliveryPreview.value = null; return }
     if (directoryOpen.value && directoryBusy.value) return
     if (machineSettingsOpen.value && machineSettingsDirty.value) {
       void closeMachineSettings()
@@ -519,5 +526,5 @@ export const useSurfacesStore = defineStore('surfaces', () => {
   }
 
   function returnFocusTo(element: HTMLElement | null) { modalTrigger = element }
-  return { questionHidden, answeringOverCommands, showQuestion, hideQuestion, composerExpanded, composerComposing, directoryBusy, directoryOpen, commandOpen, controlSection, controlTitleOverride, controlBodyOverride, controlSizeOverride, confirmDialog, projectTrustDialog, askProjectTrust, settleProjectTrust, appSettingsOpen, hostSettingsOpen, machineSettingsOpen, machineSettingsSection, machineSettingsTarget, machineSettingsDirty, assistantOpen, assistantSection, imagePreview, messageTextView, imageSaving, imageSaveStatus, deliveryOpen, workspaceBrowserOpen, dockToolsTrigger, dockToolsPopoverStyle, modalOpen, dockToolsOpen, askConfirm, settleConfirm, rememberModalTrigger, closeModal, handleModalKeydown, handleModalWheel, controlDialogTitle, controlDialogBody, setControlDialogTitle, controlDialogClasses, openControlCenter, openDockTools, pulseCommandPalette, openMessageText, showImagePreview, returnFocusTo, listenWindow, openWorkspaceBrowser, bindSurface, closeControl, closeDirectory, openDirectory, openHostSettings, openAppSettings, openMachineSettings, openAssistant, onAssistantBack, openDeliveryTray, closeWorkPanels, retirePreview, moveAttachmentPreview }
+  return { questionHidden, answeringOverCommands, showQuestion, hideQuestion, composerExpanded, composerComposing, directoryBusy, directoryOpen, commandOpen, controlSection, controlTitleOverride, controlBodyOverride, controlSizeOverride, confirmDialog, projectTrustDialog, askProjectTrust, settleProjectTrust, appSettingsOpen, hostSettingsOpen, machineSettingsOpen, machineSettingsSection, machineSettingsTarget, machineSettingsDirty, assistantOpen, assistantSection, imagePreview, messageTextView, imageSaving, imageSaveStatus, deliveryOpen, deliveryPreview, workspaceBrowserOpen, dockToolsTrigger, dockToolsPopoverStyle, modalOpen, dockToolsOpen, askConfirm, settleConfirm, rememberModalTrigger, closeModal, handleModalKeydown, handleModalWheel, controlDialogTitle, controlDialogBody, setControlDialogTitle, controlDialogClasses, openControlCenter, openDockTools, pulseCommandPalette, openMessageText, showImagePreview, returnFocusTo, listenWindow, openWorkspaceBrowser, bindSurface, closeControl, closeDirectory, openDirectory, openHostSettings, openAppSettings, openMachineSettings, openAssistant, onAssistantBack, openDeliveryTray, closeWorkPanels, retirePreview, moveAttachmentPreview }
 })

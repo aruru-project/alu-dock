@@ -484,6 +484,17 @@ export async function listDeliverables(instanceId: string, context: ConnectionCo
   return native<DeliverableDto[]>('list_deliverables', { ...context, instanceId })
 }
 
+export async function previewDeliverable(
+  instanceId: string,
+  deliverable: DeliverableDto,
+  context: ConnectionContext,
+  largeFileConfirmed: boolean,
+): Promise<Uint8Array> {
+  return binaryBytes(await native<ArrayBuffer | Uint8Array | number[]>('preview_deliverable', {
+    ...context, instanceId, deliverable, largeFileConfirmed,
+  }))
+}
+
 export async function downloadDeliverable(
   instanceId: string,
   deliverable: DeliverableDto,
@@ -500,7 +511,7 @@ function binaryBytes(value: ArrayBuffer | Uint8Array | number[]): Uint8Array {
   if (value instanceof Uint8Array) return value
   if (value instanceof ArrayBuffer) return new Uint8Array(value)
   if (Array.isArray(value) && value.every((item) => Number.isInteger(item) && item >= 0 && item <= 255)) return Uint8Array.from(value)
-  throw new Error('图片内容无法解码，请重新读取。')
+  throw new Error('文件内容无法解码，请重新读取。')
 }
 
 export interface SessionContext extends ConnectionContext {

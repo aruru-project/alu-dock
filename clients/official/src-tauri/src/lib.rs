@@ -180,6 +180,7 @@ pub fn run() {
             media::published_image,
             media::save_preview_image,
             file_delivery::list_deliverables,
+            file_delivery::preview_deliverable,
             file_delivery::download_deliverable,
             file_delivery::open_saved_deliverable,
             observation::start_conversation_follow,
