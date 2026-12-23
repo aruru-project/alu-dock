@@ -41,7 +41,7 @@ const LEAD_DOCK_TOOLS: readonly DockToolDefinition[] = TOP_LEVEL_DOCK_TOOLS.filt
 /** A lead child Work's Dock tools: reporting to its parent, and starting and managing child Works of its own. */
 export const LEAD_DOCK_TOOL_NAMES: readonly string[] = [DOCK_REPORT_TOOL, ...LEAD_DOCK_TOOLS.map((tool) => tool.name)];
 const DOCK_TOOLS_EXTENSION_PATH = "<inline:alu-dock-tools>";
-const REPORT_DONE_DESCRIPTION = "false: a question or material finding for your parent now. true: your final report, including any unresolved blocker; ends this turn, not a claim of success.";
+const REPORT_DONE_DESCRIPTION = "true: one final report with the outcome, checks and remaining blockers; ends your turn, not a claim of success. false: only if your parent must decide, coordinate or intervene now.";
 const CHILD_SEND_SCHEMA = {
   type: "object",
   properties: {
@@ -617,17 +617,17 @@ function isWorkWake(message: { role: string; customType?: string }): boolean {
 
 /** A child Work's dock_send. A lead's also reaches its own child Works, named by target. */
 function registerReport(pi: ExtensionAPI, bridge: DockToolsBridge, role: ChildRole): void {
-  const toParent = "it reaches your parent at its next step. Resolve technical issues yourself. Ask your parent for decisions about the task; tell it what you tried and what you recommend.";
+  const toParent = "Each message wakes your parent or interrupts its work at the next step. Normally finish and verify the task, then send one final report. Keep findings and milestones for that report. If you need action now, say what you need and recommend a course of action.";
   pi.registerTool({
     name: DOCK_REPORT_TOOL,
     label: role === "lead" ? "Message your parent or child Work" : "Message your parent",
     description: toolDescription(role === "lead"
-      ? `Send a message to the Work that created you, leaving out target: ${toParent} Or send one to a child Work of your own, naming it with target and leaving out done; it gets the message at its next step and owes you a result again. Never send acknowledgments or empty progress such as that you are still working.`
-      : `Send a message to the Work that created you; ${toParent} Never send acknowledgments or empty progress such as that you are still working.`),
+      ? `Omit target to report to your parent. ${toParent} To direct your own child Work, name it with target and omit done. It gets the message at its next step and owes you a result again.`
+      : `Report to your parent. ${toParent}`),
     parameters: role === "lead" ? LEAD_SEND_SCHEMA : CHILD_SEND_SCHEMA,
     execute: async (toolCallId: string, params: { target?: string; message: string; done?: boolean }) => {
       if (params.target === undefined && params.done === undefined) {
-        throw new Error("Set done when you message the Work that created you: true for your final result, false for something it should know or answer now.");
+        throw new Error(`Set done when reporting to your parent. ${REPORT_DONE_DESCRIPTION}`);
       }
       const receipt = await bridge.invoke({
         type: "send", operationId: randomUUID(), message: params.message,
