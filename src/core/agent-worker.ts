@@ -374,6 +374,8 @@ export interface AgentWorkerState {
   isPreparing?: boolean;
   /** Owner observation only: Work mail still waiting to join the conversation, not user Queue input. */
   hasPendingMail?: boolean;
+  /** This turn is handling delegated work, not just a question from the user. */
+  workingForParent?: true;
   isCompacting: boolean;
   gitBranch?: string;
   modelState: AgentModelState;

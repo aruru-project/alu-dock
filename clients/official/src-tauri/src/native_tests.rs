@@ -295,13 +295,23 @@ fn workspace_cache_is_bound_to_the_current_work_context_and_replaced_on_new_read
 }
 
 #[test]
-fn work_finishing_before_the_first_away_read_notifies_at_the_chosen_time() {
-    let mut tracker = AwayCompletionTracker::from_running_instance_ids(&["work-a".into()]);
-    tracker.observe(&[AwayInstanceState {
-        instance_id: "work-a".into(),
+fn away_notifies_for_the_parent_only_even_if_children_start_or_finish_during_the_delay() {
+    let work = |id: &str, is_child, execution| AwayInstanceState {
+        is_child,
+        instance_id: id.into(),
         display_name: "Windows 客户端".into(),
-        execution: InstanceExecution::Idle,
-    }]);
+        execution,
+    };
+    // #703: the initial running list can include a child, and later reads can
+    // discover new helpers while the app is in the background.
+    let mut tracker =
+        AwayCompletionTracker::from_running_instance_ids(&["parent".into(), "child".into()]);
+    tracker.observe(&[
+        work("parent", false, InstanceExecution::Idle),
+        work("child", true, InstanceExecution::Idle),
+        work("helper", true, InstanceExecution::Running),
+    ]);
+    tracker.observe(&[work("helper", true, InstanceExecution::Idle)]);
 
     let grace = WindowsAwayDelay::FiveMinutes.duration().unwrap();
     assert!(
@@ -312,7 +322,7 @@ fn work_finishing_before_the_first_away_read_notifies_at_the_chosen_time() {
     assert_eq!(
         tracker.take_ready(Duration::from_secs(300), grace),
         vec![AwayCompletion {
-            instance_id: "work-a".into(),
+            instance_id: "parent".into(),
             display_name: "Windows 客户端".into(),
         }]
     );

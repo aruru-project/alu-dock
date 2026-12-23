@@ -77,7 +77,7 @@ test("after a Host is killed the reopened parent finds its interrupted child and
     await waitFor(async () => (await host.client.status(parent.id)).execution === "idle", "The parent did not settle after its message");
     resumed.tools({ id: "report", name: "dock_send", arguments: { message: "REVIEW_COMPLETE: restore the bracket.", done: true } });
     const done = await coordinator.request(6);
-    assert.ok(done.body.messages?.some(message => JSON.stringify(message.content).includes("[来自子 Work「Reviewer」· 已完成]\\nREVIEW_COMPLETE")),
+    assert.ok(done.body.messages?.some(message => JSON.stringify(message.content).includes("[来自子 Work「Reviewer」· 最终回复]\\nREVIEW_COMPLETE")),
       "The reopened coordinator did not receive the original reviewer's final result");
     done.text("Review received.");
   } finally {

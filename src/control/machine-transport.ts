@@ -1917,7 +1917,9 @@ export class SubHostMachineConnection {
     for (const pending of this.sourceOffRequests.values()) pending.reject(new Error("Main went offline before Dock tools were disabled"));
     this.sourceOffRequests.clear();
     for (const [id, pending] of this.parentMessages) {
-      if (this.stopped) this.finishParentMessage(id, new UnconfirmedParentDelivery());
+      // A quiet notice has no caller awaiting a receipt. Release the queue;
+      // ChildActivity retries with the same ID only if this silence persists.
+      if (this.stopped || pending.record.message.type === "child_quiet") this.finishParentMessage(id, new UnconfirmedParentDelivery());
       else pending.reconnectTimer ??= setTimeout(() => this.finishParentMessage(id, new UnconfirmedParentDelivery()), MAIN_CONNECTION_WAIT_MS);
     }
     for (const pending of this.modelQuestions.values()) pending.reject(new ModelServiceUnavailableError("Main went offline before it answered the model question"));
@@ -1959,7 +1961,9 @@ export class SubHostMachineConnection {
     const socket = this.socket;
     if (!this.ready || !socket || socket.destroyed) return Promise.reject(new Error("This Machine is not connected to Main, where the Work that created you runs. Send it again once the connection is back."));
     if (!supportsMachineV2(socket)) return Promise.reject(new Error(UPDATE_FOR_MESSAGES));
-    const requestId = randomUUID();
+    // Older peers reject unknown message types and would close the whole link.
+    if (message.type === "child_quiet" && socket.alpnProtocol !== MACHINE_V3) return Promise.resolve();
+    const requestId = message.type === "child_quiet" ? message.noticeId : randomUUID();
     return new Promise<void>((resolve, reject) => {
       const record = { kind: "machine_parent_message" as const, requestId, parentId, message };
       this.parentMessages.set(requestId, { record, resolve, reject });

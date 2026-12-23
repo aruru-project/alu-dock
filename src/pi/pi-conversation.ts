@@ -655,8 +655,10 @@ function projectPrivateToolContent(content: unknown, publishedFiles?: TransientF
 function projectPrivateToolCall(value: Record<string, unknown>): Record<string, unknown> {
   return {
     type: "toolCall",
-    id: safeRequiredText(value.id, 128, "unknown"),
-    name: safeRequiredText(value.name, 256, "tool"),
+    // A streamed call may have only an index so far. Keep missing identity
+    // empty until the provider supplies it; never start a phantom "unknown" call.
+    id: safeOptionalText(value.id, 128) ?? "",
+    name: safeOptionalText(value.name, 256) ?? "",
     arguments: projectJsonObject(value.arguments).value,
   };
 }
@@ -855,9 +857,9 @@ export class PiConversationProjector {
     const finalToolCall = isRecord(update.toolCall) ? update.toolCall : undefined;
     const toolCall = finalToolCall ?? partialToolCall;
     const rawId = typeof toolCall?.id === "string" ? toolCall.id : undefined;
-    if (!rawId) return [];
+    const toolName = safeOptionalText(toolCall?.name, 256);
+    if (!rawId || !toolName) return [];
     const toolCallId = safeRequiredText(rawId, 128, "unknown");
-    const toolName = safeRequiredText(toolCall?.name, 256, "tool");
     const args = projectJsonObject(toolCall?.arguments ?? {});
     if (!this.announcedToolCalls.has(toolCallId)) {
       this.announcedToolCalls.add(toolCallId);

@@ -504,7 +504,7 @@ test("a lead child Work reports a stop to its parent only while it owes a result
   assert.ok(waitText.includes("Still working: \"Review\"") && waitText.includes('"stillOwed":true') && waitText.includes("OLD_RESULT"), waitText);
   parentOfReview.setIdle(true);
   parentOfReview.bridge.receive(reviewSays("OLDER_STILL", 0));
-  assert.ok(parentOfReview.state.messages.some(({ message }) => String((message as { content?: unknown }).content).startsWith("[来自子 Work「Review」· 已完成，你后来发的消息它还没回]\nOLDER_STILL")));
+  assert.ok(parentOfReview.state.messages.some(({ message }) => String((message as { content?: unknown }).content).startsWith("[来自子 Work「Review」· 最终回复，你后来发的消息它还没回]\nOLDER_STILL")));
   parentOfReview.bridge.receive(reviewSays("NEW_RESULT", 1));
   assert.deepEqual(parentOfReview.bridge.children.waiting, []);
 

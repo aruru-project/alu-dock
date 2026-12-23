@@ -1,9 +1,10 @@
 import { INITIAL_WORK_PROGRESS, unconfirmedDelivery, type WorkProgress } from "../core/work-progress.js";
 import { shortenLastWords, type DockToolsRequest, type DockToolsResult, type WorkDelivery, type WorkDeliveryReceipt, type WorkMessage, type WorkMessageSender } from "../core/dock-tools.js";
-import type { InstanceSnapshot } from "../core/instance-dto.js";
+import type { DockEvent, InstanceSnapshot } from "../core/instance-dto.js";
 import type { CatalogInstanceRecord } from "../core/catalog.js";
 import type { ObservedInstanceStatus } from "../core/instance-observation.js";
 import type { ManagedInstance } from "../core/managed-instance.js";
+import { ChildActivity } from "./child-activity.js";
 import { matchToolTarget, observationStatus } from "./instance-observation-service.js";
 
 /** Main may have taken a report even though its answer did not make it back. */
@@ -21,6 +22,7 @@ export interface WorkMessageRecipient {
 export interface WorkParent { id: string; name: string }
 
 interface WorkMessagesPort {
+  childQuietMs?: number;
   /** A parent's direct children, including interrupted Works with no running process. */
   children(parentId: string): InstanceSnapshot[];
   /** A child Work's parent while it can take messages: one running here, or the resident assistant on Main. */
@@ -52,6 +54,8 @@ export function childAliasRoute(sourceId: string, selector: string, works: reado
  * apart, so none undoes another.
  */
 interface Ledger extends WorkProgress {
+  /** Only the current run, never restored from the catalog. */
+  activity?: ChildActivity;
   /** A Stop may already have retired this ledger before its own receipt is sent.
    * In-flight actions still see the last address assigned to this child. */
   mainIdentity?: MainIdentity;
@@ -192,6 +196,42 @@ export class WorkMessages {
     };
   }
 
+  observeChild(instance: ManagedInstance, snapshot: InstanceSnapshot, event: DockEvent): void {
+    const ledger = this.ledgers.get(instance.id);
+    if (!ledger) return;
+    if (snapshot.lifecycle !== "active" || snapshot.execution !== "running" || event.type === "run.settled"
+      || event.type === "session.replaced" || ledger.next - 1 <= Math.max(ledger.answered, ledger.closed)) {
+      this.endActivity(instance.id);
+      return;
+    }
+    // The run can start before the parent's send receipt. Check what was actually
+    // handed over only at delivery, behind any final result already in flight.
+    ledger.activity ??= new ChildActivity(async ({ text, noticeId }, current) => {
+      const parent = this.port.parent(instance.snapshot());
+      if (!parent) return;
+      await this.deliver(parent, () => {
+        // An old missing result alone doesn't make the user's later question
+        // the parent's work. Check the Worker's current turn on each attempt.
+        if (!current() || ledger.takingBack || ledger.handed <= Math.max(ledger.answered, ledger.closed)
+          || !instance.workingForParent()) return undefined;
+        return { type: "child_quiet", from: this.childSender(instance.snapshot(), ledger), text, noticeId };
+      });
+    }, this.port.childQuietMs);
+    ledger.activity.observe(snapshot, event);
+  }
+
+  endActivity(childId: string): void {
+    const ledger = this.ledgers.get(childId);
+    if (ledger?.activity) {
+      ledger.activity.cancel();
+      delete ledger.activity;
+    }
+  }
+
+  parentReconnected(childId: string): void {
+    this.ledgers.get(childId)?.activity?.reconnected();
+  }
+
   /** A child Work is stopping or crashed. Its parent hears of it once if a result was still owed, unless the parent is leaving too. */
   childLeaving(child: ManagedInstance): void {
     const ledger = this.ledgers.get(child.id);
@@ -288,7 +328,7 @@ export class WorkMessages {
     return ledger;
   }
 
-  private save(id: string, { held: _held, takingBack: _takingBack, mainIdentity: _address, ...progress }: Ledger, effect: "pre_effect" | "post_effect" = "post_effect", mainIdentity?: MainIdentity): Promise<void> | undefined {
+  private save(id: string, { held: _held, takingBack: _takingBack, mainIdentity: _address, activity: _activity, ...progress }: Ledger, effect: "pre_effect" | "post_effect" = "post_effect", mainIdentity?: MainIdentity): Promise<void> | undefined {
     return this.port.save?.(id, progress, effect, mainIdentity);
   }
 

@@ -593,6 +593,10 @@ class AssistantAgent implements WorkerAgent {
     if (message.type === "message" && message.delivery === "steer" && !this.engine.isStreaming) {
       throw new AgentInvalidDeliveryModeError("steer", false);
     }
+    if (message.type === "child_quiet") {
+      this.arrive(workMessageEntry(message, false), `Dock 提醒：子 Work「${firstLine(message.from.name, 60)}」暂时没有进展`);
+      return;
+    }
     this.workReceipts.receive(message);
     const receiptId = this.workReceipts.id(message);
     this.desk.heard(message, receiptId);

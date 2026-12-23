@@ -41,7 +41,7 @@ const LEAD_DOCK_TOOLS: readonly DockToolDefinition[] = TOP_LEVEL_DOCK_TOOLS.filt
 /** A lead child Work's Dock tools: reporting to its parent, and starting and managing child Works of its own. */
 export const LEAD_DOCK_TOOL_NAMES: readonly string[] = [DOCK_REPORT_TOOL, ...LEAD_DOCK_TOOLS.map((tool) => tool.name)];
 const DOCK_TOOLS_EXTENSION_PATH = "<inline:alu-dock-tools>";
-const REPORT_DONE_DESCRIPTION = "true: your final result for the work your parent handed you; your turn ends after sending it. false: something your parent should know or answer now, such as a finding that affects its work, a question or a point to agree on; keep working.";
+const REPORT_DONE_DESCRIPTION = "true: one final report with the outcome, checks and remaining blockers; ends your turn, not a claim of success. false: only if your parent must decide, coordinate or intervene now.";
 const CHILD_SEND_SCHEMA = {
   type: "object",
   properties: {
@@ -93,6 +93,8 @@ class OwedResult {
     this.read = Math.max(parentRead, progress.handed >= 0 ? 0 : -1);
     this.owed = Math.max(progress.answered, progress.closed) < Math.max(progress.handed, parentRead);
   }
+
+  get workingForParent(): boolean { return this.owed && this.carriesParentWork; }
 
   /** Sent with a final result: a newer parent message is still owed after it (card #674). */
   get parentMessagesRead(): number { return this.read; }
@@ -222,6 +224,7 @@ export class DockToolsBridge {
 
   /** The number of the parent's latest message this child Work has read, sent with its final result. */
   get parentMessagesRead(): number { return this.owed?.parentMessagesRead ?? 0; }
+  get workingForParent(): boolean { return this.owed?.workingForParent === true; }
 
   get enabled(): boolean { return this.enabledValue; }
 
@@ -275,7 +278,8 @@ export class DockToolsBridge {
     if (message.type === "message" && message.delivery === "steer" && this.context?.isIdle()) {
       throw new AgentInvalidDeliveryModeError("steer", false);
     }
-    this.receipts?.receive(message);
+    // Never replay a transient inactivity notice after a crash.
+    if (message.type !== "child_quiet") this.receipts?.receive(message);
     // A dock_wait in progress took it as its result: it reaches the model there.
     if (this.children.receive(message)) {
       this.owed?.childMessage();
@@ -617,17 +621,17 @@ function isWorkWake(message: { role: string; customType?: string }): boolean {
 
 /** A child Work's dock_send. A lead's also reaches its own child Works, named by target. */
 function registerReport(pi: ExtensionAPI, bridge: DockToolsBridge, role: ChildRole): void {
-  const toParent = "it reaches your parent at its next step, even while it is working. You and your parent work at the same time. With done: false, tell it what it should know or answer now, such as a finding that affects its work, a question or a point to agree on, and keep working. With done: true, send your final result for the work it handed you; your turn ends. Your parent sees only what you send this way.";
+  const toParent = "Each message wakes your parent or interrupts its work at the next step. Normally finish and verify the task, then send one final report. Keep findings and milestones for that report. If you need action now, say what you need and recommend a course of action.";
   pi.registerTool({
     name: DOCK_REPORT_TOOL,
     label: role === "lead" ? "Message your parent or child Work" : "Message your parent",
     description: toolDescription(role === "lead"
-      ? `Send a message to the Work that created you, leaving out target: ${toParent} Or send one to a child Work of your own, naming it with target and leaving out done; it gets the message at its next step and owes you a result again. Never send acknowledgments or empty progress such as that you are still working.`
-      : `Send a message to the Work that created you; ${toParent} Never send acknowledgments or empty progress such as that you are still working.`),
+      ? `Omit target to report to your parent. ${toParent} To direct your own child Work, name it with target and omit done. It gets the message at its next step and owes you a result again.`
+      : `Report to your parent. ${toParent}`),
     parameters: role === "lead" ? LEAD_SEND_SCHEMA : CHILD_SEND_SCHEMA,
     execute: async (toolCallId: string, params: { target?: string; message: string; done?: boolean }) => {
       if (params.target === undefined && params.done === undefined) {
-        throw new Error("Set done when you message the Work that created you: true for your final result, false for something it should know or answer now.");
+        throw new Error(`Set done when reporting to your parent. ${REPORT_DONE_DESCRIPTION}`);
       }
       const receipt = await bridge.invoke({
         type: "send", operationId: randomUUID(), message: params.message,
