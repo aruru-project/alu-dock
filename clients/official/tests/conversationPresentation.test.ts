@@ -72,16 +72,23 @@ function toolEvent(sequence: number, eventType: string, data: Record<string, unk
 
 test('长回复结束时，较短的预览不截断已收到的正文和原文', () => {
   // A news digest lost everything after the first 8,000 characters at completion.
-  const live = createLiveConversationProjector({ instance: { execution: 'running' } } as ConversationBootstrap)
   const prefix = '正文'.repeat(4000)
-  const tail = '\n\n**完整结尾**'
-  const messageId = 'digest'
-  live.apply(toolEvent(1, 'message.delta', { messageId, block: 'text', delta: prefix }))
-  live.apply(toolEvent(2, 'message.delta', { messageId, block: 'text', delta: tail }))
-  live.apply(toolEvent(3, 'message.completed', { messageId, role: 'assistant', content: [{ type: 'text', text: prefix }] }))
-  live.apply(toolEvent(4, 'run.settled', { status: 'completed' }))
-  const row = conversationRows(live.snapshot()).find(row => row.kind === 'assistant-group')
-  assert.ok(row && assistantMarkdownSource(row.parts) === prefix + tail)
+  const tail = '\n\n**第一段结尾**'
+  const last = '\n\n第二段'
+  function original(stream: string, previews: string[]) {
+    const live = createLiveConversationProjector({ instance: { execution: 'running' } } as ConversationBootstrap)
+    const messageId = 'digest'
+    live.apply(toolEvent(1, 'message.delta', { messageId, block: 'text', delta: prefix }))
+    live.apply(toolEvent(2, 'message.delta', { messageId, block: 'text', delta: stream }))
+    live.apply(toolEvent(3, 'message.completed', { messageId, role: 'assistant', content: previews.map(text => ({ type: 'text', text })) }))
+    live.apply(toolEvent(4, 'run.settled', { status: 'completed' }))
+    const row = conversationRows(live.snapshot()).find(row => row.kind === 'assistant-group')
+    return row && assistantMarkdownSource(row.parts)
+  }
+  assert.ok(original(tail, [prefix]) === prefix + tail)
+  // Each block has its own preview: the missing part can be in the middle.
+  assert.ok(original(tail + last, [prefix, last]) === prefix + tail + last)
+  assert.ok(original(tail + last, [prefix, '更正']) === prefix + '更正')
 })
 
 // Master-side review: hydration upgraded the source and retired an open image
