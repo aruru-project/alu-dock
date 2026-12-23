@@ -70,6 +70,20 @@ function toolEvent(sequence: number, eventType: string, data: Record<string, unk
   return { sequence, runtimeGeneration: 1, occurredAt: '2026-08-25T00:00:00Z', eventType, data }
 }
 
+test('长回复结束时，较短的预览不截断已收到的正文和原文', () => {
+  // A news digest lost everything after the first 8,000 characters at completion.
+  const live = createLiveConversationProjector({ instance: { execution: 'running' } } as ConversationBootstrap)
+  const prefix = '正文'.repeat(4000)
+  const tail = '\n\n**完整结尾**'
+  const messageId = 'digest'
+  live.apply(toolEvent(1, 'message.delta', { messageId, block: 'text', delta: prefix }))
+  live.apply(toolEvent(2, 'message.delta', { messageId, block: 'text', delta: tail }))
+  live.apply(toolEvent(3, 'message.completed', { messageId, role: 'assistant', content: [{ type: 'text', text: prefix }] }))
+  live.apply(toolEvent(4, 'run.settled', { status: 'completed' }))
+  const row = conversationRows(live.snapshot()).find(row => row.kind === 'assistant-group')
+  assert.ok(row && assistantMarkdownSource(row.parts) === prefix + tail)
+})
+
 // Master-side review: hydration upgraded the source and retired an open image
 // by changing its display key, despite identical occurrence/ref identity.
 const imageRecord = { entryId: 'entry', recordId: 'entry', kind: 'message', source: 'user', visibility: 'conversation', content: [{ type: 'image', mimeType: 'image/png', contentRef: 'opaque-ref' }] } as HistoryRecord

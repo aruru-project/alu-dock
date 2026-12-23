@@ -1522,6 +1522,14 @@ fn finish_checkpoint_entry(
         error: remaining_error,
     });
     content_transaction(entry, updates, |entry| {
+        // A history continuation only covers the prefix that existed when it
+        // was issued. New replies must be located from the latest page, even
+        // if an older scan is still in flight. Keep known bodies and locations.
+        if entry.records.last().map(|item| &item.entry_id)
+            != records.last().map(|item| &item.entry_id)
+        {
+            entry.reads.reset_locator();
+        }
         entry.records = records;
         entry.display_start = display_start;
         entry.records_revision += 1;

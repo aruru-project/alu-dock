@@ -55,7 +55,7 @@ impl BodyReads {
     pub(crate) fn locator_matches(&self, generation: u64) -> bool {
         self.locator_generation == generation
     }
-    fn reset_locator(&mut self) {
+    pub(crate) fn reset_locator(&mut self) {
         self.cursor = None;
         self.context = ConversationReadContext::default();
         self.scan_done = false;

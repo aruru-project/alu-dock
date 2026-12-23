@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { FileText } from '@lucide/vue'
 import AttachmentCard from './AttachmentCard.vue'
+import ConversationPreview from './ConversationPreview.vue'
 import ConversationProcessParts from './ConversationProcessParts.vue'
 import ShellRunRow from './ShellRunRow.vue'
 import WorkMessageSource from './WorkMessageSource.vue'
@@ -44,7 +45,11 @@ const detailsOpen = (event: Event) => (event.target as { open?: boolean } | null
           <div class="msg-user-top"><span class="msg-user-prefix">&gt;</span><span v-if="row.text" class="msg-user-text">{{ row.text }}</span></div>
           <div v-if="row.images?.length" class="msg-user-images"><ConversationProcessParts :parts="row.images" :streaming-parts="streamingParts" :tool-open="toolOpen" :image-resource="imageResource" @tool-toggle="(id, event) => emit('toolToggle', id, event)" @image-request="emit('imageRequest', $event)" @image-preview="emit('imagePreview', $event)" @image-failed="emit('imageFailed', $event)" /></div>
           <div v-if="row.attachments?.length" class="message-attachments"><AttachmentCard v-for="attachment in row.attachments" :key="attachment.fileId" compact :name="attachment.name" :size-bytes="attachment.sizeBytes" :media-type="attachment.mediaType" :preview-url="attachmentPreviews[attachment.fileId]?.url" @preview="emit('attachmentPreview', attachment.fileId, attachment.name)" /></div>
-          <div v-if="row.text || row.time" class="msg-timestamp"><button v-if="row.text" type="button" class="message-text-action" aria-label="查看你的消息原文" @click="emit('openText', '你的消息', row.text)"><FileText :size="12" />原文</button><span>{{ row.time }}</span></div>
+          <div v-if="row.text || row.time || row.previewEntryId" class="msg-timestamp">
+            <button v-if="row.text" type="button" class="message-text-action" :aria-label="row.previewEntryId ? '查看你的消息预览' : '查看你的消息原文'" @click="emit('openText', row.previewEntryId ? '你的消息（预览）' : '你的消息', row.text)"><FileText :size="12" />{{ row.previewEntryId ? '预览' : '原文' }}</button>
+            <ConversationPreview v-if="row.previewEntryId" :entry-id="row.previewEntryId" :state="recordState?.(row.previewEntryId)" @read="emit('retryRecord', $event)" />
+            <span>{{ row.time }}</span>
+          </div>
         </div>
       </article>
 
@@ -52,7 +57,11 @@ const detailsOpen = (event: Event) => (event.target as { open?: boolean } | null
         <img src="../assets/console_icon_small.png" alt="Agent" class="alu-msg-avatar" />
         <div class="alu-msg-assistant-content">
           <div class="alu-msg-assistant-body"><ConversationProcessParts :parts="row.parts" :streaming-parts="streamingParts" :tool-open="toolOpen" :image-resource="imageResource" :collapsed="collapsed" :final-row="finalRow" @tool-toggle="(id, event) => emit('toolToggle', id, event)" @image-request="emit('imageRequest', $event)" @image-preview="emit('imagePreview', $event)" @image-failed="emit('imageFailed', $event)" /><div v-if="collapsed && finalRow && finalReplyMissing(row.parts)" class="msg-notice">回复正文未显示；点上方摘要行可查看这一轮的过程。</div></div>
-          <div v-if="hasAssistant(row.parts) || row.time" class="msg-assistant-timestamp"><button v-if="hasAssistant(row.parts)" type="button" class="message-text-action" aria-label="查看 Agent 回复原文" @click="emit('openText', 'Agent 回复', assistantMarkdownSource(row.parts), true)"><FileText :size="12" />原文</button><span>{{ row.time }}</span></div>
+          <div v-if="hasAssistant(row.parts) || row.time || row.previewEntryId" class="msg-assistant-timestamp">
+            <button v-if="hasAssistant(row.parts)" type="button" class="message-text-action" :aria-label="row.previewEntryId ? '查看 Agent 回复预览' : '查看 Agent 回复原文'" @click="emit('openText', row.previewEntryId ? 'Agent 回复（预览）' : 'Agent 回复', assistantMarkdownSource(row.parts), true)"><FileText :size="12" />{{ row.previewEntryId ? '预览' : '原文' }}</button>
+            <ConversationPreview v-if="row.previewEntryId" :entry-id="row.previewEntryId" :state="recordState?.(row.previewEntryId)" @read="emit('retryRecord', $event)" />
+            <span>{{ row.time }}</span>
+          </div>
         </div>
       </article>
 
@@ -64,14 +73,7 @@ const detailsOpen = (event: Event) => (event.target as { open?: boolean } | null
           <template v-else>{{ row.title }}</template>
         </div>
         <div class="alu-record-body"><ConversationProcessParts :parts="row.parts" :streaming-parts="streamingParts" :tool-open="toolOpen" :image-resource="imageResource" :collapsed="collapsed && !row.keep" :final-row="finalRow" @tool-toggle="(id, event) => emit('toolToggle', id, event)" @image-request="emit('imageRequest', $event)" @image-preview="emit('imagePreview', $event)" @image-failed="emit('imageFailed', $event)" /></div>
-        <div v-if="row.preview" class="msg-notice" role="status">
-          <template v-if="!row.entryId">这条消息只显示预览。转入历史后会在这里补全。</template>
-          <template v-else-if="recordState?.(row.entryId).loading">当前是预览，正在读取全文…</template>
-          <template v-else>
-            {{ recordState?.(row.entryId).error ? '全文未能载入，当前是预览。' : '当前是预览。' }}
-            <button type="button" class="alu-link-button read-message" @click="emit('retryRecord', row.entryId)">{{ recordState?.(row.entryId).error ? '重试' : '读取全文' }}</button>
-          </template>
-        </div>
+        <ConversationPreview v-if="row.preview" :entry-id="row.entryId" :state="row.entryId ? recordState?.(row.entryId) : undefined" @read="emit('retryRecord', $event)" />
       </section>
 
       <div v-else-if="row.kind === 'notice'" class="conversation-row alu-live-notice-row" :data-conversation-id="row.id"><div :class="row.tone === 'error' ? 'msg-error' : row.tone === 'warning' ? 'msg-warning' : 'msg-notice'">{{ row.text }}</div></div>
@@ -160,6 +162,7 @@ const detailsOpen = (event: Event) => (event.target as { open?: boolean } | null
 }
 .msg-timestamp,
 .msg-assistant-timestamp {
+  flex-wrap: wrap;
   align-items: center;
   gap: 7px;
 }
@@ -221,7 +224,6 @@ const detailsOpen = (event: Event) => (event.target as { open?: boolean } | null
   letter-spacing: 0.04em;
 }
 .alu-record-body { min-width: 0; }
-.read-message { min-height: 40px; min-width: 44px; }
 .alu-record-summary { border-left-color: var(--alu-accent-border); }
 .alu-record-extension { border-left-color: var(--alu-highlight); }
 /* A message from another Work: the title says whose words they are. */
