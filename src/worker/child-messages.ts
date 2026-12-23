@@ -128,7 +128,7 @@ export class ChildMessages {
   /** A message to this Work. True when a running dock_wait took it as its result. */
   receive(message: WorkMessage): boolean {
     if (message.from.relation !== "child") return false;
-    if (message.type === "child_stopped" || message.done === true) {
+    if (message.type === "child_stopped" || (message.type === "message" && message.done)) {
       const ledger = this.ledger(message.from.id, message.from.name);
       this.reports.set(message, ledger);
       // Without a number, from an older Host: it settles everything.
@@ -208,7 +208,7 @@ export class ChildMessages {
     const take = (message: WorkMessage): void => {
       messages.push(message);
       // A question, a finding, or a final result for earlier work: answer it now. receive() counted it already.
-      const final = message.type === "child_stopped" || message.done === true;
+      const final = message.type === "child_stopped" || (message.type === "message" && message.done);
       const id = this.reporterId(message);
       if (!final || this.owes(id)) finish("received");
       else if (request.all === true ? allSettled() : request.target === undefined || chosenIds.has(id)) finish("received");

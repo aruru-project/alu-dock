@@ -122,6 +122,7 @@ function captureState(runtime: PiAgentAdapter, bridge: DockToolsBridge): AgentWo
     isStreaming: runtime.isStreaming,
     ...(runtime.isPreparing ? { isPreparing: true } : {}),
     ...(bridge.hasPendingMail ? { hasPendingMail: true } : {}),
+    ...(bridge.workingForParent ? { workingForParent: true } : {}),
     isCompacting: runtime.isCompacting,
     ...(runtime.getGitBranch() === undefined ? {} : { gitBranch: runtime.getGitBranch() }),
     modelState: runtime.getModelState(),

@@ -337,7 +337,7 @@ test("real Pi Workers discover, delegate and exchange findings through SubHost a
   await waitFor(async () => {
     while (coordinatorProvider.requests.length > next) {
       const request = coordinatorProvider.requests[next++]!;
-      answeredResult ||= JSON.stringify(request.body.messages).includes("[来自子 Work「Routed reviewer」· 已完成]\\nROUTED_DONE");
+      answeredResult ||= JSON.stringify(request.body.messages).includes("[来自子 Work「Routed reviewer」· 最终回复]\\nROUTED_DONE");
       request.text(answeredResult ? "ROUTED_RESULT_SEEN" : "Received completion.");
     }
     // A result can open another turn while an older idle snapshot is on its way.
@@ -704,7 +704,7 @@ test("the assistant keeps her remote reviewer through Reload and a lost connecti
     const final = await continued(5, 3);
     final.tools({ id: "result", name: "dock_send", arguments: { message: "RESTORE_THE_BRACKET", done: true } });
     const delivered = await coordinator.request(7);
-    assert.ok(JSON.stringify(delivered.body.messages).includes("[来自子 Work「Reviewer」· 已完成]\\nRESTORE_THE_BRACKET"));
+    assert.ok(JSON.stringify(delivered.body.messages).includes("[来自子 Work「Reviewer」· 最终回复]\\nRESTORE_THE_BRACKET"));
     await settle(7);
 
     // Even when the SubHost misses the clean shutdown, this child is retired on reconnect.

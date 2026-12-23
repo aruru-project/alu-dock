@@ -148,7 +148,8 @@ const DOCK_ONLY = new Set<string>([WORK_WAKE_TYPE, ASSISTANT_STATUS_NOTE, ASSIST
 function extensionEntry(base: { entryId: string; at: string }, customType: unknown, content: string | readonly Block[] | undefined, details: unknown): Omit<AssistantEntry, "parentId"> | undefined {
   if (typeof customType === "string" && DOCK_ONLY.has(customType)) return undefined;
   const workMessage = customType === WORK_MESSAGE_TYPE ? workMessageInfo(details) : undefined;
-  const kind = typeof customType === "string" && WORK_SPEAKS.has(customType) ? "work" : "notice";
+  const quiet = customType === WATCH_NOTICE_TYPE && (details as { kind?: unknown } | undefined)?.kind === "quiet";
+  const kind = !quiet && typeof customType === "string" && WORK_SPEAKS.has(customType) ? "work" : "notice";
   return withText({ ...base, kind, ...(workMessage ? { workMessage } : {}) }, contentText(content));
 }
 
