@@ -63,10 +63,11 @@ const MACHINE_LISTENER_RETRY_MS = 1_000;
 // The machine hello is closed on older releases. Negotiate before either side sends a new
 // private record; peers that offer no ALPN keep their existing machine link and operations.
 const MACHINE_V2 = "aludock-machine-v2";
-const MACHINE_V3 = "aludock-machine-v3";
-const MACHINE_PROTOCOLS = [MACHINE_V3, MACHINE_V2];
+const MACHINE_V3 = "aludock-machine-v3"; // Dock's child inactivity notices
+const MACHINE_V4 = "aludock-machine-v4"; // Main's input settings on ready and on change
+const MACHINE_PROTOCOLS = [MACHINE_V4, MACHINE_V3, MACHINE_V2];
 export function supportsMachineV2(socket: Pick<TLSSocket, "alpnProtocol">): boolean {
-  return socket.alpnProtocol === MACHINE_V2 || socket.alpnProtocol === MACHINE_V3;
+  return typeof socket.alpnProtocol === "string" && MACHINE_PROTOCOLS.includes(socket.alpnProtocol);
 }
 
 function needsMachineV2(request: DockToolsRequest): boolean {
@@ -1078,7 +1079,7 @@ export class MainMachineController implements RemoteInstanceDirectory {
             // a full catalog of UUIDs fits one frame; no conversation data goes back.
             const ids = supportsMachineV2(socket) && snapshots.some(item => item.parentId)
               ? this.parentIdsForMachine(connection.machine.id) : undefined;
-            const feed = socket.alpnProtocol === MACHINE_V3 ? this.options.models?.service?.modelCapabilities : undefined;
+            const feed = socket.alpnProtocol === MACHINE_V4 ? this.options.models?.service?.modelCapabilities : undefined;
             let sent = feed?.current;
             await writeMachine(socket, { kind: "machine_ready", mainHostEpoch: this.options.mainHostEpoch,
               ...(sent ? { modelCapabilities: sent } : {}),
@@ -1160,7 +1161,8 @@ export class MainMachineController implements RemoteInstanceDirectory {
       try {
         const missing = (what: string): never => { throw new Error(`Main does not offer ${what}`); };
         const result = request.op === "hidden_models" ? await (visibility ?? missing("a hidden-model list")).hiddenModels()
-          : request.op === "visibility_get" ? await (visibility ?? missing("a hidden-model list")).get()
+          // A machine that never gets the overrides can offer only its built-in routes.
+          : request.op === "visibility_get" ? await (visibility ?? missing("a hidden-model list")).get(socket.alpnProtocol === MACHINE_V4 ? "main" : "defaults")
           : request.op === "visibility_set" ? await (visibility ?? missing("a hidden-model list")).set(request.hidden)
           : request.op === "child_models" ? await (childModels ?? missing("a child Work model list")).read()
           : request.op === "assistant" ? await (assistant ?? missing("the assistant")).request(parseAssistantRequest(request.request), this.assistantSource(connection, request.sourceNativeId), controller.signal)
@@ -1962,7 +1964,7 @@ export class SubHostMachineConnection {
     if (!this.ready || !socket || socket.destroyed) return Promise.reject(new Error("This Machine is not connected to Main, where the Work that created you runs. Send it again once the connection is back."));
     if (!supportsMachineV2(socket)) return Promise.reject(new Error(UPDATE_FOR_MESSAGES));
     // Older peers reject unknown message types and would close the whole link.
-    if (message.type === "child_quiet" && socket.alpnProtocol !== MACHINE_V3) return Promise.resolve();
+    if (message.type === "child_quiet" && socket.alpnProtocol === MACHINE_V2) return Promise.resolve();
     const requestId = message.type === "child_quiet" ? message.noticeId : randomUUID();
     return new Promise<void>((resolve, reject) => {
       const record = { kind: "machine_parent_message" as const, requestId, parentId, message };
@@ -2133,7 +2135,7 @@ export class SubHostMachineConnection {
               if (this.socket !== socket || socket.destroyed) return;
             }
             initial = [];
-            this.modelCapabilities.replace(machineRecord.modelCapabilities ?? []);
+            this.modelCapabilities.replace(socket.alpnProtocol === MACHINE_V4 ? machineRecord.modelCapabilities ?? [] : []);
             this.mainHostEpoch = machineRecord.mainHostEpoch;
             ready = true;
             this.ready = true;
@@ -2193,7 +2195,7 @@ export class SubHostMachineConnection {
     this.lastMainRecordAt = Date.now();
     if (record.kind === "machine_pong") return;
     if (record.kind === "machine_model_capabilities") {
-      if (socket === this.socket && socket.alpnProtocol === MACHINE_V3) this.modelCapabilities.replace(record.models);
+      if (socket === this.socket && socket.alpnProtocol === MACHINE_V4) this.modelCapabilities.replace(record.models);
       return;
     }
     if (record.kind === "machine_tool_source_off_ack") {

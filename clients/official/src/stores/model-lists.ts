@@ -23,7 +23,7 @@ type CapabilitySave = HostSettingSave & { list: 'capabilities'; models: ModelCap
 type SettingSave = ModelListSave | CapabilitySave | SystemSave
 
 const outcomes: Record<SettingSave['list'], { saved: string; failed: string }> = {
-  capabilities: { saved: '已保存在 Main。已连接的 Work 会自动更新。', failed: '模型能力没有保存成功，请稍后重试。' },
+  capabilities: { saved: '已保存在 Main。已连接且支持这项设置的机器会自动更新。', failed: '模型能力没有保存成功，请稍后重试。' },
   system: { saved: '已保存，只对之后新建的 Work 生效。', failed: '默认 system 没有保存成功，请稍后重试。' },
   hidden: { saved: '已保存，下次打开模型选择时生效。', failed: '隐藏列表没有保存成功，请稍后重试。' },
   children: { saved: '已保存，Agent 下次查找模型时生效。', failed: '子 Work 模型名单没有保存成功，请稍后重试。' },

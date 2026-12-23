@@ -6,6 +6,7 @@ import { fileURLToPath } from "node:url";
 import { getAgentDir } from "@earendil-works/pi-coding-agent";
 
 import type { ModelSpeedSupport } from "../core/model-speed.js";
+import type { CatalogInputs } from "../control/model-visibility.js";
 import { parseModelCapabilitiesResult, parseModelCatalogBody, type ModelCapabilityChange } from "../control/protocol.js";
 import { piWorkerRuntimeEnvironment } from "./pi-runtime-environment.js";
 import { definedEnvironment, terminateDetachedProcessTree } from "../worker/worker-process.js";
@@ -80,8 +81,8 @@ export function createPiModelCatalogReader(options: PiModelCatalogOptions) {
     }
   }
 
-  function read() {
-    const settings = options.modelCapabilities?.();
+  function read(inputs: CatalogInputs = "main") {
+    const settings = inputs === "defaults" ? undefined : options.modelCapabilities?.();
     if (!pending || pending.settings !== settings) {
       const result = readOnce(settings).finally(() => { if (pending?.result === result) pending = undefined; });
       pending = { settings, result };
@@ -89,7 +90,7 @@ export function createPiModelCatalogReader(options: PiModelCatalogOptions) {
     return pending.result;
   }
   return {
-    read: async () => (await read()).list,
+    read: async (inputs?: CatalogInputs) => (await read(inputs)).list,
     readCapabilities: async () => (await read()).capabilities,
   };
 }
