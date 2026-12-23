@@ -67,6 +67,7 @@ pub(crate) struct AwayCatalogSnapshot {
 #[cfg(any(target_os = "windows", test))]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct AwayInstanceState {
+    pub(crate) is_child: bool,
     pub(crate) instance_id: String,
     pub(crate) display_name: String,
     pub(crate) execution: InstanceExecution,
@@ -109,7 +110,9 @@ impl AwayCompletionTracker {
     }
 
     pub(crate) fn observe(&mut self, instances: &[AwayInstanceState]) {
-        for instance in instances {
+        // Children report to their parent. Only top-level Works can queue a
+        // Windows notification, even if a child was already running at blur.
+        for instance in instances.iter().filter(|instance| !instance.is_child) {
             let previous = self
                 .executions
                 .insert(instance.instance_id.clone(), instance.execution);
@@ -279,6 +282,7 @@ pub(crate) async fn read_away_catalog(
             .instances
             .into_iter()
             .map(|instance| AwayInstanceState {
+                is_child: instance.parent_id.is_some(),
                 instance_id: instance.id,
                 display_name: instance.display_name,
                 execution: instance.execution,
