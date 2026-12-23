@@ -2,7 +2,7 @@ import type { ConversationItem, ConversationProcessItem, ConversationTurnItem, C
 
 export type GroupedProcessItem = ConversationProcessItem & { groupId: string }
 export type StandaloneConversationRow = Extract<ConversationItem, { kind: 'user' | 'turn' | 'record' | 'shell' }> | Extract<ConversationProcessItem, { kind: 'notice' }>
-export type AssistantGroupRow = { id: string; kind: 'assistant-group'; parts: GroupedProcessItem[]; time: string; sourceEntryIds?: string[]; turnId?: string }
+export type AssistantGroupRow = { id: string; kind: 'assistant-group'; parts: GroupedProcessItem[]; time: string; sourceEntryIds?: string[]; turnId?: string; previewEntryId?: string }
 export type ConversationRow = StandaloneConversationRow | AssistantGroupRow
 
 export function assistantMarkdownSource(parts: readonly ConversationProcessItem[]): string {
@@ -31,6 +31,7 @@ export function conversationRows(items: readonly ConversationItem[]): Conversati
         rows.push(group)
       }
       group.sourceEntryIds = [...new Set([...(group.sourceEntryIds ?? []), ...(item.sourceEntryIds ?? [])])]
+      if (item.previewEntryId) group.previewEntryId = item.previewEntryId
       group.parts.push(item)
       group.time ||= item.groupTime || (item.kind === 'assistant' ? item.time : '')
     } else {

@@ -692,7 +692,7 @@ export type ConversationProcessItem = (
   /** Recorded text shown as written, such as a system prompt section or a tool definition, under what it is. */
   | { id: string; kind: 'plain'; groupId: string; text: string; label?: string; groupTime?: string }
 
-) & { sourceEntryIds?: string[]; turnId?: string }
+) & { sourceEntryIds?: string[]; turnId?: string; previewEntryId?: string }
 
 export type ConversationTurnStatus = 'running' | 'completed' | 'aborted' | 'failed' | 'interrupted' | 'unconfirmed'
 /** One Agent run. Live turns are exact (`run.started` → `run.settled`); history turns
@@ -733,7 +733,7 @@ export interface ShellRunItem {
 }
 
 export type ConversationItem = (
-  | { id: string; kind: 'user'; text: string; time: string; attachments?: AttachmentDto[]; images?: Array<Extract<ConversationProcessItem, { kind: 'image' }>> }
+  | { id: string; kind: 'user'; text: string; time: string; previewEntryId?: string; attachments?: AttachmentDto[]; images?: Array<Extract<ConversationProcessItem, { kind: 'image' }>> }
   | ConversationTurnItem
   | ConversationProcessItem
   /** `readOnOpen`: the record's text is long and read only once the reader opens the panel; `entryId` names the record to read. */

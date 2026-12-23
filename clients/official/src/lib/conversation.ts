@@ -232,7 +232,7 @@ export function liveDeltaKey(data: Record<string, unknown>): string | null {
 }
 
 /** 把同一 messageId:block 的 delta 折叠进已入队的第一个事件；回放结果与逐条回放完全一致
- * （文本是追加语义，message.completed 是整体替换语义，折叠都不改变最终投影）。
+ * （相邻文本先追加，收到 message.completed 时再核对完整内容）。
  *  返回 true 表示折叠进了既有事件（activeEvents 未变长）。 */
 export function foldLiveDelta(events: ProjectedEvent[], foldMap: Map<string, ProjectedEvent>, event: ProjectedEvent): boolean {
   const key = liveDeltaKey(event.data)
@@ -443,7 +443,7 @@ export function createLiveConversationProjector(
         const groupId = `live-message:${messageId}`
         const textItem = messageItems.get(`${messageId}:text`)
         if (textItem?.kind === 'assistant') {
-          textItem.text = text
+          textItem.text = completedText(textItem.text, text)
           textItem.groupTime = time()
         } else if (text) {
           const item: ConversationItem = { id: `live-${messageId}`, kind: 'assistant', groupId, text, time: time(), groupTime: time() }
@@ -452,7 +452,7 @@ export function createLiveConversationProjector(
         }
         const thinkingItem = messageItems.get(`${messageId}:thinking`)
         if (thinkingItem?.kind === 'thinking') {
-          thinkingItem.text = thinking
+          thinkingItem.text = completedText(thinkingItem.text, thinking)
           thinkingItem.groupTime = time()
           thinkingItem.open = false
         } else if (thinking) {
@@ -834,7 +834,8 @@ function projectGroup(group: RecordGroup, output: ConversationItem[], byEntryId:
     return
   }
   if (isUserMessageGroup(group)) {
-    output.push({ id: first.recordId, kind: 'user', ...projectUserMessage(first.content, first.attachments ?? [], first.recordId, shortTime(first.timestamp), first.entryId) })
+    output.push({ id: first.recordId, kind: 'user', ...projectUserMessage(first.content, first.attachments ?? [], first.recordId, shortTime(first.timestamp), first.entryId),
+      ...(first.contentComplete === false ? { previewEntryId: first.entryId } : {}) })
     return
   }
   if (first.kind === 'compaction_summary' || first.kind === 'branch_summary') {
@@ -862,6 +863,7 @@ function projectGroup(group: RecordGroup, output: ConversationItem[], byEntryId:
     } else {
       parts[0]!.groupTime = groupTime
     }
+    if (first.contentComplete === false && (!hasTool || parts.some(part => part.kind === 'assistant'))) parts[0]!.previewEntryId = first.entryId
     output.push(...parts)
   } else if (hasTool) {
     output.push(projectPanel(group, '工具', 'alu-record-tool', false))
@@ -1208,6 +1210,12 @@ function projectUserMessage(blocks: ContentBlock[], attachments: AttachmentDto[]
     ...(visibleAttachments.length ? { attachments: visibleAttachments } : {}),
     ...(images.length ? { images } : {}),
   }
+}
+
+// Completion carries bounded previews. Keep the rest of this same message's stream
+// when the preview is its prefix; a corrected or cleared answer still replaces it.
+function completedText(streamed: string, completed: string) {
+  return completed && streamed.length > completed.length && streamed.startsWith(completed) ? streamed : completed
 }
 
 function blockText(blocks: ContentBlock[], type: 'text' | 'thinking') {

@@ -1774,14 +1774,19 @@ mod tests {
         let histories = Arc::new(AtomicUsize::new(0));
         let bodies = Arc::new(Mutex::new(Vec::<String>::new()));
         let image = json!({"recordId":"image","entryId":"image","kind":"message","source":"tool_result","visibility":"visible","toolCallId":"tool","toolName":"read","content":[{"type":"tool_result","toolCallId":"tool","toolName":"read","text":"","isError":false},{"type":"image","mimeType":"image/png","contentRef":"opaque-image"}]});
-        let text = json!({"recordId":"text","entryId":"text","kind":"message","source":"user","visibility":"visible","content":[{"type":"text","text":"preview"}]});
+        let hidden = json!({"recordId":"other","entryId":"other","kind":"message","source":"user","visibility":"conversation","content":[{"type":"text","text":"off screen"}]});
+        let text = json!({"recordId":"text","entryId":"text","kind":"message","source":"assistant","visibility":"conversation","content":[{"type":"text","text":"complete necessary text".repeat(300)}]});
         let peer = {
+            let image = image.clone();
+            let hidden = hidden.clone();
+            let text = text.clone();
             let histories = histories.clone();
             let bodies = bodies.clone();
             tokio::spawn(async move {
                 loop {
                     let (socket, _) = listener.accept().await.unwrap();
                     let image = image.clone();
+                    let hidden = hidden.clone();
                     let text = text.clone();
                     let histories = histories.clone();
                     let bodies = bodies.clone();
@@ -1796,7 +1801,8 @@ mod tests {
                         let result = match request["type"].as_str().unwrap() {
                             "instance.read" => {
                                 let mut r = read();
-                                r["recentHistory"] = json!([image, text]);
+                                r["recentHistory"] = json!([hidden, image]);
+                                r["historyTruncated"] = json!(true);
                                 r
                             }
                             "instance.follow" => {
@@ -1805,8 +1811,19 @@ mod tests {
                                 return;
                             }
                             "conversation.history" => {
-                                histories.fetch_add(1, Ordering::SeqCst);
-                                json!({"instance":instance(1),"revision":"revision","entries":[{"entry":image,"contentRef":"image-body","contentComplete":false,"totalBlocks":2},{"entry":text,"contentRef":"text-body","contentComplete":false,"totalBlocks":1}],"hasEarlier":false,"nextCursor":null})
+                                let first = histories.fetch_add(1, Ordering::SeqCst) == 0;
+                                if request["params"]["cursor"] == "older" {
+                                    json!({"instance":instance(1),"revision":"revision","entries":[],"hasEarlier":false,"nextCursor":null})
+                                } else {
+                                    let mut entries = vec![
+                                        json!({"entry":hidden,"contentRef":"hidden-body","contentComplete":false,"totalBlocks":1}),
+                                        json!({"entry":image,"contentRef":"image-body","contentComplete":false,"totalBlocks":2}),
+                                    ];
+                                    if !first {
+                                        entries.push(json!({"entry":text,"contentRef":"text-body","contentComplete":false,"totalBlocks":1}));
+                                    }
+                                    json!({"instance":instance(1),"revision":"revision","entries":entries,"hasEarlier":true,"nextCursor":"older"})
+                                }
                             }
                             "conversation.content.stream" => {
                                 let reference =
@@ -1822,7 +1839,7 @@ mod tests {
                                 use sha2::Digest;
                                 let activity = FileActivity::new();
                                 let metadata = json!({"runtimeGeneration":1,"revision":"revision","contentRef":reference});
-                                let bytes = format!("{}\n", json!({"type":"text","blockIndex":0,"text":"complete necessary text".repeat(300),"offset":0,"blockComplete":true})).into_bytes();
+                                let bytes = format!("{}\n", json!({"type":"text","blockIndex":0,"text":"complete necessary text".repeat(500),"offset":0,"blockComplete":true})).into_bytes();
                                 let sha = hex::encode(sha2::Sha256::digest(&bytes));
                                 write_file_record(&mut socket, &json!({"kind":"file_ready","version":2,"requestId":request["requestId"],"hostEpoch":"epoch","direction":"download","maxChunkBytes":65536,"windowBytes":262144,"metadata":metadata}), &activity).await.unwrap();
                                 write_file_record(&mut socket, &json!({"kind":"file_chunk","version":2,"requestId":request["requestId"],"hostEpoch":"epoch","index":0,"data":base64::Engine::encode(&base64::engine::general_purpose::STANDARD,&bytes)}), &activity).await.unwrap();
@@ -1906,6 +1923,20 @@ mod tests {
             bodies.lock().unwrap().is_empty(),
             "the image-only tool identity does not demand full image base64"
         );
+        // A long reply arrived after the previous read. Its end used to disappear:
+        // the continuation for older records cannot contain this new message.
+        let owner = service.content.claim("work");
+        let mut latest = read();
+        latest["recentHistory"] = json!([hidden, image, text]);
+        latest["historyTruncated"] = json!(true);
+        service
+            .content
+            .commit(
+                "work",
+                owner,
+                SessionUpdate::Read(serde_json::from_value(latest).unwrap()),
+            )
+            .unwrap();
         service.content.set_read_interest(
             "work",
             &token,
@@ -1916,7 +1947,7 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(3), async {
             loop {
                 let record = next_content_record(&mut binding).await;
-                if record.entry_id == "text" && matches!(&record.content[0], crate::ContentBlock::Text { text } if text == &"complete necessary text".repeat(300)) { break; }
+                if record.entry_id == "text" && matches!(&record.content[0], crate::ContentBlock::Text { text } if text == &"complete necessary text".repeat(500)) { break; }
             }
         }).await.unwrap();
         assert_eq!(*bodies.lock().unwrap(), ["text-body"]);
