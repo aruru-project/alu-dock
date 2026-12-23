@@ -52,7 +52,7 @@ export function workMessageSourceLine(message: WorkMessage, stillOwed = false): 
   if (message.from.relation === "peer") return `[来自 Work「${name}」]`;
   if (message.from.relation === "parent") return `[来自父 Work「${name}」]`;
   if (!message.done) return `[来自子 Work「${name}」]`;
-  return stillOwed ? `[来自子 Work「${name}」· 已完成，你后来发的消息它还没回]` : `[来自子 Work「${name}」· 已完成]`;
+  return stillOwed ? `[来自子 Work「${name}」· 最终回复，你后来发的消息它还没回]` : `[来自子 Work「${name}」· 最终回复]`;
 }
 
 export function renderWorkMessage(message: WorkMessage, stillOwed = false): string {

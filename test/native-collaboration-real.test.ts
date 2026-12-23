@@ -75,7 +75,7 @@ test("a coordinator and its child Works talk in messages that say whose they are
   // The busy coordinator gets the finding at its next step, marked as the reviewer's final result.
   parentBusy.tools({ id: "parent-keeps-working", name: "read", arguments: { path: bugPath } });
   const parentFinding = await coordinator.request(3);
-  assert.equal(sent(parentFinding, "[来自子 Work「Reviewer」· 已完成]\\nREVIEW_FINDING").length, 1, "The finding arrives once, saying whose final result it is");
+  assert.equal(sent(parentFinding, "[来自子 Work「Reviewer」· 最终回复]\\nREVIEW_FINDING").length, 1, "The finding arrives once, saying whose final result it is");
 
   // The coordinator relays the finding. The busy implementer gets it at its next step, from its parent.
   parentFinding.tools({ id: "relay-finding", name: "dock_send", arguments: {
@@ -92,7 +92,7 @@ test("a coordinator and its child Works talk in messages that say whose they are
   await waitFor(async () => (await client.status(implementerWork.id)).execution === "idle", "The implementer's turn did not end with its final result");
   parentWaiting.text("Waiting for the fix.");
   const parentFix = await coordinator.request(5);
-  assert.equal(sent(parentFix, "[来自子 Work「Implementer」· 已完成]\\nFIX_COMPLETE").length, 1, "A message that came after the last step is answered before the coordinator stops");
+  assert.equal(sent(parentFix, "[来自子 Work「Implementer」· 最终回复]\\nFIX_COMPLETE").length, 1, "A message that came after the last step is answered before the coordinator stops");
 
   // Card #666: taking back the user's Queue also emptied the extension messages Pi held for a busy
   // Work. A child Work's question and a watch notice waiting for the coordinator's next step survive it.
@@ -203,7 +203,7 @@ test("a child Work that stops without giving its parent the result is reported t
   await waitFor(async () => (await client.status(child.id)).execution === "idle", "The reviewer did not settle");
   const secondNotice = await coordinatorSees(5, "> The tests look fine.");
   // Card #674: it answered only the first question, so it still owes the second.
-  assert.ok(coordinator.requests.some((request) => sent(request, "[来自子 Work「Reviewer」· 已完成，你后来发的消息它还没回]\\nFILES").length === 1), "The final result for the first question arrives as such, saying the second is still owed");
+  assert.ok(coordinator.requests.some((request) => sent(request, "[来自子 Work「Reviewer」· 最终回复，你后来发的消息它还没回]\\nFILES").length === 1), "The final result for the first question arrives as such, saying the second is still owed");
   assert.ok(JSON.stringify(secondNotice.body.messages).includes("> The tests look fine."), "The notice quotes what the reviewer said on the second message");
   secondNotice.text("I will look at the tests myself.");
   await waitFor(async () => (await client.status(parent.id)).execution === "idle", "The coordinator did not settle after the notice");

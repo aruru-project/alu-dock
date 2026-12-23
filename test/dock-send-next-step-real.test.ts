@@ -43,6 +43,47 @@ test("a reopened parent sees the result it acknowledged while busy and does not 
   assert.equal(parent.requests.length, 3, "Reading the recovered result starts no model turn");
 });
 
+// #703: an erroneous script ran silently for tens of minutes. The parent had no reason
+// to look until the child reported or stopped, neither of which the script could do.
+test("a quiet child script wakes a waiting parent once and can still return its result", { timeout: 30_000 }, async context => {
+  const quietMs = 1_000;
+  const team = await startNativeTeam(context, ["parent", "child"], { prefix: "alu-quiet-", childQuietMs: quietMs });
+  const client = await team.startHost();
+  const owner = await trustOnce(trust => client.create(team.cwd, "Parent", "owner", trust));
+  const { parent, child } = team.providers;
+  await client.prompt(owner.id, "Have the builder run the job.");
+  (await parent.request(0)).tools({ id: "spawn", name: "dock_spawn", arguments: {
+    name: "Builder", task: "Run the job and report the outcome.", model: { provider: "child", id: "fixture" }, allowedTools: ["bash"],
+  } });
+  const script = await child.request(0);
+  const worker = (await client.list()).find(work => work.parentId === owner.id)!;
+  (await parent.request(1)).tools({ id: "wait", name: "dock_wait", arguments: { all: true } });
+  script.tools({ id: "build", name: "bash", arguments: {
+    command: "echo SCRIPT_OUTPUT; until test -e release; do sleep 0.1; done; echo FINISHED", timeout: 15,
+  } });
+  const woken = await parent.request(2);
+  const notice = woken.body.messages?.at(-1);
+  assert.equal(notice?.role, "tool");
+  const report = JSON.parse(String(notice.content).split("\n").at(-1)!);
+  assert.equal(report.kind, "progress");
+  assert.equal(report.from.id, worker.id);
+  assert.match(report.content, /bash/u);
+  assert.doesNotMatch(report.content, /SCRIPT_OUTPUT|FINISHED/u);
+  assert.equal((await client.status(worker.id)).execution, "running");
+  assert.equal((await client.status(owner.id)).pending.total, 0);
+
+  // Nothing else happens during another whole quiet period; the wait still owes a real result.
+  woken.tools({ id: "wait-again", name: "dock_wait", arguments: { target: worker.id } });
+  await new Promise(resolve => setTimeout(resolve, quietMs + 100));
+  await writeFile(join(team.cwd, "release"), "");
+  const finished = await child.request(1);
+  assert.match(JSON.stringify(finished.body.messages?.at(-1)), /FINISHED/u);
+  finished.tools({ id: "result", name: "dock_send", arguments: { message: "BUILD_RESULT", done: true } });
+  const result = await parent.request(3);
+  assert.match(JSON.stringify(result.body.messages?.at(-1)), /BUILD_RESULT/u);
+  result.text("The job returned.");
+});
+
 test("an ambiguous dock_wait cannot swallow progress, and stopping after progress does not count as a result", { timeout: 60_000 }, async context => {
   const team = await startNativeTeam(context, ["parent", "child"], { prefix: "alu-wait-same-name-" });
   const { parent, child } = team.providers;

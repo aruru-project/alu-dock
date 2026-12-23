@@ -48,6 +48,8 @@ interface NativeTeamOptions {
   machines?: boolean;
   /** Real attachment storage, isolated under the team's temporary directory. */
   attachments?: boolean;
+  /** Let a real child go quiet without holding the test open for minutes. */
+  childQuietMs?: number;
   /** Shorter waits for her memory passes. */
   assistantTiming?: Partial<ExtractionTiming>;
 }
@@ -126,6 +128,7 @@ export function nativeTeamHost(root: string, options: NativeTeamOptions) {
         ...(assistantService === undefined ? {} : { assistantWorkspace: cwd }),
         ...(dockToolsHostPort === undefined ? {} : { dockToolsHostPort }),
         remoteChildren: elsewhere,
+        ...(options.childQuietMs === undefined ? {} : { childQuietMs: options.childQuietMs }),
       });
       team.registry = registry;
       if (options.mainDockTools) {

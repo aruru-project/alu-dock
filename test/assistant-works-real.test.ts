@@ -71,7 +71,7 @@ test("the assistant hands work to a child Work, answers her owner while it works
   // The child Work's result wakes her, marked as that Work's words.
   reporting.tools({ id: "report", name: "dock_send", arguments: { message: "README 说这是一个测试目录。", done: true } });
   const woken = await coordinator.request(4);
-  assert.ok(given(woken).includes("[来自子 Work「读 README」· 已完成]\\nREADME 说这是一个测试目录。"), "The result reaches her as the child Work's message");
+  assert.ok(given(woken).includes("[来自子 Work「读 README」· 最终回复]\\nREADME 说这是一个测试目录。"), "The result reaches her as the child Work's message");
   assert.ok(given(woken).includes("叫醒你的：子 Work「读 README」交来的结果"));
   woken.text("README 说这是一个测试目录。");
   await settled(client, alu.id);
@@ -277,7 +277,7 @@ test("the assistant's child Work hands parts of its task to child Works of its o
   const reviewing = await reviewer.request(3);
   reviewing.tools({ id: "review-done", name: "dock_send", arguments: { message: "REVIEW_DONE: 没问题。", done: true } });
   const reviewed = await implementer.request(8);
-  assert.ok(given(reviewed).includes("[来自子 Work「审查」· 已完成]\\nREVIEW_DONE"));
+  assert.ok(given(reviewed).includes("[来自子 Work「审查」· 最终回复]\\nREVIEW_DONE"));
   reviewed.text("LEAD_LAST: 审查通过了。");
   const told = await coordinator.request(6);
   assert.ok(given(told).includes("[子 Work「修 sum」异常停止]") && given(told).includes("> LEAD_LAST: 审查通过了。"), "She hears the lead stopped without its result");
@@ -288,7 +288,7 @@ test("the assistant's child Work hands parts of its task to child Works of its o
   assert.ok(given(asking).includes("PARENT_ASK"));
   asking.tools({ id: "result", name: "dock_send", arguments: { message: "LEAD_RESULT: 修好并通过了独立审查。", done: true } });
   const result = await coordinator.request(8);
-  assert.ok(given(result).includes("[来自子 Work「修 sum」· 已完成]\\nLEAD_RESULT"));
+  assert.ok(given(result).includes("[来自子 Work「修 sum」· 最终回复]\\nLEAD_RESULT"));
   result.text("修好了，也审查过了。");
   await settled(client, alu.id);
   // What the reviewer said went to the lead only.

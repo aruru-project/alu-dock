@@ -41,7 +41,7 @@ const LEAD_DOCK_TOOLS: readonly DockToolDefinition[] = TOP_LEVEL_DOCK_TOOLS.filt
 /** A lead child Work's Dock tools: reporting to its parent, and starting and managing child Works of its own. */
 export const LEAD_DOCK_TOOL_NAMES: readonly string[] = [DOCK_REPORT_TOOL, ...LEAD_DOCK_TOOLS.map((tool) => tool.name)];
 const DOCK_TOOLS_EXTENSION_PATH = "<inline:alu-dock-tools>";
-const REPORT_DONE_DESCRIPTION = "true: your final result for the work your parent handed you; your turn ends after sending it. false: something your parent should know or answer now, such as a finding that affects its work, a question or a point to agree on; keep working.";
+const REPORT_DONE_DESCRIPTION = "false: a question or material finding for your parent now. true: your final report, including any unresolved blocker; ends this turn, not a claim of success.";
 const CHILD_SEND_SCHEMA = {
   type: "object",
   properties: {
@@ -617,7 +617,7 @@ function isWorkWake(message: { role: string; customType?: string }): boolean {
 
 /** A child Work's dock_send. A lead's also reaches its own child Works, named by target. */
 function registerReport(pi: ExtensionAPI, bridge: DockToolsBridge, role: ChildRole): void {
-  const toParent = "it reaches your parent at its next step, even while it is working. You and your parent work at the same time. With done: false, tell it what it should know or answer now, such as a finding that affects its work, a question or a point to agree on, and keep working. With done: true, send your final result for the work it handed you; your turn ends. Your parent sees only what you send this way.";
+  const toParent = "it reaches your parent at its next step. Resolve technical issues yourself. Ask your parent for decisions about the task; tell it what you tried and what you recommend.";
   pi.registerTool({
     name: DOCK_REPORT_TOOL,
     label: role === "lead" ? "Message your parent or child Work" : "Message your parent",

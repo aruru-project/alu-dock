@@ -258,6 +258,7 @@ export class DockRegistry implements LocalDockToolsHostPort {
       mainParent?: MainParentPort;
       /** Main's child Works on other Machines, stopped with their parent here. */
       remoteChildren?: RemoteChildrenPort;
+      childQuietMs?: number;
     } = {},
   ) {
     this.assistantWorkspace = options.assistantWorkspace;
@@ -301,6 +302,7 @@ export class DockRegistry implements LocalDockToolsHostPort {
       isResidentAssistant: (instanceId) => this.isResidentAssistant(instanceId),
     });
     this.workMessages = new WorkMessages({
+      childQuietMs: options.childQuietMs,
       children: (parentId) => this.catalog.current().instances.filter((record) => record.parentId === parentId).map((record) => this.safeSnapshot(record)),
       parent: (child) => this.workParent(child),
       save: async (id, progress, effect, mainIdentity) => this.instances.get(id)?.saveChildState({
@@ -1200,13 +1202,12 @@ export class DockRegistry implements LocalDockToolsHostPort {
     }));
   }
 
-  /**
-   * On a SubHost whose connection to Main is back: a child Work of the resident assistant that crashed
-   * meanwhile owes her the notice that could not reach her then (card #676).
-   */
+  /** Tell Main about a crash or still-current silence that couldn't be reported while disconnected. */
   mainReconnected(): void {
     for (const instance of this.instances.values()) {
-      if (this.mainParented.has(instance) && instance.snapshot().lifecycle === "runtime_error") this.workMessages.childLeaving(instance);
+      if (!this.mainParented.has(instance)) continue;
+      if (instance.lifecycle === "runtime_error") this.workMessages.childLeaving(instance);
+      else this.workMessages.parentReconnected(instance.id);
     }
   }
 
@@ -1254,14 +1255,14 @@ export class DockRegistry implements LocalDockToolsHostPort {
 
   private trackInstanceForObservation(instance: ManagedInstance): void {
     if (this.assistantWorkspace !== undefined) instance.setAssistantDisplayName(this.assistantDisplayName);
-    this.instanceObservationSubscriptions.get(instance.id)?.();
-    this.instanceObservationSinkDetachments.get(instance.id)?.();
+    this.detachObservation(instance.id);
     // Through the Host's Dock tools port: a SubHost Work's watches live on Main.
     const detachSink = this.dockToolsHostPort.attachObservationSink(instance.id, (notification) => instance.deliverObservation(notification));
     this.instanceObservationSinkDetachments.set(instance.id, detachSink);
-    this.instanceObservationSubscriptions.set(instance.id, instance.subscribe(() => {
+    this.instanceObservationSubscriptions.set(instance.id, instance.subscribe(event => {
       if (this.instances.get(instance.id) !== instance) return;
       const snapshot = instance.snapshot();
+      if (instance.parentId !== undefined) this.workMessages.observeChild(instance, snapshot, event);
       // Children leave with their parent however it stops. The owning Host observes
       // the real runtime lifecycle, never Main's offline projection.
       if (snapshot.lifecycle === "stopping" || snapshot.lifecycle === "runtime_error") void this.retireChildren(instance);
@@ -1278,6 +1279,7 @@ export class DockRegistry implements LocalDockToolsHostPort {
   }
 
   private detachObservation(id: string): void {
+    this.workMessages.endActivity(id);
     this.instanceObservationSubscriptions.get(id)?.();
     this.instanceObservationSubscriptions.delete(id);
     this.instanceObservationSinkDetachments.get(id)?.();
