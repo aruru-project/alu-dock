@@ -289,6 +289,7 @@ async function serve(socketPath: string, socketExplicit: boolean, args: string[]
   const modelCatalog = createPiModelCatalogReader({
     ...(managedPiAgentDir === undefined ? {} : { agentDir: managedPiAgentDir }),
     speedSupport: () => readModelSpeedSupport(dockStateDirectory),
+    modelCapabilities: () => modelService?.modelCapabilities.current,
   });
   const modelVisibility = catalogPath
     ? new ModelVisibilityService(new ModelVisibilityStore(modelVisibilityStateRoot(catalogPath)), modelCatalog)
@@ -471,6 +472,7 @@ async function serve(socketPath: string, socketExplicit: boolean, args: string[]
       modelVisibility,
       childModels,
       childModelsEditor: childModels,
+      modelCapabilities: modelService?.capabilityStore.editor(modelCatalog),
       ...(assistantService === undefined ? {} : { assistant: assistantService }),
     });
   }

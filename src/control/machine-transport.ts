@@ -38,7 +38,8 @@ import type { ChildModelsSource } from "./child-models.js";
 import { MAX_ASSISTANT_ID_CHARS, parseAssistantRequest, type AssistantHostPort, type AssistantSource } from "../core/assistant.js";
 import { INSTANCE_ASSISTANT_CAPABILITY } from "./protocol.js";
 import { parseChildModelEntries, withCurrentMachine, type ChildModelList } from "../core/dock-tools.js";
-import { parseModelRefs, parseModelVisibilityResult, type ModelRef, type ModelVisibilityResult, type ModelVisibilitySetResult } from "./protocol.js";
+import { ModelCapabilityFeed } from "../core/model-capabilities.js";
+import { parseModelCapabilityChanges, type ModelCapabilityChange, parseModelRefs, parseModelVisibilityResult, type ModelRef, type ModelVisibilityResult, type ModelVisibilitySetResult } from "./protocol.js";
 
 const MAX_MACHINE_LINE_BYTES = MAX_LINK_LINE_BYTES;
 const MAX_MACHINE_STREAMS = MAX_LINK_STREAMS;
@@ -62,10 +63,11 @@ const MACHINE_LISTENER_RETRY_MS = 1_000;
 // The machine hello is closed on older releases. Negotiate before either side sends a new
 // private record; peers that offer no ALPN keep their existing machine link and operations.
 const MACHINE_V2 = "aludock-machine-v2";
-const MACHINE_V3 = "aludock-machine-v3";
-const MACHINE_PROTOCOLS = [MACHINE_V3, MACHINE_V2];
+const MACHINE_V3 = "aludock-machine-v3"; // Dock's child inactivity notices
+const MACHINE_V4 = "aludock-machine-v4"; // Main's input settings on ready and on change
+const MACHINE_PROTOCOLS = [MACHINE_V4, MACHINE_V3, MACHINE_V2];
 export function supportsMachineV2(socket: Pick<TLSSocket, "alpnProtocol">): boolean {
-  return socket.alpnProtocol === MACHINE_V2 || socket.alpnProtocol === MACHINE_V3;
+  return typeof socket.alpnProtocol === "string" && MACHINE_PROTOCOLS.includes(socket.alpnProtocol);
 }
 
 function needsMachineV2(request: DockToolsRequest): boolean {
@@ -77,7 +79,8 @@ const UPDATE_FOR_MESSAGES = "This request needs a newer version of Alu Dock. Upd
 
 type MachineWireRecord =
   | { kind: "machine_hello"; machineId: string; machineName: string; platform: MachinePlatform; homePath: string; workspaceRoots: string[]; joinToken?: string; hostEpoch: string }
-  | { kind: "machine_ready"; mainHostEpoch: string; workIds?: (string | null)[] }
+  | { kind: "machine_ready"; mainHostEpoch: string; workIds?: (string | null)[]; modelCapabilities?: readonly ModelCapabilityChange[] }
+  | { kind: "machine_model_capabilities"; models: readonly ModelCapabilityChange[] }
   | { kind: "machine_inventory_chunk"; inventoryId: string; hostEpoch: string; index: number; count: number; data: string }
   | { kind: "machine_stream_open"; streamId: string }
   | { kind: "machine_stream_data"; streamId: string; data: string }
@@ -269,6 +272,7 @@ interface MainConnection {
    * which refuses rather than waits, so several at once would fail on a slow connection.
    */
   modelAnswers: Promise<void>;
+  syncModelCapabilities?: () => void;
   /** A first state, then at most one terminal state. Disconnect ends both phases. */
   watches: Map<string, (state?: Extract<MachineWireRecord, { kind: "machine_watch_state" }>) => void>;
   /** Work messages and child controls awaiting the recipient Machine's answer. */
@@ -1075,9 +1079,27 @@ export class MainMachineController implements RemoteInstanceDirectory {
             // a full catalog of UUIDs fits one frame; no conversation data goes back.
             const ids = supportsMachineV2(socket) && snapshots.some(item => item.parentId)
               ? this.parentIdsForMachine(connection.machine.id) : undefined;
+            const feed = socket.alpnProtocol === MACHINE_V4 ? this.options.models?.service?.modelCapabilities : undefined;
+            let sent = feed?.current;
             await writeMachine(socket, { kind: "machine_ready", mainHostEpoch: this.options.mainHostEpoch,
+              ...(sent ? { modelCapabilities: sent } : {}),
               ...(ids ? { workIds: snapshots.map(item => ids.get(item.id) ?? null) } : {}) });
             this.markAcceptedSocketReady(socket);
+            if (feed) {
+              // Push every edit in order. Waiting for a heartbeat can lose a
+              // revocation if support is enabled again before the next ping.
+              const sync = () => {
+                const models = feed.current;
+                if (sent === models || socket.destroyed) return;
+                sent = models;
+                void writeMachine(socket, { kind: "machine_model_capabilities", models }).catch(() => {
+                  if (sent === models) sent = undefined; // Retry on the next heartbeat.
+                });
+              };
+              connection.syncModelCapabilities = sync;
+              socket.once("close", feed.subscribe(sync));
+              sync(); // Include edits made while the ready record was in flight.
+            }
             // After it is ready: what this may stop reaches the SubHost as routed requests.
             this.remoteChildrenReconciled(connection.machine.id, true);
             continue;
@@ -1139,7 +1161,8 @@ export class MainMachineController implements RemoteInstanceDirectory {
       try {
         const missing = (what: string): never => { throw new Error(`Main does not offer ${what}`); };
         const result = request.op === "hidden_models" ? await (visibility ?? missing("a hidden-model list")).hiddenModels()
-          : request.op === "visibility_get" ? await (visibility ?? missing("a hidden-model list")).get()
+          // A machine that never gets the overrides can offer only its built-in routes.
+          : request.op === "visibility_get" ? await (visibility ?? missing("a hidden-model list")).get(socket.alpnProtocol === MACHINE_V4 ? "main" : "defaults")
           : request.op === "visibility_set" ? await (visibility ?? missing("a hidden-model list")).set(request.hidden)
           : request.op === "child_models" ? await (childModels ?? missing("a child Work model list")).read()
           : request.op === "assistant" ? await (assistant ?? missing("the assistant")).request(parseAssistantRequest(request.request), this.assistantSource(connection, request.sourceNativeId), controller.signal)
@@ -1220,7 +1243,11 @@ export class MainMachineController implements RemoteInstanceDirectory {
 
   private async consumeMainRecord(connection: MainConnection, record: MachineWireRecord): Promise<void> {
     connection.lastSeenAt = Date.now();
-    if (record.kind === "machine_ping") { await writeMachine(connection.socket, { kind: "machine_pong" }); return; }
+    if (record.kind === "machine_ping") {
+      await writeMachine(connection.socket, { kind: "machine_pong" });
+      connection.syncModelCapabilities?.();
+      return;
+    }
     if (record.kind === "machine_tool_source_off") {
       const currentMachine = await this.options.state.get(connection.machine.id);
       const source = currentMachine?.routes.find((route) => route.nativeInstanceId === record.sourceNativeId);
@@ -1796,6 +1823,7 @@ class MachineRemoteHost implements RemoteProtocolEndpoint {
 }
 
 export class SubHostMachineConnection {
+  readonly modelCapabilities = new ModelCapabilityFeed();
   private socket: TLSSocket | undefined;
   private ready = false;
   private stopped = true;
@@ -1936,7 +1964,7 @@ export class SubHostMachineConnection {
     if (!this.ready || !socket || socket.destroyed) return Promise.reject(new Error("This Machine is not connected to Main, where the Work that created you runs. Send it again once the connection is back."));
     if (!supportsMachineV2(socket)) return Promise.reject(new Error(UPDATE_FOR_MESSAGES));
     // Older peers reject unknown message types and would close the whole link.
-    if (message.type === "child_quiet" && socket.alpnProtocol !== MACHINE_V3) return Promise.resolve();
+    if (message.type === "child_quiet" && socket.alpnProtocol === MACHINE_V2) return Promise.resolve();
     const requestId = message.type === "child_quiet" ? message.noticeId : randomUUID();
     return new Promise<void>((resolve, reject) => {
       const record = { kind: "machine_parent_message" as const, requestId, parentId, message };
@@ -2107,6 +2135,7 @@ export class SubHostMachineConnection {
               if (this.socket !== socket || socket.destroyed) return;
             }
             initial = [];
+            this.modelCapabilities.replace(socket.alpnProtocol === MACHINE_V4 ? machineRecord.modelCapabilities ?? [] : []);
             this.mainHostEpoch = machineRecord.mainHostEpoch;
             ready = true;
             this.ready = true;
@@ -2165,6 +2194,10 @@ export class SubHostMachineConnection {
   private async consumeSubHostRecord(socket: TLSSocket, record: MachineWireRecord): Promise<void> {
     this.lastMainRecordAt = Date.now();
     if (record.kind === "machine_pong") return;
+    if (record.kind === "machine_model_capabilities") {
+      if (socket === this.socket && socket.alpnProtocol === MACHINE_V4) this.modelCapabilities.replace(record.models);
+      return;
+    }
     if (record.kind === "machine_tool_source_off_ack") {
       const pending = this.sourceOffRequests.get(record.requestId);
       if (pending) { this.sourceOffRequests.delete(record.requestId); pending.resolve(); }
@@ -2306,6 +2339,7 @@ export class SubHostMachineConnection {
 
 /** A SubHost's Works get model configuration and credentials from Main over the machine connection. */
 export class SubHostModelPort implements ModelHostPort {
+  get modelCapabilities(): ModelCapabilityFeed { return this.upstream.modelCapabilities; }
   constructor(private readonly upstream: SubHostMachineConnection) {}
   configuration(signal: AbortSignal): Promise<ModelConfiguration> { return this.upstream.askModels({ op: "configuration" }, signal) as Promise<ModelConfiguration>; }
   authState(signal: AbortSignal): Promise<ModelAuthState> { return this.upstream.askModels({ op: "auth_state" }, signal) as Promise<ModelAuthState>; }
@@ -2483,15 +2517,20 @@ function parseMachineRecord(line: string): MachineWireRecord {
     const workspaceRoots = wireWorkspaceRoots(value.workspaceRoots, platform);
     return { kind, machineId: wireText(value.machineId, "machine ID", 128), machineName: wireText(value.machineName, "machine name", 256), platform, homePath, workspaceRoots, ...(value.joinToken === undefined ? {} : { joinToken: wireText(value.joinToken, "join token", 64) }), hostEpoch: wireText(value.hostEpoch, "Host identity", 128) };
   }
+  if (kind === "machine_model_capabilities") {
+    wireExact(value, ["kind", "models"]);
+    return { kind, models: parseModelCapabilityChanges(value.models) };
+  }
   if (kind === "machine_ready") {
-    wireExact(value, ["kind", "mainHostEpoch", "workIds"]);
+    wireExact(value, ["kind", "mainHostEpoch", "workIds", "modelCapabilities"]);
     const mainHostEpoch = wireText(value.mainHostEpoch, "Main Host identity", 128);
-    if (value.workIds === undefined) return { kind, mainHostEpoch };
+    const settings = value.modelCapabilities === undefined ? {} : { modelCapabilities: parseModelCapabilityChanges(value.modelCapabilities) };
+    if (value.workIds === undefined) return { kind, mainHostEpoch, ...settings };
     if (!Array.isArray(value.workIds) || value.workIds.length > MAX_CATALOG_INSTANCES) throw new Error("Invalid Main Work addresses");
     const workIds = value.workIds.map(id => id === null ? null : wireText(id, "Main Work ID", MAX_INSTANCE_ID_CHARS));
     const present = workIds.filter(id => id !== null);
     if (new Set(present).size !== present.length) throw new Error("Duplicate Main Work addresses");
-    return { kind, mainHostEpoch, workIds };
+    return { kind, mainHostEpoch, workIds, ...settings };
   }
   if (kind === "machine_inventory_chunk") {
     wireExact(value, ["kind", "inventoryId", "hostEpoch", "index", "count", "data"]);

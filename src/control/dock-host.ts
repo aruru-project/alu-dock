@@ -12,7 +12,8 @@ import { ClientLink, MAX_LINK_LINE_BYTES, VirtualProtocolSocket } from "./stream
 import { createDockSystem, readDockSystem, systemToolOperation } from "./system-tools.js";
 import { SystemService } from "./system-service.js";
 import { HOST_SYSTEM_DEFAULT_CAPABILITY, SYSTEM_SET_CAPABILITY, SYSTEM_TEMPLATES_CAPABILITY } from "./protocol.js";
-import { CHILD_MODELS_CAPABILITY, MODEL_VISIBILITY_CAPABILITY } from "./protocol.js";
+import type { ModelCapabilitiesEditor } from "../model-service/capabilities.js";
+import { CHILD_MODELS_CAPABILITY, MODEL_CAPABILITIES_CAPABILITY, MODEL_VISIBILITY_CAPABILITY } from "./protocol.js";
 import { ModelVisibilityError, type ModelVisibilityPort } from "./model-visibility.js";
 import type { ChildModelsEditor, ChildModelsSource } from "./child-models.js";
 import { AssistantError, type AssistantHostPort, type AssistantRequest } from "../core/assistant.js";
@@ -168,6 +169,7 @@ export interface DockHostOptions {
   childModels?: ChildModelsSource;
   /** Main edits that list for every machine; a SubHost leaves it out. */
   childModelsEditor?: ChildModelsEditor;
+  modelCapabilities?: ModelCapabilitiesEditor;
   /** Main's assistant service, for clients to read and edit her persona and notes and search her conversations (card #295). */
   assistant?: AssistantHostPort & { onReady?(listener: () => void): () => void };
   listen?: boolean;
@@ -203,6 +205,7 @@ export class DockHost {
   private readonly modelVisibility: ModelVisibilityPort | undefined;
   private readonly childModels: ChildModelsSource | undefined;
   private readonly childModelsEditor: ChildModelsEditor | undefined;
+  private readonly modelCapabilities: ModelCapabilitiesEditor | undefined;
   private readonly assistant: DockHostOptions["assistant"];
   private unsubscribeAssistantReady: (() => void) | undefined;
   private assistantNameRead: AbortController | undefined;
@@ -262,6 +265,7 @@ export class DockHost {
     this.modelVisibility = options.modelVisibility;
     this.childModels = options.childModels;
     this.childModelsEditor = options.childModelsEditor;
+    this.modelCapabilities = options.modelCapabilities;
     this.assistant = options.assistant;
     if (!this.listenOnLocalEndpoint && options.remoteAccessState) throw new Error("A SubHost cannot enable client Remote Access");
     const capabilities = new Set(implementedCapabilities());
@@ -272,6 +276,7 @@ export class DockHost {
     // A Main that routes to SubHosts keeps its own list too (the CLI always gives it a state directory).
     if (!this.modelVisibility) capabilities.delete(MODEL_VISIBILITY_CAPABILITY);
     if (!this.childModelsEditor) capabilities.delete(CHILD_MODELS_CAPABILITY);
+    if (!this.modelCapabilities) capabilities.delete(MODEL_CAPABILITIES_CAPABILITY);
     if (!this.assistant) capabilities.delete(ASSISTANT_CAPABILITY);
     // She is resident on Main; creating another assistant is no longer a client capability.
     capabilities.delete(INSTANCE_ASSISTANT_CAPABILITY);
@@ -1029,6 +1034,16 @@ export class DockHost {
         const result = request.type === "model.visibility.get"
           ? await visibility.get()
           : await this.operationLedger.run(request.params.operationId, request.type, request.params, () => visibility.set(request.params.hidden));
+        this.sendSuccessAndEnd(socket, request.requestId, result);
+        return;
+      }
+      case "model.capabilities.get":
+      case "model.capabilities.set": {
+        const editor = this.modelCapabilities;
+        if (!editor) throw new ProtocolValidationError("capability_missing", "请连接到支持模型能力设置的 Main 后再试。");
+        const result = request.type === "model.capabilities.get"
+          ? await editor.get()
+          : await this.operationLedger.run(request.params.operationId, request.type, request.params, () => editor.set(request.params.changes));
         this.sendSuccessAndEnd(socket, request.requestId, result);
         return;
       }

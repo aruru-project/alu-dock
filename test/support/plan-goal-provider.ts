@@ -49,6 +49,21 @@ export class HeldChatRequest {
     })) }, "tool_calls");
   }
 
+  /** A Responses stream rather than chat completions. */
+  respond(action: "done" | "wait"): void {
+    const item = action === "wait"
+      ? { type: "function_call", id: "fc_sleep", call_id: "sleep", namespace: "clock", name: "sleep", arguments: '{"duration_ms":60000}' }
+      : { type: "message", id: "msg_ok", role: "assistant", status: "completed", content: [{ type: "output_text", text: "OK", annotations: [] }] };
+    this.response.writeHead(200, { "content-type": "text/event-stream" });
+    for (const event of [
+      { type: "response.created", response: { id: "resp", status: "in_progress" } },
+      { type: "response.output_item.added", output_index: 0, item },
+      { type: "response.output_item.done", output_index: 0, item },
+      { type: "response.completed", response: { id: "resp", status: "completed", output: [item], usage: { input_tokens: 100, output_tokens: 2 } } },
+    ]) this.response.write(`event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`);
+    this.response.end();
+  }
+
   /** The provider answers with an HTTP error instead of a reply. */
   fail(status: number, message: string): void {
     assert.equal(this.closed, false, "The native run ended before the test supplied its model reply");

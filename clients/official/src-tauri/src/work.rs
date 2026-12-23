@@ -13,10 +13,11 @@ use aludock_client_core::{
     AssistantSettingsEdit, AssistantTimelineFilter, AssistantTimelineList, AttachmentState,
     BashRunResult, ChildModelsResult, ChildModelsSetResult, DeliveryMode, ExtensionControlState,
     HostSystemDefaultResult, HostSystemDefaultSetting, HostSystemRef, InstanceSnapshot, Machine,
-    ModelRef, ModelVisibilityResult, ModelVisibilitySetResult, ResourceContentResult,
-    RestoredImageState, SafeQueueDequeueResult, SessionTokenState, StopResult, SubmitResult,
-    SystemCatalogCursor, SystemCatalogResult, SystemDefaultSetResult, WorkspaceCursor,
-    WorkspacePage, operation_association, project_queue_dequeue, resolve_machine_session_token,
+    ModelCapabilitiesResult, ModelCapabilitiesSetResult, ModelCapabilityChange, ModelRef,
+    ModelVisibilityResult, ModelVisibilitySetResult, ResourceContentResult, RestoredImageState,
+    SafeQueueDequeueResult, SessionTokenState, StopResult, SubmitResult, SystemCatalogCursor,
+    SystemCatalogResult, SystemDefaultSetResult, WorkspaceCursor, WorkspacePage,
+    operation_association, project_queue_dequeue, resolve_machine_session_token,
     restored_image_scope,
 };
 use serde::Serialize;
@@ -581,6 +582,33 @@ pub(crate) async fn set_host_system_default(
     let store = resolve_connection_store(&runtime, &connection_id, selection_generation)?;
     dock_client(&runtime, &connection_id, selection_generation, &store)?
         .set_host_system_default(target_host_id.as_deref(), selection.as_ref(), None)
+        .await
+        .map_err(CommandError::from)
+}
+
+#[tauri::command]
+pub(crate) async fn model_capabilities(
+    runtime: tauri::State<'_, ConnectionRuntimeState>,
+    connection_id: String,
+    selection_generation: u64,
+) -> Result<ModelCapabilitiesResult, CommandError> {
+    let store = resolve_connection_store(&runtime, &connection_id, selection_generation)?;
+    dock_client(&runtime, &connection_id, selection_generation, &store)?
+        .model_capabilities()
+        .await
+        .map_err(CommandError::from)
+}
+
+#[tauri::command]
+pub(crate) async fn set_model_capabilities(
+    runtime: tauri::State<'_, ConnectionRuntimeState>,
+    connection_id: String,
+    selection_generation: u64,
+    changes: Vec<ModelCapabilityChange>,
+) -> Result<ModelCapabilitiesSetResult, CommandError> {
+    let store = resolve_connection_store(&runtime, &connection_id, selection_generation)?;
+    dock_client(&runtime, &connection_id, selection_generation, &store)?
+        .set_model_capabilities(&changes, None)
         .await
         .map_err(CommandError::from)
 }

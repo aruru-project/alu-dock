@@ -7,7 +7,7 @@ import type { SessionContext } from '../lib/bridge'
 import type {
   AssistantContextResult, AssistantDocument, AssistantEpisode, AssistantEpisodeEdit, AssistantMemory, AssistantMemoryChange, AssistantMemoryEdit, AssistantMemoryFilter,
   AssistantSearchResult, AssistantSettings, AssistantTimelineFilter, BootstrapPayload, ClientPreferences, CommandsResult, DesktopShellStatus, HostCatalog,
-  ModelsResult, ResourcesResult, SystemCandidate, SavedSessionPage, SessionTree, SettingsResult, ToolsResult, Work, WorkspacePage,
+  ModelCapabilityInfo, ModelCapabilityChange, ModelsResult, ResourcesResult, SystemCandidate, SavedSessionPage, SessionTree, SettingsResult, ToolsResult, Work, WorkspacePage,
 } from '../lib/types'
 
 function sampleData() {
@@ -86,6 +86,7 @@ function sampleData() {
     maxAttachmentsPerMessage: 0,
     host: {
       state: 'preview',
+      supportsModelCapabilities: true,
       hostEpoch: 'browser-preview',
       dockVersion: '0.2.0',
       piSdkVersion: 'preview',
@@ -309,6 +310,17 @@ async function answer(command: string, args: Record<string, unknown>): Promise<u
       return { models: previewMachineModels, total: previewMachineModels.length, truncated: false, hidden: previewHiddenModels }
     }
     case 'set_model_visibility': await delay(200); previewHiddenModels = args.hidden as typeof previewHiddenModels; return { hidden: previewHiddenModels }
+    case 'model_capabilities': return { models: structuredClone(previewCapabilities), total: previewCapabilities.length, truncated: false }
+    case 'set_model_capabilities': {
+      await delay(200)
+      const changes = args.changes as ModelCapabilityChange[]
+      for (const change of changes) {
+        const row = previewCapabilities.find(model => model.provider === change.provider && model.id === change.id)
+        if (row) Object.assign(row, change)
+        else previewCapabilities.push({ persistent: false, agentMessage: false, ...change })
+      }
+      return { changes }
+    }
     case 'child_models': {
       await delay(260)
       const hidden = new Set(previewHiddenModels.map((model) => `${model.provider}/${model.id}`))
@@ -477,6 +489,9 @@ const previewMachineModels = ['azure-openai-responses', 'openai', 'openai-codex'
   { provider, id: 'gpt-5.6-mini', name: 'GPT-5.6 mini', reasoning: true },
   { provider, id: 'gpt-4.1', name: 'GPT-4.1', reasoning: false },
 ]).concat([{ provider: 'anthropic', id: 'claude-sonnet-4-6', name: 'Claude Sonnet 4.6', reasoning: true }])
+const previewCapabilities: ModelCapabilityInfo[] = previewMachineModels.filter(model => model.provider !== 'anthropic').map(({ provider, id, name }) => ({
+  provider, id, name, persistent: false, agentMessage: false,
+}))
 let previewChildModels: { provider: string; id: string }[] = [{ provider: 'openai-codex', id: 'gpt-5.6' }, { provider: 'anthropic', id: 'claude-sonnet-4-6' }]
 let previewHiddenModels: { provider: string; id: string }[] = [{ provider: 'azure-openai-responses', id: 'gpt-4.1' }, { provider: 'retired-provider', id: 'old-model' }]
 

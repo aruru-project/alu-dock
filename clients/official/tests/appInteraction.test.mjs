@@ -45,6 +45,7 @@ let binding, failCatalog = false, revision = 0, frames = 0, beforeBatchFrame = 0
 let savedHosts = ['host', 'spare'], hostCatalogRevision = 1, failHostRemoval = false, failFollowStart = false, failAck = false
 let bootstrapNative, hostCatalogNative, deliveryListNative, deliveryPreviewNative
 let machinesFixture = [], modelVisibilityNative, saveModelVisibilityNative, childModelsNative, saveChildModelsNative
+let modelCapabilitiesNative, saveModelCapabilitiesNative
 let hostSystemNative, workSystemNative, settingsNative, updateSettingNative, persistentNative
 // Card #295: Main keeps the assistant; the spare Host is an older Main without her.
 let assistantNative = (command, args) => {
@@ -195,6 +196,8 @@ const invoke = async (command, args = {}) => {
   if (command === 'list_machines') return machinesFixture
   if (command === 'model_visibility') return modelVisibilityNative(args)
   if (command === 'set_model_visibility') return saveModelVisibilityNative(args)
+  if (command === 'model_capabilities') return modelCapabilitiesNative()
+  if (command === 'set_model_capabilities') return saveModelCapabilitiesNative(args)
   if (command === 'child_models') return childModelsNative(args)
   if (command === 'set_child_models') return saveChildModelsNative(args)
   if (/(^|_)assistant(_|$)/.test(command)) return assistantNative(command, args)
@@ -1375,7 +1378,7 @@ try {
     await settle()
     console.log('PASS: Host settings real App wiring / pending close, Esc and Back / scoped late results / failed draft recovery')
   }
-  // #659: Main's child Work model list is the second Host settings section, one list for every machine.
+  // #659: Main's child Work model list is one list for every machine.
   {
     const dialog = () => find(container, item => item.props['aria-labelledby'] === 'machine-settings-title')
     const results = () => find(container, item => item.props['aria-label'] === 'Host 设置保存结果')
@@ -1461,7 +1464,37 @@ try {
     await click(dialog(), '模型显示')
     assert.equal(all(find(dialog(), item => item.props['aria-label'] === '显示中的模型'), item => item.type === 'button' && String(item.props.class).includes('model-row')).length, 2)
     await click(dialog(), '关闭')
-    console.log('PASS: Host settings child Work models: second section keeps its draft, saves the list on Main, reports after closing, stops at 50')
+    console.log('PASS: Host settings child Work models: keeps its draft, saves the list on Main, reports after closing, stops at 50')
+
+    // The two switches are independent, even if another client changes one during a failed save.
+    const flag = label => find(dialog(), item => item.props['aria-label'] === `openai-sub/gpt-6-luna · ${label}`)
+    app.payload.host.supportsModelCapabilities = true
+    modelCapabilitiesNative = async () => ({ models: [{ ...luna, persistent: false, agentMessage: false }], total: 1, truncated: false })
+    saveModelCapabilitiesNative = async () => { throw { code: 'model_capabilities_write_failed', message: '模型能力没有保存。' } }
+    await click(container, 'Host 设置')
+    await click(dialog(), '模型能力')
+    flag('持续模式').props.onChange(); await settle()
+    await click(dialog(), '保存')
+    await click(dialog(), '关闭')
+    modelCapabilitiesNative = async () => ({ models: [{ ...luna, persistent: false, agentMessage: true }], total: 1, truncated: false })
+    await click(results(), '查看设置')
+    assert.equal(flag('持续模式').props.checked, true)
+    assert.equal(flag('原生 Agent 消息').props.checked, true)
+    saveModelCapabilitiesNative = async () => ({ changes: [{ ...luna, persistent: true }] })
+    await click(dialog(), '保存')
+    assert.deepEqual(calls.findLast(call => call.command === 'set_model_capabilities').args.changes, [{ ...luna, persistent: true }])
+    assert.equal(flag('原生 Agent 消息').props.checked, true)
+    // A reply was lost after Main applied the change. Returning to the last
+    // known value and saving used to send an empty patch, leaving Main on the opposite setting.
+    saveModelCapabilitiesNative = async () => { throw { code: 'effect_unknown', outcomeUnknown: true } }
+    flag('持续模式').props.onChange(); await settle()
+    await click(dialog(), '保存')
+    flag('持续模式').props.onChange(); await settle()
+    saveModelCapabilitiesNative = async () => ({ changes: [{ ...luna, persistent: true }] })
+    await click(dialog(), '保存')
+    assert.deepEqual(calls.findLast(call => call.command === 'set_model_capabilities').args.changes, [{ ...luna, persistent: true }])
+    await click(dialog(), '关闭')
+    console.log('PASS: retrying a failed or unconfirmed capability save submits the desired switch and keeps another client’s edit')
 
     machinesFixture = [{ hostId: 'main', name: '工作站', kind: 'main', available: true }, { hostId: 'sub', name: '笔记本', kind: 'subhost', available: true }]
     const chosen = { kind: 'dock-template', name: 'review.json' }

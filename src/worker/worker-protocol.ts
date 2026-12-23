@@ -39,6 +39,7 @@ import {
   parseCompactionPromptTemplatesResult,
   parseConversationFrame,
   parseModelListBody,
+  parseModelCapabilityChanges, type ModelCapabilityChange,
   parsePersistentStatus,
   parseResourcesResult,
   parseSessionsResult,
@@ -117,6 +118,7 @@ export interface WorkerErrorDto {
 }
 
 export type WorkerEnvelope =
+  | { kind: "model_capabilities"; models: readonly ModelCapabilityChange[] }
   | { kind: "ready"; state: AgentWorkerState; diagnostics: string[]; modelFallbackMessage?: string; persistedName?: string; recoveredChildReceipts?: RecoveredChildReceipt[]; pid: number }
   | { kind: "agent_request"; callId: string; request: AgentRequest; context?: AgentInvokeContext }
   | { kind: "agent_control"; callId: string; control: AgentWorkerControl }
@@ -132,7 +134,7 @@ export type WorkerEnvelope =
  * Mail and completed watches follow the conversation across runtime changes.
  * Only Work-wide commands and child bookkeeping can cross that second boundary. */
 export function workerCallScope(envelope: WorkerEnvelope): "work" | "conversation" | "generation" {
-  if (envelope.kind === "agent_request" && survivesSessionReplacement(envelope.request)) return "work";
+  if (envelope.kind === "model_capabilities" || (envelope.kind === "agent_request" && survivesSessionReplacement(envelope.request))) return "work";
   if (envelope.kind === "agent_control") {
     const { control } = envelope;
     if (control.type === "work_message" || control.type === "observation_delivery") return "conversation";
@@ -274,6 +276,9 @@ export function parseWorkerEnvelope(raw: unknown): WorkerEnvelope {
   const value = record(raw, "Worker envelope");
   const kind = boundedString(value.kind, 32, "Worker envelope kind");
   switch (kind) {
+    case "model_capabilities":
+      exactKeys(value, ["kind", "models"], "Model capability settings");
+      return { kind, models: parseModelCapabilityChanges(value.models) };
     case "ready": {
       exactKeys(value, ["kind", "state", "diagnostics", "modelFallbackMessage", "persistedName", "recoveredChildReceipts", "pid"], "Worker ready envelope");
       const diagnostics = stringArray(value.diagnostics, 2_000, 2_048, "Worker diagnostics");

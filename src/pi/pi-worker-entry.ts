@@ -12,6 +12,7 @@ import type { PiAgentAdapter } from "./pi-agent-adapter.js";
 import { enterPiWorkerRuntime } from "./pi-runtime-environment.js";
 import { isDurableSessionFile, openValidatedPiSession } from "./pi-session-target.js";
 import type { PiWorkerInitOptions } from "./pi-worker-launch.js";
+import { piModelInputs } from "./pi-model-capabilities.js";
 import { WorkMessageReceipts } from "./work-message-receipts.js";
 import { WorkerExtensionUiEndpoint } from "./worker-extension-ui.js";
 
@@ -32,10 +33,14 @@ async function createPiWorkerAgent(init: PiWorkerInitOptions, host: WorkerHost):
   // Replacing a session gets a fresh runtime so extension providers never outlive it.
   const owner = host.models ? mainModelOwner(host.models, ({ speedSupport }) => modelSpeed.configure(speedSupport)) : undefined;
   const modelSpeed = new ModelSpeedRuntime(owner ? () => owner.readConfiguration() : undefined);
+  const feed = host.modelCapabilities;
+  let resolveInputs = piModelInputs(feed?.current ?? []);
+  feed?.subscribe(() => { resolveInputs = piModelInputs(feed.current); });
   const models: PiWorkerModels = {
     modelSpeed,
-    createModelRuntime: () => ModelRuntime.create(owner ? { owner } : {
-      authPath: join(init.agentDir, "auth.json"), modelsPath: join(init.agentDir, "models.json"),
+    createModelRuntime: () => ModelRuntime.create({
+      ...(owner ? { owner } : { authPath: join(init.agentDir, "auth.json"), modelsPath: join(init.agentDir, "models.json") }),
+      resolveCodexInputs: route => resolveInputs(route),
     }),
   };
   if (init.mode === "assistant") {
@@ -80,6 +85,8 @@ async function createPiWorkerAgent(init: PiWorkerInitOptions, host: WorkerHost):
     ...models,
     ...(host.attachments === undefined ? {} : { dockAttachmentPort: { access: host.attachments } }),
   });
+  const unsubscribe = feed?.subscribe(() => runtime.modelCapabilitiesChanged());
+  runtime.modelCapabilitiesChanged();
   if (init.initialName !== undefined) runtime.currentSession().setSessionName(init.initialName);
   return {
     dispatch: (request, context, preflight) => {
@@ -96,7 +103,7 @@ async function createPiWorkerAgent(init: PiWorkerInitOptions, host: WorkerHost):
     hostCall: (capability, args) => dispatchHostUi(ui, capability, args),
     subscribe: (listener) => runtime.subscribe(listener),
     state: () => captureState(runtime, dockToolsBridge),
-    dispose: () => runtime.dispose(),
+    dispose: () => { unsubscribe?.(); return runtime.dispose(); },
     diagnostics: runtime.diagnostics,
     recoveredChildReceipts,
     ...(runtime.modelFallbackMessage === undefined ? {} : { modelFallbackMessage: runtime.modelFallbackMessage }),

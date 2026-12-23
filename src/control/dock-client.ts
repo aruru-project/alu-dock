@@ -13,6 +13,7 @@ import { HOST_SYSTEM_DEFAULT_CAPABILITY, SYSTEM_SET_CAPABILITY, type HostSystemR
 import { ASSISTANT_CONTEXT_DEFAULT_SPAN } from "../core/assistant.js";
 import { ASSISTANT_CAPABILITY, INSTANCE_ASSISTANT_CAPABILITY, parseAssistantContextResult, parseAssistantDocument, parseAssistantEpisode, parseAssistantInfo, parseAssistantMemory, parseAssistantMemoryDetail, parseAssistantMemoryList, parseAssistantPreview, parseAssistantSearchResult, parseAssistantReorganizeResult, parseAssistantSettings, parseAssistantTimelineList, type AssistantContextResult, type AssistantDocument, type AssistantDocumentName, type AssistantEpisode, type AssistantInfo, type AssistantMemory, type AssistantMemoryDetail, type AssistantMemoryList, type AssistantPreview, type AssistantReorganizeResult, type AssistantSearchResult, type AssistantSettings, type AssistantTimelineList } from "./protocol.js";
 import type { AssistantMemoryAddRequest, AssistantMemoryListRequest, AssistantMemoryUpdateRequest, AssistantModelRef, AssistantSettingsEdit, AssistantTimelineListRequest, AssistantTimelineUpdateRequest } from "../core/assistant.js";
+import { MODEL_CAPABILITIES_CAPABILITY, type ModelCapabilitiesResult, type ModelCapabilitiesSetResult, type ModelCapabilityChange, parseModelCapabilitiesResult, parseModelCapabilitiesSetResult } from "./protocol.js";
 import { CHILD_MODELS_CAPABILITY, parseChildModelsResult, parseChildModelsSetResult, type ChildModelsResult, type ChildModelsSetResult, MODEL_VISIBILITY_CAPABILITY, parseModelVisibilityResult, parseModelVisibilitySetResult, type ModelRef, type ModelVisibilityResult, type ModelVisibilitySetResult } from "./protocol.js";
 import { MAX_SYSTEM_CATALOG_ITEMS } from "./system-service.js";
 import { createHash, randomUUID } from "node:crypto";
@@ -692,6 +693,13 @@ export class DockClient {
   modelVisibility(hostId?:string):Promise<ModelVisibilityResult>{return this.request("model.visibility.get",{hostId},MODEL_VISIBILITY_CAPABILITY,parseModelVisibilityResult);}
   /** Replace one machine's hidden list; that Host leaves these models out of every Work's model list. */
   setModelVisibility(hidden:ModelRef[],hostId?:string,operationId=this.createRequestId()):Promise<ModelVisibilitySetResult>{return this.request("model.visibility.set",{operationId,hostId,hidden},MODEL_VISIBILITY_CAPABILITY,parseModelVisibilitySetResult);}
+  /** Model inputs declared on Main, shared by all Machines. */
+  modelCapabilities(): Promise<ModelCapabilitiesResult> {
+    return this.request("model.capabilities.get", {}, MODEL_CAPABILITIES_CAPABILITY, parseModelCapabilitiesResult);
+  }
+  setModelCapabilities(changes: ModelCapabilityChange[], operationId = this.createRequestId()): Promise<ModelCapabilitiesSetResult> {
+    return this.request("model.capabilities.set", { operationId, changes }, MODEL_CAPABILITIES_CAPABILITY, parseModelCapabilitiesSetResult);
+  }
   /** Main's child Work model list with the models to pick from; the connected Host answers. */
   childModels():Promise<ChildModelsResult>{return this.request("model.children.get",{},CHILD_MODELS_CAPABILITY,parseChildModelsResult);}
   /** Replace Main's child Work model list; Agents read it through dock_models. */

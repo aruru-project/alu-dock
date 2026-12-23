@@ -11,8 +11,7 @@ export type ImagePreview =
 /** Page-only surfaces, history/back, wheel and focus. No native facts or receipts.
  * It also holds the editor's expanded/composition state, because every open
  * surface and the Escape/Back handling depend on it. */
-/** Host 设置 sections: the hidden-model list, or Main's child Work model list. */
-export type MachineSettingsSection = 'hidden' | 'children' | 'system'
+export type MachineSettingsSection = 'hidden' | 'children' | 'capabilities' | 'system'
 /** The assistant page's sections (card #295). */
 export type AssistantSection = 'preview' | 'persona' | 'notes' | 'memories' | 'search' | 'settings'
 
