@@ -35,7 +35,7 @@ const IMAGE_EXTENSIONS = new Set(['png', 'jpg', 'jpeg', 'gif', 'webp'])
 const MARKDOWN_EXTENSIONS = new Set(['md', 'markdown'])
 const TEXT_EXTENSIONS = new Set([
   'c', 'cc', 'cpp', 'cs', 'css', 'csv', 'dart', 'env', 'go', 'h', 'hpp', 'html', 'ini',
-  'java', 'js', 'json', 'jsx', 'kt', 'kts', 'less', 'lock', 'log', 'lua', 'md', 'mjs',
+  'java', 'js', 'json', 'jsx', 'kt', 'kts', 'less', 'lock', 'log', 'lua', ...MARKDOWN_EXTENSIONS, 'mjs',
   'php', 'plist', 'properties', 'py', 'rb', 'rs', 'sass', 'scss', 'sh', 'sql', 'svg',
   'swift', 'toml', 'ts', 'tsx', 'txt', 'vue', 'xml', 'yaml', 'yml', 'zsh',
 ])
@@ -58,7 +58,7 @@ export function workspaceEntryIsFile(entry: WorkspaceFileEntry): boolean {
   return entry.kind === 'file' || (entry.kind === 'symlink' && entry.targetKind === 'file')
 }
 
-export function classifyWorkspacePreview(entry: WorkspaceFileEntry): WorkspacePreviewKind {
+export function classifyWorkspacePreview(entry: Pick<WorkspaceFileEntry, 'name'>): WorkspacePreviewKind {
   const extension = extensionOf(entry.name)
   if (IMAGE_EXTENSIONS.has(extension)) return 'image'
   const basename = entry.name.toLowerCase().replace(/\.[^.]+$/, '')
@@ -66,7 +66,7 @@ export function classifyWorkspacePreview(entry: WorkspaceFileEntry): WorkspacePr
   return 'unsupported'
 }
 
-export function workspaceEntryIsMarkdown(entry: WorkspaceFileEntry): boolean {
+export function workspaceEntryIsMarkdown(entry: Pick<WorkspaceFileEntry, 'name'>): boolean {
   const name = entry.name.toLowerCase()
   return MARKDOWN_EXTENSIONS.has(extensionOf(name)) || name === 'readme'
 }

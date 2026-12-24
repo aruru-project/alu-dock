@@ -5,6 +5,14 @@ export function isRasterImageMimeType(value: string): value is RasterImageMimeTy
   return RASTER_IMAGE_MIME_TYPES.some((mediaType) => mediaType === value)
 }
 
+/** Only expose raster content to an image element, regardless of the filename. */
+export function rasterImageUrl(bytes: Uint8Array): string {
+  const mediaType = rasterImageMimeType(bytes)
+  if (!mediaType) throw new Error('图片内容不是可安全显示的 PNG、JPEG、GIF 或 WebP 格式。')
+  const content = bytes.buffer instanceof ArrayBuffer && bytes.byteLength === bytes.buffer.byteLength ? bytes.buffer : bytes.slice()
+  return URL.createObjectURL(new Blob([content], { type: mediaType }))
+}
+
 export function rasterImageMimeType(bytes: Uint8Array): RasterImageMimeType | null {
   if (bytes.length >= 8
     && [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]

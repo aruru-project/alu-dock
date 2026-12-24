@@ -304,6 +304,7 @@ async function answer(command: string, args: Record<string, unknown>): Promise<u
       { deliveryRef: 'preview-delivery-1', name: 'AluDock_0.1.0_x64-portable.exe', sizeBytes: 17_951_232 },
       { deliveryRef: 'preview-delivery-2', name: '发布说明.txt', sizeBytes: 4_812 },
     ]
+    case 'preview_deliverable': return new TextEncoder().encode('发布说明\n\n这里可以直接查看交付的文件。')
     case 'model_visibility': {
       await delay(260)
       return { models: previewMachineModels, total: previewMachineModels.length, truncated: false, hidden: previewHiddenModels }

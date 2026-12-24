@@ -22,7 +22,7 @@ import {
   saveWorkspaceCachedFile,
   type WorkspaceFileContext,
 } from '../lib/bridge'
-import { rasterImageMimeType } from '../lib/rasterImage'
+import { rasterImageUrl } from '../lib/rasterImage'
 import { isResidentAssistant } from '../lib/uiBoundaries'
 import { userErrorMessage } from '../lib/userError'
 import DirectoryBrowser from './DirectoryBrowser.vue'
@@ -275,17 +275,9 @@ async function loadCachedPreview(
       previewText.value = await loadWorkspaceCachedText(result.cacheId, context)
     } else if (previewKind.value === 'image') {
       const bytes = await loadWorkspaceCachedImage(result.cacheId, context)
-      const mediaType = rasterImageMimeType(bytes)
-      if (!mediaType) throw new Error('图片内容不是可安全显示的 PNG、JPEG、GIF 或 WebP 格式。')
-      const imageBuffer = new ArrayBuffer(bytes.byteLength)
-      new Uint8Array(imageBuffer).set(bytes)
-      const url = URL.createObjectURL(new Blob([imageBuffer], { type: mediaType }))
-      if (expectedEpoch !== operationEpoch || !contextMatches(context) || !props.open) {
-        URL.revokeObjectURL(url)
-        return
-      }
+      if (expectedEpoch !== operationEpoch || !contextMatches(context) || !props.open) return
       revokePreviewImage()
-      previewImageUrl.value = url
+      previewImageUrl.value = rasterImageUrl(bytes)
     }
     if (expectedEpoch === operationEpoch && contextMatches(context)) previewPhase.value = 'ready'
   } catch (cause) {

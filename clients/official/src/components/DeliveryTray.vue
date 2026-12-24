@@ -3,6 +3,7 @@ import { computed, nextTick, ref, watch } from 'vue'
 import {
   Download,
   ExternalLink,
+  Eye,
   FileDown,
   FolderOpen,
   LoaderCircle,
@@ -14,6 +15,8 @@ import {
 import type { DeliverableDto } from '../lib/types'
 import { deliveryHistoryKey, type DownloadedDeliverable } from '../lib/downloadHistory'
 import { formatFileSize } from '../lib/fileSize'
+import { classifyWorkspacePreview } from '../lib/workspaceBrowser'
+import DeliveryPreview from './DeliveryPreview.vue'
 import { storeToRefs } from 'pinia'
 import { useAppStore } from '../stores/app'
 import { useDeliveriesStore } from '../stores/deliveries'
@@ -28,7 +31,7 @@ interface CurrentDeliverableRow {
 
 const app = useAppStore()
 const deliveries = useDeliveriesStore()
-const { deliveryOpen: open } = storeToRefs(useSurfacesStore())
+const { deliveryOpen: open, deliveryPreview: preview } = storeToRefs(useSurfacesStore())
 const { deliveryLoading: loading, deliveryError: error, currentDeliverableRows: current, olderDownloadHistory: history, openingDeliveryKey: openingKey } = storeToRefs(deliveries)
 const currentWorkName = computed(() => app.selectedWork?.displayName || '')
 const actions = {
@@ -52,6 +55,22 @@ const downloadedRows = computed(() => current.value
   .filter((row): row is CurrentDeliverableRow & { downloaded: DownloadedDeliverable } => Boolean(row.downloaded))
   .slice()
   .sort((left, right) => Date.parse(right.downloaded.downloadedAt) - Date.parse(left.downloaded.downloadedAt)))
+
+const groups = computed(() => [
+  { id: 'pending', title: '待下载', rows: pendingRows.value },
+  { id: 'downloaded', title: '已下载', rows: downloadedRows.value },
+].filter(group => group.rows.length))
+
+let previewTrigger: HTMLElement | null = null
+watch(preview, async file => {
+  if (file) {
+    previewTrigger = document.activeElement instanceof HTMLElement ? document.activeElement : null
+    return
+  }
+  await nextTick()
+  if (open.value && !preview.value) (previewTrigger?.isConnected ? previewTrigger : closeButton.value)?.focus({ preventScroll: true })
+  previewTrigger = null
+})
 
 watch(open, async (isOpen) => {
   if (!isOpen) return
@@ -101,8 +120,8 @@ function dateLabel(value: string) {
   <button
     class="delivery-tray-scrim"
     :class="{ open }"
-    :aria-hidden="!open"
-    :tabindex="open ? 0 : -1"
+    :aria-hidden="!open || !!preview"
+    :tabindex="open && !preview ? 0 : -1"
     aria-label="关闭文件列表"
     @click="actions.close()"
   />
@@ -110,8 +129,8 @@ function dateLabel(value: string) {
     ref="tray"
     class="delivery-tray"
     :class="{ open }"
-    :aria-hidden="!open"
-    :inert="!open || undefined"
+    :aria-hidden="!open || !!preview"
+    :inert="!open || !!preview || undefined"
     role="dialog"
     aria-modal="true"
     aria-labelledby="delivery-tray-title"
@@ -142,43 +161,35 @@ function dateLabel(value: string) {
         <div v-if="loading && !current.length" class="delivery-empty"><LoaderCircle :size="18" class="spinning" /><span>正在加载…</span></div>
         <div v-else-if="!current.length" class="delivery-empty"><FileDown :size="20" /><span>{{ currentWorkName ? '当前 Work 还没有文件' : '选择一个 Work 后查看文件' }}</span></div>
         <div v-else class="delivery-current-groups">
-          <section v-if="pendingRows.length" class="delivery-current-group" aria-labelledby="pending-deliveries-title">
-            <div class="delivery-subsection-title"><span id="pending-deliveries-title">待下载</span><b>{{ pendingRows.length }}</b></div>
+          <section v-for="group in groups" :key="group.id" class="delivery-current-group" :aria-labelledby="`${group.id}-deliveries-title`">
+            <div class="delivery-subsection-title"><span :id="`${group.id}-deliveries-title`">{{ group.title }}</span><b>{{ group.rows.length }}</b></div>
             <div class="delivery-file-list">
-              <article v-for="row in pendingRows" :key="row.deliverable.deliveryRef" class="delivery-row">
+              <article v-for="(row, index) in group.rows" :key="row.deliverable.deliveryRef" class="delivery-row" :class="{ 'is-recent': row.downloaded && index === 0 }">
                 <div class="delivery-file-copy">
-                  <strong :title="row.deliverable.name">{{ row.deliverable.name }}</strong>
-                  <span>{{ formatFileSize(row.deliverable.sizeBytes) }} · {{ row.downloading ? `正在下载 ${Math.round(row.progress * 100)}%` : '可下载' }}</span>
-                  <div v-if="row.downloading" class="delivery-progress" role="progressbar" :aria-label="`正在下载：${row.deliverable.name}`" :aria-valuenow="Math.round(row.progress * 100)" aria-valuemin="0" aria-valuemax="100">
+                  <button
+                    v-if="classifyWorkspacePreview(row.deliverable) !== 'unsupported'"
+                    class="delivery-preview-link" type="button" :aria-label="`预览 ${row.deliverable.name}`"
+                    @click="preview = row.deliverable"
+                  >
+                    <strong :title="row.deliverable.name">{{ row.deliverable.name }}</strong>
+                    <span><Eye :size="14" />预览</span>
+                  </button>
+                  <strong v-else :title="row.deliverable.name">{{ row.deliverable.name }}</strong>
+                  <div v-if="row.downloaded" class="delivery-file-meta">
+                    <em v-if="index === 0">最近下载</em>
+                    <span>{{ formatFileSize(row.deliverable.sizeBytes) }} · {{ dateLabel(row.downloaded.downloadedAt) }}</span>
+                  </div>
+                  <span v-else>{{ formatFileSize(row.deliverable.sizeBytes) }} · {{ row.downloading ? `正在下载 ${Math.round(row.progress * 100)}%` : '可下载' }}</span>
+                  <div v-if="row.downloading" class="delivery-progress" role="progressbar" :aria-label="`${row.downloaded ? '正在重新下载' : '正在下载'}：${row.deliverable.name}`" :aria-valuenow="Math.round(row.progress * 100)" aria-valuemin="0" aria-valuemax="100">
                     <i :style="{ width: `${Math.max(2, row.progress * 100)}%` }" />
                   </div>
                 </div>
                 <button
-                  type="button"
-                  class="delivery-row-action"
-                  :disabled="row.downloading"
-                  :aria-label="`下载 ${row.deliverable.name}`"
+                  v-if="!row.downloaded" type="button" class="delivery-row-action"
+                  :disabled="row.downloading" :aria-label="`下载 ${row.deliverable.name}`"
                   @click="actions.download(row.deliverable)"
                 ><Download :size="16" /><span>{{ row.downloading ? `${Math.round(row.progress * 100)}%` : '下载' }}</span></button>
-              </article>
-            </div>
-          </section>
-
-          <section v-if="downloadedRows.length" class="delivery-current-group" aria-labelledby="downloaded-deliveries-title">
-            <div class="delivery-subsection-title"><span id="downloaded-deliveries-title">已下载</span><b>{{ downloadedRows.length }}</b></div>
-            <div class="delivery-file-list">
-              <article v-for="(row, index) in downloadedRows" :key="row.deliverable.deliveryRef" class="delivery-row" :class="{ 'is-recent': index === 0 }">
-                <div class="delivery-file-copy">
-                  <strong :title="row.deliverable.name">{{ row.deliverable.name }}</strong>
-                  <div class="delivery-file-meta">
-                    <em v-if="index === 0">最近下载</em>
-                    <span>{{ formatFileSize(row.deliverable.sizeBytes) }} · {{ dateLabel(row.downloaded.downloadedAt) }}</span>
-                  </div>
-                  <div v-if="row.downloading" class="delivery-progress" role="progressbar" :aria-label="`正在重新下载：${row.deliverable.name}`" :aria-valuenow="Math.round(row.progress * 100)" aria-valuemin="0" aria-valuemax="100">
-                    <i :style="{ width: `${Math.max(2, row.progress * 100)}%` }" />
-                  </div>
-                </div>
-                <div class="delivery-row-actions">
+                <div v-else class="delivery-row-actions">
                   <button
                     type="button"
                     class="delivery-row-action is-open"
@@ -223,6 +234,7 @@ function dateLabel(value: string) {
       <button ref="clearButton" type="button" @click="actions.clear()"><Trash2 :size="15" />清空过去记录</button>
     </footer>
   </aside>
+  <DeliveryPreview v-if="preview" :key="preview.deliveryRef" :file="preview" />
 </template>
 
 <style scoped>
@@ -262,6 +274,9 @@ function dateLabel(value: string) {
 .delivery-file-copy strong { display: -webkit-box; overflow: hidden; color: var(--alu-text); font: 650 13px/1.4 var(--font-reading); overflow-wrap: anywhere; -webkit-box-orient: vertical; -webkit-line-clamp: 2; line-clamp: 2; }
 .delivery-file-copy > span, .delivery-file-copy > small, .delivery-file-meta span { overflow: hidden; color: var(--alu-text-muted); font: var(--alu-ui-size)/1.35 var(--font-reading); text-overflow: ellipsis; white-space: nowrap; }
 .delivery-file-copy > small { color: var(--alu-download-location); font-size: var(--alu-meta-size); }
+.delivery-preview-link { display: flex; align-items: center; gap: 8px; min-width: 0; padding: 6px 0; margin: -6px 0; text-align: left; cursor: pointer; }
+.delivery-preview-link span { display: inline-flex; align-items: center; gap: 4px; flex: none; color: var(--alu-accent); font: 600 var(--alu-meta-size) var(--font-reading); }
+.delivery-preview-link:hover strong { color: var(--alu-accent-hover-text); text-decoration: underline; }
 .delivery-file-meta { display: flex; min-width: 0; align-items: center; gap: 7px; }
 .delivery-file-meta em { flex: 0 0 auto; padding: 2px 6px; color: var(--alu-success); border: 1px solid rgb(var(--alu-success-rgb) / .24); border-radius: 999px; background: rgb(var(--alu-success-rgb) / .06); font: 700 var(--alu-meta-size)/1.2 var(--font-reading); font-style: normal; }
 .delivery-progress { width: 100%; height: 3px; overflow: hidden; border-radius: 999px; background: rgb(var(--alu-accent-rgb) / .12); }

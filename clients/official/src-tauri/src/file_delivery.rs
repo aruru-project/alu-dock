@@ -449,6 +449,42 @@ pub(crate) async fn list_deliverables(
         .map_err(deliverable_list_error)
 }
 
+/// Read the registered delivery, never a path from download history. The core
+/// checks the transfer and its digest before any bytes reach the viewer.
+#[tauri::command]
+pub(crate) async fn preview_deliverable(
+    runtime: tauri::State<'_, ConnectionRuntimeState>,
+    connection_id: String,
+    selection_generation: u64,
+    instance_id: String,
+    deliverable: DeliverableDto,
+    large_file_confirmed: bool,
+) -> Result<tauri::ipc::Response, CommandError> {
+    let store = resolve_connection_store(&runtime, &connection_id, selection_generation)?;
+    if !large_file_confirmed
+        && deliverable.size_bytes > crate::workspace_files::WORKSPACE_LARGE_FILE_CONFIRM_BYTES
+    {
+        return Err(deliverable_command_error(
+            "large_file_confirmation_required",
+            "这个文件较大，请确认后再读取。",
+        ));
+    }
+    let client = dock_client(&runtime, &connection_id, selection_generation, &store)?;
+    let mut bytes = Vec::with_capacity(deliverable.size_bytes as usize);
+    let result = client
+        .download_deliverable(&instance_id, &deliverable.delivery_ref, &mut bytes, |_| {})
+        .await
+        .map_err(deliverable_client_error)?;
+    if result.deliverable != deliverable {
+        return Err(deliverable_command_error(
+            "deliverable_verification_failed",
+            "文件和列表中的信息不一致。请刷新列表后重试。",
+        ));
+    }
+    resolve_connection_store(&runtime, &connection_id, selection_generation)?;
+    Ok(tauri::ipc::Response::new(bytes))
+}
+
 #[tauri::command]
 pub(crate) async fn download_deliverable(
     app: tauri::AppHandle,
