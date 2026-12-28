@@ -203,6 +203,8 @@ SubHost 的故障记录在那台机器上查看。服务未启动时显式执行
 
 ## 开发与接入
 
+**给自定义客户端接入独立服务。** 例如，语音服务仍由自己的项目运行，手机应用通过已配对的 Main 按名称打开语音通道。不用给语音服务另开公网端口，服务没启动也不影响 Dock。见[注册扩展服务](./docs/local-install.md#注册扩展服务)和[客户端接入与 WebSocket 示例](./docs/client-integration.md#连接扩展服务)。
+
 根目录是 Node.js / TypeScript ESM 项目；官方客户端使用独立的 pnpm、Rust / Cargo 与 Tauri 构建边界。
 
 ```text
