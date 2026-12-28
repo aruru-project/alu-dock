@@ -27,7 +27,9 @@ export async function readNamedServices(path: string): Promise<ReadonlyMap<strin
 
 /** The successful response is the last Dock record. After that, even errors belong to the app. */
 export function relayNamedService(client: Socket, port: number, ready: ControlResponse, unavailable: () => void): void {
-  const service = createConnection({ host: "127.0.0.1", port });
+  // Each pipe forwards EOF in just one direction. Either peer can still owe a reply.
+  client.allowHalfOpen = true;
+  const service = createConnection({ host: "127.0.0.1", port, allowHalfOpen: true });
   let connected = false;
   client.once("close", () => service.destroy());
   service.once("error", () => {
@@ -40,7 +42,5 @@ export function relayNamedService(client: Socket, port: number, ready: ControlRe
     client.write(encodeJsonLine(ready));
     service.pipe(client);
   });
-  // A client may finish uploading before the service starts its reply.
-  client.allowHalfOpen = true;
   client.pipe(service);
 }

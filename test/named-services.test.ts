@@ -4,6 +4,7 @@ import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { buffer, text } from "node:stream/consumers";
 import test from "node:test";
 
 import { DockClient } from "../src/control/dock-client.js";
@@ -18,7 +19,8 @@ test("Main lists a configured service while it is down and relays binary traffic
   const host = new DockHost({ socketPath, registry, servicesFile });
   const client = new DockClient({ socketPath });
   const greeting = Buffer.from([0xff, 0x0a, 0x00, 0xc3]);
-  const app = createServer(socket => {
+  const app = createServer({ allowHalfOpen: true });
+  app.once("connection", socket => {
     socket.write(greeting);
     socket.pipe(socket);
   });
@@ -52,6 +54,16 @@ test("Main lists a configured service while it is down and relays binary traffic
     if (received >= greeting.length + audio.length) break;
   }
   assert.ok(Buffer.concat(bytes).equals(Buffer.concat([greeting, audio])));
+
+  // A service can finish its download and still expect the client's receipt.
+  const connection = once(app, "connection");
+  const download = await client.openService("voice");
+  download.allowHalfOpen = true;
+  const [sender] = await connection;
+  sender.end(greeting);
+  assert.ok((await buffer(download)).equals(greeting));
+  download.end("saved");
+  assert.equal(await text(sender), "saved");
   assert.equal((await client.hostInfo()).state, "ready");
 });
 
