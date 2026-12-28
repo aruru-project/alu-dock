@@ -57,18 +57,22 @@ test("Main lists a configured service while it is down and relays binary traffic
   }
   assert.ok(Buffer.concat(bytes).equals(Buffer.concat([greeting, audio])));
 
-  // A service can finish sending and still expect a large reply. Slow reads used to lose its tail.
-  const connection = once(app, "connection");
-  const download = await client.openService("语音 beta");
-  download.allowHalfOpen = true;
-  const [sender] = await connection;
-  sender.end(greeting);
-  assert.ok((await buffer(download)).equals(greeting));
-  const reply = Buffer.alloc(4_266_240, 0x1a);
-  download.write(reply);
-  download.end("saved");
-  await delay(50);
-  assert.ok((await buffer(sender)).equals(Buffer.concat([reply, Buffer.from("saved")])));
+  await context.test("a slow service can finish sending and still receive the client's entire reply", {
+    skip: process.platform === "win32" && "Windows named pipes do not signal a one-way EOF",
+  }, async () => {
+    const connection = once(app, "connection");
+    const download = await client.openService("语音 beta");
+    download.allowHalfOpen = true;
+    const [sender] = await connection;
+    sender.end(greeting);
+    assert.ok((await buffer(download)).equals(greeting));
+    // Closing the client used to discard the queued tail of this reply before the service read it.
+    const reply = Buffer.alloc(4_266_240, 0x1a);
+    download.write(reply);
+    download.end("saved");
+    await delay(50);
+    assert.ok((await buffer(sender)).equals(Buffer.concat([reply, Buffer.from("saved")])));
+  });
   assert.equal((await client.hostInfo()).state, "ready");
 });
 

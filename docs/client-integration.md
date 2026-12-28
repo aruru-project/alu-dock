@@ -132,6 +132,8 @@ const ws = new WebSocket("ws://localhost/ws", { createConnection: () => tunnel }
 
 `createConnection` 把已打开的字节流交给 WebSocket 库，URL 用于构造握手，并不会再拨一次 `localhost`。等 `open` 后按应用协议收发，结束时调用 `ws.close()`。需要展示名称时可另调 `await dock.services()`；已知名称可直接打开，列表不代表在线状态。
 
+跨平台应用请用 WebSocket 帧、长度字段或应用自己的结束消息划分数据。比如上传录音后还要等转写结果，就发一条“录音结束”消息，保留连接等回复。Windows 本机命名管道不支持像 TCP 那样只关闭发送方向。
+
 ### 手机或其他语言的客户端
 
 上面的 TypeScript `DockClient` 走本机 IPC。远程应用使用自己的[已配对 TLS 连接](#首次配对)：每次连接都出示客户端证书，在发送数据前核对已保存的 Host 证书完整 DER。不要直接把 Host 端口当成 WebSocket 地址。

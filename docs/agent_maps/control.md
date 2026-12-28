@@ -85,7 +85,7 @@ Transport admission 完成以后，两条路径的 Protocol V2 行为一致：
 
 Main 在绑定本地入口前读取一次[服务名到本机端口的映射](../local-install.md#注册扩展服务)。`service.list` 只读这份表；`service.open` 用独立连接，在 hello 中明确要求 `services.v1`，通过已有的本地 IPC 或设备证书验证后按名称路由。两者都不经过 Worker 或 SubHost，不依赖 Work，也不由 Dock 管理服务进程。
 
-`service.open` 连通本机服务后，成功 response 的 LF 是最后一个 Dock 字节。Host 与客户端按字节切开这一行，保留同一次读取里紧随其后的业务数据。随后按两个方向分别转发字节和发送结束信号，允许另一端在收到完整数据后回执，不再解析 JSONL 或注入错误记录。连接仍由 Host 追踪，关闭 Main 或撤销相应设备授权时断开。接口和示例见[客户端接入](../client-integration.md#连接扩展服务)。
+`service.open` 连通本机服务后，成功 response 的 LF 是最后一个 Dock 字节。Host 按请求的 LF、客户端按成功响应的 LF 切换到双向字节流，保留同一次读取里紧随其后的业务数据，不再解析 JSONL 或注入错误记录。底层连接支持半关闭时，一端发完仍能接收另一端的回执；Windows 本机命名管道没有这种单向结束信号。Host 追踪两端连接，关闭 Main 或撤销相应设备授权时断开。接口和示例见[客户端接入](../client-integration.md#连接扩展服务)。
 
 ### 一条连接多条流（`transport.multiplex.v1`）
 
