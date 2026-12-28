@@ -1,0 +1,61 @@
+import assert from "node:assert/strict";
+import { once } from "node:events";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { createServer } from "node:net";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import test from "node:test";
+
+import { DockClient } from "../src/control/dock-client.js";
+import { DockHost } from "../src/control/dock-host.js";
+import { DockRegistry } from "../src/control/dock-registry.js";
+import { parseControlRequest } from "../src/control/protocol.js";
+
+test("Main lists a configured service while it is down and relays binary traffic when it comes online", async context => {
+  const root = await mkdtemp(join(tmpdir(), "dock-svc-"));
+  const socketPath = join(root, "dock.sock"), servicesFile = join(root, "services.json");
+  const registry = new DockRegistry(async () => assert.fail("Opening a service does not need a Work"));
+  const host = new DockHost({ socketPath, registry, servicesFile });
+  const client = new DockClient({ socketPath });
+  const greeting = Buffer.from([0xff, 0x0a, 0x00, 0xc3]);
+  const app = createServer(socket => {
+    socket.write(greeting);
+    socket.pipe(socket);
+  });
+  context.after(async () => {
+    client.closeActiveConnections();
+    await host.stop();
+    app.close();
+    await rm(root, { recursive: true, force: true });
+  });
+  app.listen(0, "127.0.0.1");
+  await once(app, "listening");
+  const address = app.address();
+  assert.ok(address && typeof address !== "string");
+  await new Promise<void>(resolve => app.close(() => resolve()));
+  await writeFile(servicesFile, JSON.stringify({ voice: address.port }));
+  await host.start();
+  assert.deepEqual(await client.services(), { services: ["voice"] });
+  await assert.rejects(client.openService("missing"), { code: "service_not_found" });
+  await assert.rejects(client.openService("voice"), { code: "service_unavailable" });
+
+  app.listen(address.port, "127.0.0.1");
+  await once(app, "listening");
+  const stream = await client.openService("voice");
+  const audio = Buffer.alloc(1_200_000, Buffer.from([0x00, 0x0a, 0xff, 0x7b]));
+  stream.write(audio);
+  const bytes: Buffer[] = [];
+  let received = 0;
+  for await (const chunk of stream) {
+    bytes.push(chunk);
+    received += chunk.length;
+    if (received >= greeting.length + audio.length) break;
+  }
+  assert.ok(Buffer.concat(bytes).equals(Buffer.concat([greeting, audio])));
+  assert.equal((await client.hostInfo()).state, "ready");
+});
+
+test("only the Host configuration, never a client request, chooses the destination", () => {
+  const request = { kind: "request", version: 2, requestId: "open", type: "service.open" };
+  assert.throws(() => parseControlRequest({ ...request, params: { name: "voice", port: 2222 } }), { code: "invalid_request" });
+});

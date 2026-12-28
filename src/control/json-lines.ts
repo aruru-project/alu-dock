@@ -22,6 +22,14 @@ export class JsonLineDecoder {
   /** A negotiated framing may carry longer records than the hello that negotiated it. */
   setMaxLineBytes(maxLineBytes: number): void { this.maxLineBytes = maxLineBytes; }
 
+  /** Consume at most one record: the bytes after its LF may already be a binary stream. */
+  takeLine(chunk: Buffer): { line: string; rest: Buffer } | undefined {
+    const lf = chunk.indexOf(0x0a);
+    if (lf < 0) { this.push(chunk); return undefined; }
+    const [line] = this.push(chunk.subarray(0, lf + 1));
+    return { line: line!, rest: chunk.subarray(lf + 1) };
+  }
+
   push(chunk: Buffer | string): string[] {
     this.buffer += typeof chunk === "string" ? chunk : this.decoder.write(chunk);
     const lines: string[] = [];
