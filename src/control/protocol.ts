@@ -1925,7 +1925,7 @@ export function parseHostInfoResult(input: unknown): HostInfoResult {
 }
 export function parseServiceName(input: unknown, code = "invalid_response"): string {
   const name = id(input, "service name", code);
-  if (!/^[\p{L}\p{N}][\p{L}\p{N}_.-]*$/u.test(name)) throw validation(code, "Invalid service name");
+  if (!name.trim()) throw validation(code, "Service name must not be blank");
   return name;
 }
 

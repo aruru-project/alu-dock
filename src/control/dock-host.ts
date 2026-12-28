@@ -26,7 +26,7 @@ import {
   createConnection,
   createServer,
   type Server,
-  type Socket,
+  Socket,
 } from "node:net";
 import { dirname } from "node:path";
 
@@ -765,9 +765,12 @@ export class DockHost {
         socket.off("data", onData);
         socket.off("end", onEnd);
         if (rest?.length) socket.unshift(rest);
-        relayNamedService(socket, port, successResponse(request.requestId, this.hostEpoch, { name }), () => {
+        const service = relayNamedService(socket, port, successResponse(request.requestId, this.hostEpoch, { name }), () => {
           this.sendErrorAndEnd(socket, "service_unavailable", "暂时连不上扩展服务，请确认服务已启动后重试。", request.requestId, undefined, true);
         });
+        // A slow loopback writer can outlive a normally closed client. Host shutdown owns both ends.
+        this.connections.add(service);
+        service.once("close", () => this.connections.delete(service));
         return;
       }
       if (request.type === "conversation.content.stream" && !fileMode) throw new ProtocolValidationError("invalid_request", "Conversation streaming requires negotiated byte framing");
@@ -1668,7 +1671,15 @@ export class DockHost {
     const outcome = endEnvelope(socket, successResponse(requestId, this.hostEpoch, bound ? bound(projected) : projected));
     if (outcome === "too_large") this.sendErrorAndEnd(socket, "response_too_large", "Control response exceeds the JSONL record limit", requestId);
   }
-  private sendErrorAndEnd(socket:Socket,code:string,message:string,requestId:string,details?:JsonObject,retryable=false):void { if(socket.destroyed||socket.writableEnded)return;const response:ControlResponse={kind:"response",version:2,requestId,hostEpoch:this.hostEpoch,ok:false,error:{code,message:truncateMessage(message),retryable,...(details===undefined?{}:{details})}};if(endEnvelope(socket,response)==="too_large")socket.destroy(); }
+  private sendErrorAndEnd(socket: Socket, code: string, message: string, requestId: string, details?: JsonObject, retryable = false): void {
+    if (socket.destroyed || socket.writableEnded) return;
+    const response: ControlResponse = { kind: "response", version: 2, requestId, hostEpoch: this.hostEpoch, ok: false,
+      error: { code, message: truncateMessage(message), retryable, ...(details === undefined ? {} : { details }) } };
+    if (endEnvelope(socket, response) === "too_large") socket.destroy();
+    // A paused request can have unread bytes after it (e.g. an early service upload).
+    // Once rejected, flush the error and close instead of waiting for an EOF we won't read.
+    else if (socket instanceof Socket && socket.isPaused()) socket.destroySoon();
+  }
   private sendHelloError(socket:Socket,requestId:string,code:HelloError["error"]["code"],message:string,details:{hostVersions?:number[];missing?:string[];retryAfterMs?:number}={}):void { if(socket.destroyed||socket.writableEnded)return;const envelope:HelloError={kind:"hello_error",requestId,error:{code,message:truncateMessage(message),...details}};try{socket.end(encodeJsonLine(envelope));}catch{socket.destroy();} }
 }
 

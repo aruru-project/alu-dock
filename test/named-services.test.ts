@@ -3,9 +3,10 @@ import { once } from "node:events";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
-import { buffer, text } from "node:stream/consumers";
+import { basename, join } from "node:path";
+import { buffer } from "node:stream/consumers";
 import test from "node:test";
+import { setTimeout as delay } from "node:timers/promises";
 
 import { DockClient } from "../src/control/dock-client.js";
 import { DockHost } from "../src/control/dock-host.js";
@@ -14,7 +15,8 @@ import { parseControlRequest } from "../src/control/protocol.js";
 
 test("Main lists a configured service while it is down and relays binary traffic when it comes online", async context => {
   const root = await mkdtemp(join(tmpdir(), "dock-svc-"));
-  const socketPath = join(root, "dock.sock"), servicesFile = join(root, "services.json");
+  const socketPath = process.platform === "win32" ? "\\\\.\\pipe\\" + basename(root) : join(root, "dock.sock");
+  const servicesFile = join(root, "services.json");
   const registry = new DockRegistry(async () => assert.fail("Opening a service does not need a Work"));
   const host = new DockHost({ socketPath, registry, servicesFile });
   const client = new DockClient({ socketPath });
@@ -35,9 +37,9 @@ test("Main lists a configured service while it is down and relays binary traffic
   const address = app.address();
   assert.ok(address && typeof address !== "string");
   await new Promise<void>(resolve => app.close(() => resolve()));
-  await writeFile(servicesFile, JSON.stringify({ voice: address.port }));
+  await writeFile(servicesFile, JSON.stringify({ voice: address.port, typo: 65536, "语音 beta": address.port }));
   await host.start();
-  assert.deepEqual(await client.services(), { services: ["voice"] });
+  assert.deepEqual(await client.services(), { services: ["voice", "语音 beta"] });
   await assert.rejects(client.openService("missing"), { code: "service_not_found" });
   await assert.rejects(client.openService("voice"), { code: "service_unavailable" });
 
@@ -55,15 +57,18 @@ test("Main lists a configured service while it is down and relays binary traffic
   }
   assert.ok(Buffer.concat(bytes).equals(Buffer.concat([greeting, audio])));
 
-  // A service can finish its download and still expect the client's receipt.
+  // A service can finish sending and still expect a large reply. Slow reads used to lose its tail.
   const connection = once(app, "connection");
-  const download = await client.openService("voice");
+  const download = await client.openService("语音 beta");
   download.allowHalfOpen = true;
   const [sender] = await connection;
   sender.end(greeting);
   assert.ok((await buffer(download)).equals(greeting));
+  const reply = Buffer.alloc(4_266_240, 0x1a);
+  download.write(reply);
   download.end("saved");
-  assert.equal(await text(sender), "saved");
+  await delay(50);
+  assert.ok((await buffer(sender)).equals(Buffer.concat([reply, Buffer.from("saved")])));
   assert.equal((await client.hostInfo()).state, "ready");
 });
 
