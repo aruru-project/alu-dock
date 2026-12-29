@@ -13,6 +13,45 @@ use crate::{
     client::ProtocolEventStream,
 };
 
+/// Older Workers can send an isolated UTF-16 surrogate as a JSON escape. Retry
+/// decoding the same complete conversation buffer, not the network request.
+/// Never relax UTF-8, framing, or serde's checks on the rest of the document.
+pub(crate) fn decode_conversation<T: serde::de::DeserializeOwned>(
+    bytes: &mut [u8],
+) -> serde_json::Result<T> {
+    match serde_json::from_slice(bytes) {
+        Err(err) if err.is_syntax() && replace_unpaired_surrogates(bytes) => {
+            serde_json::from_slice(bytes)
+        }
+        result => result,
+    }
+}
+
+fn replace_unpaired_surrogates(mut bytes: &mut [u8]) -> bool {
+    fn escaped_unit(bytes: &[u8]) -> Option<u16> {
+        let digits = bytes.strip_prefix(br"\u")?.get(..4)?;
+        u16::from_str_radix(std::str::from_utf8(digits).ok()?, 16).ok()
+    }
+    let mut changed = false;
+    while let Some(i) = bytes.iter().position(|&b| b == b'\\') {
+        bytes = &mut bytes[i..];
+        let skip = match escaped_unit(bytes) {
+            Some(0xd800..=0xdbff) if matches!(escaped_unit(&bytes[6..]), Some(0xdc00..=0xdfff)) => {
+                12
+            }
+            Some(0xd800..=0xdfff) => {
+                bytes[..6].copy_from_slice(br"\ufffd");
+                changed = true;
+                6
+            }
+            // Consume an escaped backslash too: the literal text \\ud83d is not a surrogate.
+            _ => 2,
+        };
+        bytes = bytes.get_mut(skip..).unwrap_or_default();
+    }
+    changed
+}
+
 #[derive(Clone, Copy, Debug, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ReadReplay {
@@ -531,6 +570,17 @@ impl DockClient {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // 2026-12-29: a split emoji in a tool snippet blocked the whole conversation.
+    #[test]
+    fn a_split_character_does_not_hide_the_next_message_or_change_literal_escapes() {
+        let mut wire =
+            *br#"["\uD83D\uDE00","\\ud83d","\ud83d\nSource","\uDC00\ud83d\ude00","next"]"#;
+        let shown: Vec<String> = decode_conversation(&mut wire).unwrap();
+        assert_eq!(shown, ["😀", r"\ud83d", "�\nSource", "�😀", "next"]);
+        let mut broken = *br#"["\ud83d","\u12XY"]"#;
+        assert!(decode_conversation::<Value>(&mut broken).is_err());
+    }
 
     // #298: controller-only events consume journal sequence numbers but are not
     // sent on ordinary Follow. The real client must keep reading that stream.

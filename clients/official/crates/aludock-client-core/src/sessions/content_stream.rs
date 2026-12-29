@@ -29,7 +29,8 @@ impl ContentSink {
             if newline.is_none() {
                 break;
             }
-            let chunk = parse_content_chunk(serde_json::from_slice(&self.record)?)?;
+            let chunk =
+                parse_content_chunk(crate::conversation::decode_conversation(&mut self.record)?)?;
             self.assembler.push(chunk)?;
             self.record.clear();
             bytes = &bytes[length + 1..];

@@ -237,6 +237,42 @@ async function reader(manager: SessionManager, registry = new TransientFileRegis
 }
 const PNG = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
 
+// 2026-12-29: a search snippet ended halfway through an emoji. One tool result
+// made the entire recent history unreadable to the official client.
+test("a tool cutting an emoji still leaves live output, reopened history and full text readable", async () => {
+  const manager = SessionManager.inMemory(process.cwd());
+  const session = await reader(manager);
+  const raw = "中文😀\\ud83d\ud83d\nsource\udc00";
+  const shown = "中文😀\\ud83d�\nsource�";
+  const result = { content: [{ type: "text" as const, text: raw }], details: { note: raw, "\ud83d": 1, "�": 2 } };
+  const call = { toolCallId: "snippet", toolName: "sample", isError: false };
+  const projector = new PiConversationProjector(ATTACHMENT_CONTEXT_KEY);
+  const events = projectAgentSessionEvents({ type: "tool_execution_end", ...call, result } as never);
+  const live = events.flatMap(event => projector.project(event));
+  const frame = parseConversationFrame(live.at(-1)!.frame);
+  assert.ok(frame.type === "tool.completed");
+  assert.equal(frame.data.text, shown);
+  assert.deepEqual(frame.data.content, [{ type: "text", text: shown }]);
+
+  manager.appendMessage({ role: "toolResult", ...call, ...result, timestamp: 1 });
+  manager.appendMessage({ role: "user", content: "still here", timestamp: 2 });
+  const [record, next] = await session.records();
+  assert.deepEqual(record!.metadata, { note: shown, "�": 2 });
+  assert.deepEqual(record!.metadataOmittedFields, ["/�"]);
+  assert.deepEqual(next!.content, [{ type: "text", text: "still here" }]);
+  const item = (await session.page()).entries[0]!;
+  for (const block of [record!.content[0], item.entry.content[0]]) {
+    assert.ok(block?.type === "tool_result");
+    assert.equal(block.text, shown);
+  }
+  assert.equal(item.contentComplete, true);
+  const { chunks } = await session.content(item.contentRef);
+  assert.ok(chunks[0]?.type === "tool_result");
+  assert.equal(chunks[0].text, shown);
+  assert.equal(result.content[0]!.text, raw, "the tool's original input to the session stays untouched");
+  assert.equal(result.details.note, raw);
+});
+
 test("#301 SDK user events retain trusted image identity through live and history projection", async () => {
   const registry = new TransientFileRegistry();
   const manager = SessionManager.inMemory(process.cwd());

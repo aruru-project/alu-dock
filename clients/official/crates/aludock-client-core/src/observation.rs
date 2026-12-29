@@ -526,6 +526,7 @@ impl ConversationObservation {
             let message = match state {
                 "unavailable" => "这项工作当前不可用，请刷新工作列表。",
                 "identity_error" => "无法确认 Host 身份或连接授权，请检查 Host 设置后重试。",
+                "content_error" => "收到的对话内容无法读取。请重新载入，已输入的内容会保留。",
                 _ => "连接暂时中断，正在尝试恢复。你可以继续编辑。",
             };
             let accepted = self
@@ -558,6 +559,9 @@ fn is_extension_directive(event_type: &str) -> bool {
 
 fn failure_state(error: &ClientError) -> &'static str {
     match error {
+        // Only complete frames reach the JSON decoder. Downloading the same bad
+        // record again cannot repair it; a broken connection still reconnects.
+        ClientError::Json(error) if !error.is_io() => "content_error",
         ClientError::HostCertificateMismatch | ClientError::MissingHostCertificate => {
             "identity_error"
         }
@@ -1492,8 +1496,29 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn read_replay_and_host_refusal_end_observation_without_network_retry() {
-        for mode in ["read", "replay", "refusal"] {
+    async fn a_stopped_work_or_an_unreadable_reply_does_not_keep_downloading_history() {
+        async fn wait_for_status(binding: &mut SessionBinding, expected: &str) {
+            tokio::time::timeout(Duration::from_secs(2), async {
+                loop {
+                    for commit in binding.next_batch().await.unwrap() {
+                        if let SessionUpdate::Status { state, .. } = commit.update {
+                            assert!(!matches!(state.as_str(), "connected" | "disconnected"));
+                            if state == expected {
+                                return;
+                            }
+                        }
+                    }
+                }
+            })
+            .await
+            .unwrap();
+        }
+        for (mode, expected) in [
+            ("read", "stopped"),
+            ("replay", "stopped"),
+            ("refusal", "unavailable"),
+            ("unreadable", "content_error"),
+        ] {
             let directory = std::env::temp_dir().join(format!("terminal-{}", uuid::Uuid::new_v4()));
             std::fs::create_dir_all(&directory).unwrap();
             let endpoint = directory.join("dock.sock");
@@ -1508,13 +1533,18 @@ mod tests {
                     if !legacy_peer(&mut socket, &hello).await {
                         continue;
                     }
-                    received.fetch_add(1, Ordering::SeqCst);
                     write_json_line(&mut socket,&json!({"kind":"hello_ack","version":2,"requestId":hello["requestId"],"catalogSchemaVersion":1,"host":{"hostEpoch":"epoch"},"capabilities":hello["requiredCapabilities"],"limits":{"maxLineBytes":1048576}})).await.unwrap();
                     let request: Value = read_json_line(&mut socket, 1048576).await.unwrap();
-                    if mode == "refusal" {
+                    let attempt = received.fetch_add(1, Ordering::SeqCst);
+                    if mode == "unreadable" && attempt == 0 {
+                        // 2026-12-29: a complete but undecodable reply made the phone
+                        // download the same 200 entries every 1.5 seconds.
+                        use tokio::io::AsyncWriteExt;
+                        socket.write_all(b"{\"text\":\"\\u12XY\"}\n").await.unwrap();
+                    } else if mode == "refusal" {
                         write_json_line(&mut socket,&json!({"kind":"response","version":2,"requestId":request["requestId"],"hostEpoch":"epoch","ok":false,"error":{"code":"instance_not_active","message":"ended","retryable":false}})).await.unwrap();
                     } else {
-                        let result = if mode == "read" {
+                        let result = if mode != "replay" {
                             assert_eq!(request["type"], "instance.read");
                             let mut result = read();
                             result["instance"]["lifecycle"] = json!("stopped");
@@ -1549,37 +1579,32 @@ mod tests {
                     )
                     .unwrap();
             }
-            let mut binding = service
-                .bind(
-                    "work".into(),
-                    client.clone(),
-                    "work".into(),
-                    "epoch".into(),
-                    false,
-                )
-                .unwrap();
-            tokio::time::timeout(Duration::from_secs(2),async {
-                loop { let batch = binding.next_batch().await.unwrap();
-                    assert!(!batch.iter().any(|commit| matches!(&commit.update,SessionUpdate::Status { state, .. } if state == "connected" || state == "disconnected")));
-                    if batch.iter().any(|commit| matches!(&commit.update,SessionUpdate::Status { state, .. } if state == "stopped" || state == "unavailable")) { break; }
-                }
-            }).await.unwrap();
-            service.pause("work");
-            let _ = service
-                .bind(
-                    "work".into(),
-                    client.clone(),
-                    "work".into(),
-                    "epoch".into(),
-                    false,
-                )
-                .unwrap();
+            let bind = |refresh| {
+                service
+                    .bind(
+                        "work".into(),
+                        client.clone(),
+                        "work".into(),
+                        "epoch".into(),
+                        refresh,
+                    )
+                    .unwrap()
+            };
+            let mut binding = bind(false);
+            wait_for_status(&mut binding, expected).await;
+            if mode != "unreadable" {
+                service.pause("work");
+                let _ = bind(false);
+            }
             tokio::time::sleep(Duration::from_millis(1700)).await;
             assert_eq!(
                 requests.load(Ordering::SeqCst),
                 1,
-                "{mode}: terminal evidence must not reconnect"
+                "{mode}: automatic retry"
             );
+            if mode == "unreadable" {
+                wait_for_status(&mut bind(true), "stopped").await;
+            }
             service.pause("work");
             peer.abort();
             std::fs::remove_dir_all(directory).unwrap();

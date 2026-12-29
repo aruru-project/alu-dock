@@ -169,12 +169,21 @@ where
 pub(crate) async fn read_json_line_observed<T, R>(
     stream: &mut R,
     maximum_bytes: usize,
-    mut received: impl FnMut(usize, &[u8]),
+    received: impl FnMut(usize, &[u8]),
 ) -> Result<(T, usize)>
 where
     T: DeserializeOwned,
     R: AsyncBufRead + Unpin,
 {
+    let bytes = read_line_bytes(stream, maximum_bytes, received).await?;
+    Ok((serde_json::from_slice(&bytes)?, bytes.len() + 1))
+}
+
+pub(crate) async fn read_line_bytes<R: AsyncBufRead + Unpin>(
+    stream: &mut R,
+    maximum_bytes: usize,
+    mut received: impl FnMut(usize, &[u8]),
+) -> Result<Vec<u8>> {
     let mut bytes = Vec::new();
     loop {
         // The limit includes the newline. In particular, reject zero before
@@ -212,10 +221,7 @@ where
         stream.consume(consumed);
         received(consumed, &bytes);
     }
-    Ok((
-        serde_json::from_slice(&bytes).map_err(ClientError::from)?,
-        bytes.len() + 1,
-    ))
+    Ok(bytes)
 }
 
 #[derive(Clone)]

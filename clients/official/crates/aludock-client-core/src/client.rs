@@ -208,7 +208,12 @@ impl DockClient {
                 )
                 .await
             } else {
-                read_json_line(&mut connection.stream, maximum_line_bytes(&hello)).await
+                read_reply_line(
+                    &mut connection.stream,
+                    maximum_line_bytes(&hello),
+                    request_type,
+                )
+                .await
             }
         })
         .await
@@ -345,7 +350,7 @@ impl DockClient {
         let maximum_bytes = maximum_line_bytes(&hello);
         let response: ResponseEnvelope = match timeout_at(
             request_deadline,
-            read_json_line(&mut connection.stream, maximum_bytes),
+            read_reply_line(&mut connection.stream, maximum_bytes, request_type),
         )
         .await
         .map_err(|_| ClientError::Protocol("control response timed out".into()))
@@ -370,7 +375,7 @@ impl DockClient {
         Ok((
             result,
             ProtocolEventStream {
-                connection: Some(connection),
+                connection: Some((connection, request_type)),
                 records: None,
                 request_id,
                 host_epoch: hello.host.host_epoch,
@@ -596,8 +601,30 @@ fn protocol(message: impl Into<String>) -> ClientError {
     ClientError::Protocol(message.into())
 }
 
+/// Only conversation payloads may contain text from an older, uncorrected tool.
+/// Negotiation, control messages and file frames keep their strict decoder.
+async fn read_reply_line<T: DeserializeOwned, R: AsyncBufRead + Unpin>(
+    stream: &mut R,
+    maximum: usize,
+    request_type: &str,
+) -> Result<T> {
+    if matches!(
+        request_type,
+        "instance.read"
+            | "instance.follow"
+            | "session.history"
+            | "conversation.history"
+            | "conversation.content"
+    ) {
+        let mut bytes = crate::tls::read_line_bytes(stream, maximum, |_, _| {}).await?;
+        Ok(crate::conversation::decode_conversation(&mut bytes)?)
+    } else {
+        read_json_line(stream, maximum).await
+    }
+}
+
 pub(crate) struct ProtocolEventStream {
-    connection: Option<ConnectedTransport>,
+    connection: Option<(ConnectedTransport, &'static str)>,
     records: Option<crate::instance_records::InstanceRecords>,
     request_id: String,
     host_epoch: String,
@@ -618,11 +645,8 @@ impl ProtocolEventStream {
             if let Some(records) = self.records.as_mut() {
                 Ok(serde_json::from_value(records.next(true).await?)?)
             } else {
-                read_json_line(
-                    &mut self.connection.as_mut().unwrap().stream,
-                    self.maximum_bytes,
-                )
-                .await
+                let (connection, request_type) = self.connection.as_mut().unwrap();
+                read_reply_line(&mut connection.stream, self.maximum_bytes, request_type).await
             }
         }
         .await
