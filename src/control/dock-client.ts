@@ -37,6 +37,10 @@ import { normalizeLocalEndpoint } from "./local-endpoint.js";
 import {
   ATTACHMENTS_CAPABILITY,
   MACHINES_CAPABILITY,
+  SERVICES_CAPABILITY,
+  parseServiceOpenResult,
+  parseServicesResult,
+  type ServicesResult,
   WORKER_CONFIG_CAPABILITY,
   requestOptionCapabilities,
   CONTROL_PROTOCOL_VERSION,
@@ -253,6 +257,43 @@ export class DockClient {
 
   async hostInfo():Promise<HostInfoResult>{return this.request("host.info",{},"host.info",parseHostInfoResult);}
   async machines():Promise<MachinesResult>{return this.request("machine.list",{},MACHINES_CAPABILITY,parseMachinesResult);}
+  services(): Promise<ServicesResult> { return this.request("service.list", {}, SERVICES_CAPABILITY, parseServicesResult); }
+
+  /** A dedicated duplex connection. After the opening response all bytes belong to the service. */
+  async openService(name: string): Promise<Socket> {
+    const hello = this.hello(this.createRequestId(), requiredCapabilities(SERVICES_CAPABILITY));
+    const request: ControlRequest = { kind: "request", version: 2, requestId: this.createRequestId(), type: "service.open", params: { name } };
+    const socket = this.openSocket();
+    const timeout = setTimeout(() => socket.destroy(new ControlClientError("timeout", "Opening the service timed out; try again")), this.timeoutMs);
+    const decoder = new JsonLineDecoder();
+    const exchange = async (outgoing: ClientHello | ControlRequest): Promise<unknown> => {
+      socket.write(encodeJsonLine(outgoing));
+      for await (const bytes of socket.iterator({ destroyOnReturn: false })) {
+        const frame = decoder.takeLine(bytes);
+        if (!frame) continue;
+        // A service can send its greeting in the same packet as the Host's reply.
+        if (frame.rest.length) socket.unshift(frame.rest);
+        return JSON.parse(frame.line);
+      }
+      throw new ControlClientError("connection_closed", "Host disconnected before opening the service; try again");
+    };
+    try {
+      const ack = parseHelloReply(await exchange(hello), hello.requestId);
+      for (const capability of hello.requiredCapabilities) {
+        if (!ack.capabilities.includes(capability)) throw new ProtocolValidationError("protocol_incompatible", `Host lacks ${capability}`);
+      }
+      const response = parseControlResponse(await exchange(request), request.requestId, ack.host.hostEpoch);
+      if (!response.ok) throw new ControlClientError(response.error.code, response.error.message, undefined, response.error.details);
+      parseServiceOpenResult(response.result, name);
+      return socket;
+    } catch (error) {
+      socket.destroy();
+      if (error instanceof Error && "errno" in error) throw transportError(error);
+      throw normalizeClientError(error);
+    } finally {
+      clearTimeout(timeout);
+    }
+  }
   async removeMachine(hostId:string,operationId=this.createRequestId()):Promise<MachineRemovalResult>{return this.request("machine.remove",{operationId,hostId},MACHINES_CAPABILITY,parseMachineRemovalResult);}
   async ping():Promise<PingResult>{let negotiated:string[]=[];const info=await this.request("host.info",{},"host.info",parseHostInfoResult,(ack)=>{negotiated=[...ack.capabilities];});return {pid:info.host.pid,protocolVersion:2,hostEpoch:info.host.hostEpoch,capabilities:negotiated};}
 

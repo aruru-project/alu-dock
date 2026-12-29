@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { createHash, randomBytes, X509Certificate } from "node:crypto";
-import { chmod, lstat, mkdtemp, readFile, rm } from "node:fs/promises";
+import { once } from "node:events";
+import { chmod, lstat, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { createConnection as createNetConnection, createServer as createNetServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -170,14 +171,22 @@ test("local pairing window admits an exact certificate to the existing Protocol 
   const clientIdentityState = new RemoteAccessState(join(directory, "client-identity"));
   const clientIdentity = await clientIdentityState.ensureHostIdentity();
   const clientCertificate = new X509Certificate(clientIdentity.certificatePem);
-  const port = await reservePort();
   const configuredAttachmentDirectory = join(directory, "Hub configured attachments");
   const attachmentService = new AttachmentService(new AttachmentStorageState(join(stateHome, "alu-dock"), join(directory, "attachments")));
   let blocker: ReturnType<typeof createNetServer> | undefined;
   const registry = new DockRegistry(async ({ id, creationOperationId, hostEpoch, cwd }) => (
     new ManagedInstance({ id, creationOperationId, hostEpoch, cwd, session: new DelayedAgentWorkerConnection(`pi-${id}`) })
   ), undefined, { attachmentHostPort: attachmentService });
-  const host = new DockHost({ socketPath, registry, remoteAccessState: state, attachmentService });
+  const voice = createNetServer();
+  voice.listen(0, "127.0.0.1");
+  await once(voice, "listening");
+  context.after(() => { voice.close(); });
+  const address = voice.address();
+  assert.ok(address && typeof address !== "string");
+  const servicesFile = join(directory, "services.json");
+  await writeFile(servicesFile, JSON.stringify({ voice: address.port }));
+  const port = await reservePort();
+  const host = new DockHost({ socketPath, registry, remoteAccessState: state, attachmentService, servicesFile });
   context.after(async () => {
     state.releaseTrustBarrier();
     const activeBlocker = blocker;
@@ -388,6 +397,19 @@ test("local pairing window admits an exact certificate to the existing Protocol 
   held.write(encodeJsonLine(hello("held-hello")));
   assert.equal(record(await heldReader.next()).kind, "hello_ack");
   const heldClosed = new Promise<void>((resolveClosed) => held.once("close", () => resolveClosed()));
+
+  // Removing a device must also close both ends of a service it already opened.
+  const tunnel = await openTls("127.0.0.1", port, clientIdentity, hostCertificateRaw);
+  const tunnelReader = new LineReader(tunnel);
+  tunnel.write(encodeJsonLine({ ...record(hello("voice-hello")), requiredCapabilities: ["core.v2", "services.v1"] }));
+  assert.equal(record(await tunnelReader.next()).kind, "hello_ack");
+  const incoming = once(voice, "connection");
+  tunnel.write(encodeJsonLine({ kind: "request", version: 2, requestId: "voice", type: "service.open", params: { name: "voice" } }));
+  assert.equal(record(await tunnelReader.next()).ok, true);
+  const [peer] = await incoming;
+  peer.on("error", () => {});
+  peer.resume();
+  assert.ok(!peer.destroyed && !tunnel.destroyed);
   const revokePty = await runHubPty(socketPath, "hub-revoke", directory);
   assertPty(revokePty);
   assert.match(revokePty.output, /Remove Living room tablet\?/u);
@@ -398,6 +420,7 @@ test("local pairing window admits an exact certificate to the existing Protocol 
     new Promise<never>((_, reject) => setTimeout(() => reject(new Error("revoked TLS connection remained open")), 2_000)),
   ]);
 
+  await waitFor(async () => tunnel.destroyed && peer.destroyed);
   const revoked = await pairingRequest("127.0.0.1", port, clientIdentity, hello("revoked-hello"), hostCertificateRaw);
   assert.equal(revoked.response.type, "pairing.error.v1");
   assert.equal(revoked.response.code, "pairing_closed");

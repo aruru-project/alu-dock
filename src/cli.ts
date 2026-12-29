@@ -464,6 +464,7 @@ async function serve(socketPath: string, socketExplicit: boolean, args: string[]
     }
     host = new DockHost({
       socketPath,
+      servicesFile: join(homedir(), ".aludock", "services.json"),
       ...(catalogPath ? { statePath: catalogPath, initialize: () => registry.initializeCatalog(), remoteAccessState: new RemoteAccessState(remoteAccessStateRoot(catalogPath)) } : {}),
       registry,
       sessionInventory,

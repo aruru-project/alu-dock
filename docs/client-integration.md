@@ -26,6 +26,7 @@ Protocol V2 使用 UTF-8 JSONL；transport 是私有本地 IPC（POSIX Unix sock
 5. `deliverable.download` 使用自己的 ready/chunk/complete-or-error 下载 records，不复用 `response_transfer`。
 6. `workspace.file.read` 使用独立的 ready/chunk/complete-or-error records，表示打开并顺序读取，而不是下载管理 API。
 7. `instance.follow` 和 `interaction.control` 在初始 response 后继续接收 event。
+8. [`service.open`](#连接扩展服务) 在成功 response 后把这条独立连接交给扩展服务，后面不再是 Dock 记录。
 
 读取、实时跟随、attachment upload 和 Extension UI 操作使用独立连接。不要在一条连接上发送多个业务 request，也不要把这些用途重新合成一条长连接。Upload body 是 `attachment.upload` 的专用 framing，不是可复用的通用 streaming RPC。
 
@@ -102,6 +103,72 @@ paired client ── mutual TLS port ─────────┘
 `events.follow.v2` 依赖 `instance.read.v1`。回答 Extension UI 还需要 Host 提供 `extension_ui.v1`；推荐方式另需 `extension_ui.shared-interactions.v1`（见下文 Extension UI），旧方式另需 `extension_ui.control.v1`。
 
 hello 的 `requiredCapabilities` 用于在连接时确认所需能力：Host 缺少任何一项就拒绝连接并列出缺失项，客户端可立即提示 Host 版本要求。Host 对所有客户端返回同一份完整 canonical response，字段内容由实际事实决定。图片、附件、`presentation`、`displayName`、`gitBranch`、`toolsExpanded`、`activeInteraction` 等可选字段是否出现只取决于事实本身（例如没有 git repo 就没有 `gitBranch`），与客户端声明无关；不渲染某个字段的客户端直接忽略它。`attachments.v1` 只用于发起 attachment upload 或提交 attachment IDs。本地 IPC 与 mTLS 上的 wire 完全相同。
+
+## 连接扩展服务
+
+比如手机应用既要搜索助手的记忆，也要把麦克风音频发给独立的语音服务。两者都连同一个 Main：记忆查询照常用 Dock 请求；音频另开一条连接，按[配置的服务名](local-install.md#注册扩展服务)接入。**复用的是 Host 地址和配对身份，不是同一条 TCP 连接。** 不需要创建 Work。
+
+### 先在本机跑通 WebSocket
+
+在本仓库根目录，使用 Node.js ≥ 24.22.1，首次运行先执行 `npm ci`：
+
+```bash
+npm run build
+node docs/examples/named-service.mjs
+```
+
+[完整示例](examples/named-service.mjs)启动一个临时 Main 和一个本机 WebSocket 回声服务，使用临时的 `services.json`，不改动已有 Dock。看到 `voice-demo` 和 `原样收到 1280 字节音频`，就跑通了服务发现、连接、WebSocket 握手和一帧静音的往返。无需麦克风或模型。
+
+接入自己的服务时，只需让它在登记的端口上按自己的协议受理连接。例如 `127.0.0.1:29210` 上已有 `/ws`，就把 `voice-demo` 指向 `29210`。服务端只处理自己的 WebSocket 握手，无需引入 Dock 库。下面是本机客户端连已有 Main 的关键几行，使用本仓库编译出的 `DockClient` 和 `ws` 8.x：
+
+```js
+import { DockClient, defaultSocketPath } from "./dist/src/index.js";
+import { WebSocket } from "ws";
+
+const dock = new DockClient({ socketPath: defaultSocketPath() });
+const tunnel = await dock.openService("voice-demo");
+const ws = new WebSocket("ws://localhost/ws", { createConnection: () => tunnel });
+```
+
+`createConnection` 把已打开的字节流交给 WebSocket 库，URL 用于构造握手，并不会再拨一次 `localhost`。等 `open` 后按应用协议收发，结束时调用 `ws.close()`。需要展示名称时可另调 `await dock.services()`；已知名称可直接打开，列表不代表在线状态。
+
+跨平台应用请用 WebSocket 帧、长度字段或应用自己的结束消息划分数据。比如上传录音后还要等转写结果，就发一条“录音结束”消息，保留连接等回复。Windows 本机命名管道不支持像 TCP 那样只关闭发送方向。
+
+### 手机或其他语言的客户端
+
+上面的 TypeScript `DockClient` 走本机 IPC。远程应用使用自己的[已配对 TLS 连接](#首次配对)：每次连接都出示客户端证书，在发送数据前核对已保存的 Host 证书完整 DER。不要直接把 Host 端口当成 WebSocket 地址。
+
+1. 在独立连接上发送下面的 hello。每条 JSON 后跟一个 LF（`0x0a`）。检查 `hello_ack` 的 `requestId`、版本和所需能力，记下 `host.hostEpoch`。要打开通道，必须在这次 hello 中要求 `services.v1`，且不要协商 `transport.multiplex.v1`。
+
+```json
+{"kind":"hello","requestId":"h1","versions":[2],"client":{"name":"voice-app","version":"1","clientId":"phone"},"requiredCapabilities":["core.v2","services.v1"]}
+```
+
+2. 收到 `hello_ack` 后只选一个请求。`service.list` 只查名称，返回的 `result` 如 `{"services":["voice-demo"]}`。查完再打开时，换一条连接重新 hello。已知名称就直接发第二个请求 `service.open`：
+
+```json
+{"kind":"request","version":2,"requestId":"list1","type":"service.list","params":{}}
+```
+
+```json
+{"kind":"request","version":2,"requestId":"open1","type":"service.open","params":{"name":"voice-demo"}}
+```
+
+3. `service.open` 只有在 Main 连上本机端口后才会成功。校验 `kind`、`version`、`requestId`、`hostEpoch`、`ok` 和返回的服务名。下面的 `example-epoch` 代表这条连接 hello 中的实际值：
+
+```json
+{"kind":"response","version":2,"requestId":"open1","hostEpoch":"example-epoch","ok":true,"result":{"name":"voice-demo"}}
+```
+
+4. **成功响应末尾的 LF 是分界线。** 之后在原 TLS 流上直接收发应用字节。一次读取可能只收到半行，也可能同时收到响应和服务首包；只把截至 LF 的部分按 UTF-8 解码，余下字节原样交给应用。WebSocket 客户端在该流上发起 `/ws` 升级，使用能接管现有双向流的库；不再加 Dock 外层、换行或 Base64。
+
+| 遇到的情况 | 客户端怎么处理 |
+| --- | --- |
+| hello 报 `capability_missing`，缺少 `services.v1` | 提示此 Main 尚不支持扩展服务。其他 Dock 请求照常使用，不把它列为全局必需能力。 |
+| `invalid_request` | 检查名称、hello 能力和独立连接。`service.open` 的参数只允许 `name`，不能传主机或端口。 |
+| `service_not_found` | 检查大小写和 Main 启动时读到的配置。 |
+| `service_unavailable` | 名称存在但本机端口连不上。服务恢复后可重新打开。 |
+| 成功后断开 | 不会再收到 Dock 错误帧。按应用协议处理未完成的数据，重新连接时从 hello 开始。移除设备授权也会断开它已打开的远程通道。 |
 
 ## 需要分清的身份
 

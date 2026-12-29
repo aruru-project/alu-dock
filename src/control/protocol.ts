@@ -261,6 +261,8 @@ export const HOST_SYSTEM_DEFAULT_CAPABILITY = "system.host-default.v1" as const;
 export const RESOURCE_CONTENT_CAPABILITY = "resource.content.v1" as const;
 export const COMPACTION_PROMPTS_CAPABILITY = "session.compaction-prompts.v1" as const;
 export const MACHINES_CAPABILITY = "machines.v1" as const;
+/** Open a named Main-local service on a dedicated connection. After success the wire is raw bytes. */
+export const SERVICES_CAPABILITY = "services.v1" as const;
 export const COLLABORATION_CAPABILITY = "instance.collaboration.v1" as const;
 export const CREATE_DIRECTORY_CAPABILITY = "instance.create.directory.v1" as const;
 export const WORKER_CONFIG_CAPABILITY = "instance.worker-config.v1" as const;
@@ -305,6 +307,7 @@ export const IMPLEMENTED_CAPABILITIES = [
   SYSTEM_SET_CAPABILITY,
   HOST_SYSTEM_DEFAULT_CAPABILITY,
   MACHINES_CAPABILITY,
+  SERVICES_CAPABILITY,
   COMMAND_DISCOVERY_CAPABILITY,
   ATTACHMENTS_CAPABILITY,
   INSTANCE_DELIVERABLES_CAPABILITY,
@@ -408,6 +411,8 @@ type Request<T extends string, P> = { kind: "request"; version: 2; requestId: st
 type SessionCommandTarget = { operationId: string; instanceId: string; expectedRuntimeGeneration?: number };
 export type ControlRequest =
   | Request<"host.info", Record<string, never>>
+  | Request<"service.list", Record<string, never>>
+  | Request<"service.open", { name: string }>
   | Request<"machine.list", Record<string, never>>
   | Request<"machine.remove", { operationId: string; hostId: string }>
   | Request<"attachment.upload", { operationId: string; instanceId?: string; name: string; sizeBytes: number; mediaType?: string; sha256: string }>
@@ -502,7 +507,7 @@ export type ControlRequest =
 
 export type ControlRequestTarget = "dock" | "directory" | "instance";
 export type ControlRequestEffect = "query" | "command";
-export type ControlRequestTransport = "unary" | "follow" | "request_stream" | "response_stream" | "response_transfer";
+export type ControlRequestTransport = "unary" | "follow" | "request_stream" | "response_stream" | "response_transfer" | "tunnel";
 export interface ControlRequestClassification {
   target: ControlRequestTarget;
   effect: ControlRequestEffect;
@@ -516,6 +521,8 @@ type ControlRequestDescriptor = Omit<ControlRequestClassification, "target"> & {
 
 const CONTROL_REQUEST_DESCRIPTORS = {
   "host.info": { target: "dock", effect: "query", transport: "unary" },
+  "service.list": { target: "dock", effect: "query", transport: "unary" },
+  "service.open": { target: "dock", effect: "query", transport: "tunnel" },
   "machine.list": { target: "dock", effect: "query", transport: "unary" },
   "machine.remove": { target: "dock", effect: "command", transport: "unary" },
   "attachment.upload": { target: "optional_instance", effect: "command", transport: "request_stream" },
@@ -789,6 +796,7 @@ export interface HostInfoResult {
   diagnostics: Array<{ severity: "info" | "warning" | "error"; message: string; source?: string }>;
 }
 export interface PingResult { pid: number; protocolVersion: 2; hostEpoch: string; capabilities: string[] }
+export interface ServicesResult { services: string[] }
 export interface MachineRemovalResult { hostId: string; removed: boolean }
 export interface CreateResult { instance: InstanceSnapshot }
 export interface EnsureResult { created: boolean; instance: InstanceSnapshot }
@@ -999,6 +1007,7 @@ function conversationView(params: Record<string, unknown>): { view?: "references
 
 export function capabilityForRequest(type: ControlRequest["type"]): Capability {
   if (type === "host.info") return "host.info";
+  if (type === "service.list" || type === "service.open") return SERVICES_CAPABILITY;
   if (type === "machine.list" || type === "machine.remove") return MACHINES_CAPABILITY;
   if (type === "attachment.upload") return ATTACHMENTS_CAPABILITY;
   if (type === "deliverable.list" || type === "deliverable.download") return INSTANCE_DELIVERABLES_CAPABILITY;
@@ -1212,7 +1221,11 @@ export function parseControlRequest(input: unknown): ControlRequest {
     };
   };
   switch (type) {
-    case "host.info": exact(params, [], "invalid_request"); return { ...base, type, params: {} };
+    case "host.info": case "service.list": exact(params, [], "invalid_request"); return { ...base, type, params: {} };
+    case "service.open": {
+      exact(params, ["name"], "invalid_request");
+      return { ...base, type, params: { name: parseServiceName(params.name, "invalid_request") } };
+    }
     case "machine.list": exact(params, [], "invalid_request"); return { ...base, type, params: {} };
     case "machine.remove": {
       exact(params, ["operationId", "hostId"], "invalid_request");
@@ -1910,6 +1923,21 @@ export function parseHostInfoResult(input: unknown): HostInfoResult {
   if (schemaVersion !== CATALOG_SCHEMA_VERSION) throw validation("invalid_response", "Host info catalog schema is incompatible");
   return { state: enumeration(value.state, "state", ["ready", "mutation_faulted", "draining"]), host: parseHost(value.host, "host"), catalog: { schemaVersion, revision: unsigned(catalog.revision, "catalog.revision"), lastReconciledAt: timestamp(catalog.lastReconciledAt, "catalog.lastReconciledAt") }, paths: { socket: string(paths.socket, "paths.socket", MAX_CONTROL_CWD_CHARS), state: string(paths.state, "paths.state", MAX_CONTROL_CWD_CHARS) }, diagnostics };
 }
+export function parseServiceName(input: unknown, code = "invalid_response"): string {
+  const name = id(input, "service name", code);
+  if (!name.trim()) throw validation(code, "Service name must not be blank");
+  return name;
+}
+
+export function parseServicesResult(input: unknown): ServicesResult {
+  const value = object(input, "service list");
+  return { services: array(value.services, "services", MAX_COLLECTION).map(item => parseServiceName(item)) };
+}
+
+export function parseServiceOpenResult(input: unknown, name: string): void {
+  if (object(input, "service connection").name !== name) throw validation("invalid_response", "Host opened a different service");
+}
+
 export function parseMachinesResult(input: unknown): MachinesResult {
   const value = object(input, "machines result");
   exact(value, ["machines"]);

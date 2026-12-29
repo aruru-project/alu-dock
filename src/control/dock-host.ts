@@ -9,6 +9,7 @@ import { FileReceiver } from "./file-transfer.js";
 import { sendHostFile } from "./host-file-transfer.js";
 import { FILE_TRANSFER_CAPABILITY, MULTIPLEX_CAPABILITY, isByteStreamRequest } from "./protocol.js";
 import { ClientLink, MAX_LINK_LINE_BYTES, VirtualProtocolSocket } from "./stream-link.js";
+import { readNamedServices, relayNamedService } from "./named-services.js";
 import { createDockSystem, readDockSystem, systemToolOperation } from "./system-tools.js";
 import { SystemService } from "./system-service.js";
 import { HOST_SYSTEM_DEFAULT_CAPABILITY, SYSTEM_SET_CAPABILITY, SYSTEM_TEMPLATES_CAPABILITY } from "./protocol.js";
@@ -25,7 +26,7 @@ import {
   createConnection,
   createServer,
   type Server,
-  type Socket,
+  Socket,
 } from "node:net";
 import { dirname } from "node:path";
 
@@ -98,6 +99,7 @@ import {
 import {
   ATTACHMENTS_CAPABILITY,
   MACHINES_CAPABILITY,
+  SERVICES_CAPABILITY,
   WORKER_CONFIG_CAPABILITY,
   capabilityForRequest,
   requestOptionCapabilities,
@@ -161,6 +163,7 @@ export interface DockHostOptions {
   sessionInventory?: SessionInventory;
   workspaceBrowser?: WorkspaceBrowser;
   remoteAccessState?: RemoteAccessState;
+  servicesFile?: string;
   attachmentService?: AttachmentService;
   remoteInstances?: RemoteInstanceDirectory;
   /** This machine's hidden-model list; without it model lists are returned unchanged. */
@@ -201,6 +204,8 @@ export class DockHost {
   private readonly sessionInventory: SessionInventory;
   private readonly workspaceBrowser: WorkspaceBrowser;
   private readonly remoteAccess: RemoteAccessServer | undefined;
+  private readonly servicesFile?: string;
+  private services: ReadonlyMap<string, number> = new Map();
   private readonly attachmentService: AttachmentService | undefined;
   private readonly modelVisibility: ModelVisibilityPort | undefined;
   private readonly childModels: ChildModelsSource | undefined;
@@ -224,6 +229,7 @@ export class DockHost {
   constructor(options: DockHostOptions) {
     this.systemService = options.registry.systemService;
     this.listenOnLocalEndpoint = options.listen !== false;
+    this.servicesFile = options.servicesFile;
     this.socketPath = this.listenOnLocalEndpoint ? normalizeLocalEndpoint(options.socketPath) : options.socketPath;
     this.statePath = options.statePath ?? `memory:${this.socketPath}`;
     this.registry = options.registry;
@@ -269,6 +275,7 @@ export class DockHost {
     this.assistant = options.assistant;
     if (!this.listenOnLocalEndpoint && options.remoteAccessState) throw new Error("A SubHost cannot enable client Remote Access");
     const capabilities = new Set(implementedCapabilities());
+    if (!this.listenOnLocalEndpoint) capabilities.delete(SERVICES_CAPABILITY);
     if (!this.systemService && !this.instanceManager.hasRemoteDirectory()) {
       capabilities.delete(SYSTEM_TEMPLATES_CAPABILITY); capabilities.delete(HOST_SYSTEM_DEFAULT_CAPABILITY); capabilities.delete(SYSTEM_SET_CAPABILITY);
     }
@@ -359,6 +366,7 @@ export class DockHost {
     let boundIdentity: SocketIdentity | undefined;
     try {
       if (this.listenOnLocalEndpoint) {
+        if (this.servicesFile) this.services = await readNamedServices(this.servicesFile);
         const namedPipe = isWindowsNamedPipeEndpoint(this.socketPath);
         if (!namedPipe) {
           await ensurePrivateSocketDirectory(this.socketPath);
@@ -535,6 +543,7 @@ export class DockHost {
     this.connections.add(socket);
     const decoder = new JsonLineDecoder();
     let helloSeen = false;
+    let servicesNegotiated = false;
     let fileMode = false;
     let recordsNegotiated = false;
     let routedRecordsStarted = false;
@@ -628,7 +637,7 @@ export class DockHost {
       else this.sendHelloError(socket, requestId, "invalid_hello", mapped.message);
     };
 
-    const consumeLine = async (line: string): Promise<void> => {
+    const consumeLine = async (line: string, rest?: Buffer): Promise<void> => {
       if (terminal) return;
       if (line.length === 0) { if (fileChannel) throw new ProtocolValidationError("invalid_request", "Empty file record"); return; }
       let raw: unknown;
@@ -669,6 +678,7 @@ export class DockHost {
           this.sendHelloError(socket, hello.requestId, "invalid_hello", "A link cannot be opened on a stream");
           return;
         }
+        servicesNegotiated = hello.requiredCapabilities.includes(SERVICES_CAPABILITY);
         fileMode = hello.requiredCapabilities.includes(FILE_TRANSFER_CAPABILITY);
         recordsNegotiated = hello.requiredCapabilities.includes(INSTANCE_RECORDS_CAPABILITY);
         const outcome = writeEnvelope(socket, createHelloAck(hello.requestId, defaultHostIdentity(this.hostEpoch, this.startedAt), [...this.capabilities]));
@@ -743,6 +753,26 @@ export class DockHost {
         throw new ProtocolValidationError("capability_missing", `Capability ${WORKER_CONFIG_CAPABILITY} is unavailable`);
       }
 
+      if (request.type === "service.open") {
+        // A multiplexed stream carries JSONL records, not the application's arbitrary binary data.
+        if (!servicesNegotiated || socket instanceof VirtualProtocolSocket) {
+          throw new ProtocolValidationError("invalid_request", "Open a dedicated connection with services.v1 and try again");
+        }
+        const { name } = request.params;
+        const port = this.services.get(name);
+        if (port === undefined) throw new ProtocolValidationError("service_not_found", "这个扩展服务未配置，请检查服务名称或 Main 的服务配置。");
+        terminal = true;
+        socket.off("data", onData);
+        socket.off("end", onEnd);
+        if (rest?.length) socket.unshift(rest);
+        const service = relayNamedService(socket, port, successResponse(request.requestId, this.hostEpoch, { name }), () => {
+          this.sendErrorAndEnd(socket, "service_unavailable", "暂时连不上扩展服务，请确认服务已启动后重试。", request.requestId, undefined, true);
+        });
+        // A slow loopback writer can outlive a normally closed client. Host shutdown owns both ends.
+        this.connections.add(service);
+        service.once("close", () => this.connections.delete(service));
+        return;
+      }
       if (request.type === "conversation.content.stream" && !fileMode) throw new ProtocolValidationError("invalid_request", "Conversation streaming requires negotiated byte framing");
 
       const emitRouted = async (record: unknown): Promise<void> => {
@@ -847,10 +877,19 @@ export class DockHost {
       if (!negotiatedDownload && !recordChannel) await task;
     };
 
-    socket.on("data", (chunk: Buffer) => {
-      receivedWireBytes += chunk.byteLength;
+    const onData = (chunk: Buffer): void => {
       socket.pause();
       processing = processing.then(async () => {
+        // Stop exactly at the request LF, even when the first service bytes arrived in the same read.
+        while (!requestSeen && !link) {
+          const frame = decoder.takeLine(chunk);
+          receivedWireBytes += chunk.byteLength - (frame?.rest.byteLength ?? 0);
+          if (!frame) return;
+          chunk = frame.rest;
+          await consumeLine(frame.line, chunk);
+          if (terminal || !chunk.length) return;
+        }
+        receivedWireBytes += chunk.byteLength;
         const lines=decoder.push(chunk);
         link?.observeInput(decoder.partialRecord,decoder.recordSequence);
         fileChannel?.observeWire(chunk.byteLength,decoder.partialRecord);
@@ -865,13 +904,15 @@ export class DockHost {
           if (terminal) break;
         }
       }).catch((error) => fail(error)).finally(() => { if (!terminal && !socket.destroyed) socket.resume(); });
-    });
-    socket.on("end", () => {
+    };
+    const onEnd = (): void => {
       processing = processing.then(async () => {
         decoder.finish();
         if (upload) throw new ProtocolValidationError("incomplete_record", "Attachment upload ended before completion");
       }).catch((error) => fail(error));
-    });
+    };
+    socket.on("data", onData);
+    socket.on("end", onEnd);
   }
 
   private async dispatch(
@@ -885,6 +926,8 @@ export class DockHost {
       return;
     }
     switch (request.type) {
+      case "service.list":
+        this.sendSuccessAndEnd(socket, request.requestId, { services: [...this.services.keys()].sort() }); return;
       case "machine.list": {
         this.sendSuccessAndEnd(socket, request.requestId, { machines: await this.instanceManager.machines() }); return;
       }
@@ -1628,7 +1671,15 @@ export class DockHost {
     const outcome = endEnvelope(socket, successResponse(requestId, this.hostEpoch, bound ? bound(projected) : projected));
     if (outcome === "too_large") this.sendErrorAndEnd(socket, "response_too_large", "Control response exceeds the JSONL record limit", requestId);
   }
-  private sendErrorAndEnd(socket:Socket,code:string,message:string,requestId:string,details?:JsonObject,retryable=false):void { if(socket.destroyed||socket.writableEnded)return;const response:ControlResponse={kind:"response",version:2,requestId,hostEpoch:this.hostEpoch,ok:false,error:{code,message:truncateMessage(message),retryable,...(details===undefined?{}:{details})}};if(endEnvelope(socket,response)==="too_large")socket.destroy(); }
+  private sendErrorAndEnd(socket: Socket, code: string, message: string, requestId: string, details?: JsonObject, retryable = false): void {
+    if (socket.destroyed || socket.writableEnded) return;
+    const response: ControlResponse = { kind: "response", version: 2, requestId, hostEpoch: this.hostEpoch, ok: false,
+      error: { code, message: truncateMessage(message), retryable, ...(details === undefined ? {} : { details }) } };
+    if (endEnvelope(socket, response) === "too_large") socket.destroy();
+    // A paused request can have unread bytes after it (e.g. an early service upload).
+    // Once rejected, flush the error and close instead of waiting for an EOF we won't read.
+    else if (socket instanceof Socket && socket.isPaused()) socket.destroySoon();
+  }
   private sendHelloError(socket:Socket,requestId:string,code:HelloError["error"]["code"],message:string,details:{hostVersions?:number[];missing?:string[];retryAfterMs?:number}={}):void { if(socket.destroyed||socket.writableEnded)return;const envelope:HelloError={kind:"hello_error",requestId,error:{code,message:truncateMessage(message),...details}};try{socket.end(encodeJsonLine(envelope));}catch{socket.destroy();} }
 }
 

@@ -26,6 +26,7 @@ Host 自己处理：
 
 - instance create、ensure、list、get、stop、reopen、forget；
 - 创建前的只读 workspace 目录浏览；
+- Main 上[扩展服务](../client-integration.md#连接扩展服务)的名称查询和按需连接；
 - catalog、project trust 与 persisted-session inventory；
 - Worker lifecycle、runtime kind 与 generation；
 - 真人输入 Queue、operation、Extension UI 操作权与 read/follow reconnect；
@@ -80,9 +81,15 @@ Transport admission 完成以后，两条路径的 Protocol V2 行为一致：
 4. `instance.read` 读取当前权威视图，`instance.follow` 在初始 response 后持续接收 event；
 5. Extension UI 的问题随 read/follow 送达（`extension_ui.shared-interactions.v1`）；旧客户端的独立操作连接继续可用，并与读取、实时跟随分别恢复。
 
+### 扩展服务（`services.v1`）
+
+Main 在绑定本地入口前读取一次[服务名到本机端口的映射](../local-install.md#注册扩展服务)。`service.list` 只读这份表；`service.open` 用独立连接，在 hello 中明确要求 `services.v1`，通过已有的本地 IPC 或设备证书验证后按名称路由。两者都不经过 Worker 或 SubHost，不依赖 Work，也不由 Dock 管理服务进程。
+
+`service.open` 连通本机服务后，成功 response 的 LF 是最后一个 Dock 字节。Host 按请求的 LF、客户端按成功响应的 LF 切换到双向字节流，保留同一次读取里紧随其后的业务数据，不再解析 JSONL 或注入错误记录。底层连接支持半关闭时，一端发完仍能接收另一端的回执；Windows 本机命名管道没有这种单向结束信号。Host 追踪两端连接，关闭 Main 或撤销相应设备授权时断开。接口和示例见[客户端接入](../client-integration.md#连接扩展服务)。
+
 ### 一条连接多条流（`transport.multiplex.v1`）
 
-上面每一步都以「一条连接 = 一次 hello + 一个 request」计。远程使用时每个操作都要重新 TCP + TLS + hello，切 Work 或读图片就是一串握手；`transport.multiplex.v1` 让客户端把所有请求放在一条已经验证过的连接上：
+上面每一步都以「一条连接 = 一次 hello + 一个 request」计。远程使用时每个操作都要重新 TCP + TLS + hello，切 Work 或读图片就是一串握手；`transport.multiplex.v1` 让客户端把多个请求放在一条已经验证过的连接上。流只承载 JSONL 记录，能查询 `service.list`，不能用来打开 `service.open`：
 
 - 客户端在 hello 的 `requiredCapabilities` 里要求它。hello 成功后这条连接成为**链路**，之后的记录只能是链路记录：`{kind:"stream_open",streamId}`、`{kind:"stream_data",streamId,data}`、`{kind:"stream_close",streamId}`、`{kind:"stream_reset",streamId,reason}`、`{kind:"ping"}`、`{kind:"pong"}`。`data` 是一条完整的 Protocol V2 JSONL 记录（不含换行），链路记录因此最长可达普通记录上限的两倍。链路 hello 里的其他能力不起作用；每条流自己协商。
 - 每条流就是上面 1–5 的一条普通连接：客户端 `stream_open` 后在流上发 hello（可与 request 同发，不必等回包）、一个 request，Host 在流上回 hello 回包、response 或 follow event、文件帧。Host 把每条流交给和裸连接相同的处理入口，所以 Main→SubHost 转发、文件窗口、instance records 的行为与裸连接一致。任一方 `stream_close` 等同于这条流的连接关闭；`stream_reset` 只结束这条流并说明原因，链路和其他流继续。
@@ -443,6 +450,7 @@ Capability 表示当前 Host、Agent Worker 或客户端是否实现某项能力
 - `src/control/protocol.ts`：Protocol V2 shape、hello、capabilities 与 wire parser。
 - `src/control/dock-client.ts`：TypeScript 客户端 transport。
 - `src/control/dock-host.ts`：Host socket、request routing 与 event follow。
+- `src/control/named-services.ts`：读取 Main 的扩展服务配置，把独立连接转给指定的本机服务。
 - `src/control/instance-manager.ts`：唯一 instance identity/location 应用入口与 local/global profile。
 - `src/control/dock-registry.ts`：本机原生 instance 与 catalog lifecycle。
 - `src/control/native-collaboration.ts`、`main-machine-dock-tools.ts`：角色限制、创建与首派、全局目录上的工具请求。
