@@ -9,6 +9,7 @@ import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { constants as fsConstants } from "node:fs";
 import { mkdir, open } from "node:fs/promises";
 import { join } from "node:path";
+import { toUSVString } from "node:util";
 
 import type { AgentSessionEvent, SessionEntry } from "@earendil-works/pi-coding-agent";
 
@@ -90,6 +91,23 @@ interface ConversationReadState {
   reading?: { item: ConversationReadEntry; blocks: ConversationSourceBlock[] };
 }
 
+/** A tool can already have cut a UTF-16 pair in half before Pi saved it. JSON.stringify
+ * escapes that half, but it still isn't a Unicode scalar a client can read. Only walk
+ * projected conversation data, copying changed paths, never the agent's own objects. */
+function forDisplay<T>(value: T): T {
+  if (typeof value === "string") return toUSVString(value) as T;
+  if (value === null || typeof value !== "object") return value;
+  let result: T = value;
+  for (const key in value) {
+    if (!Object.hasOwn(value, key)) continue;
+    const child = forDisplay(value[key]);
+    if (child === value[key]) continue;
+    if (result === value) result = Array.isArray(value) ? value.slice() as T : { ...value };
+    result[key] = child;
+  }
+  return result;
+}
+
 /**
  * Reads the current branch of Pi-format sessions the way the Host is given it. What was read of
  * a session is kept with that session object: entries appended to the same branch keep its
@@ -112,7 +130,7 @@ export class PiSessionConversation {
     switch (request.type) {
       case "session.history": return this.entries(session());
       case "conversation.history": return this.history(session(), request.params.limit, request.params.cursor, request.params.view);
-      case "conversation.content": return this.content(session, request.params.contentRef, request.params.cursor, request.params.view);
+      case "conversation.content": return forDisplay(this.content(session, request.params.contentRef, request.params.cursor, request.params.view));
       case "conversation.image": return this.image(session, request.params.contentRef);
     }
   }
@@ -293,7 +311,7 @@ export class PiSessionConversation {
       state.previews.set(source, cached);
       return cached.projected;
     }
-    const projected = projectHistoryEntry(source, this.options.attachmentContextKey, this.options.publishedFiles, state.byEntryId);
+    const projected = forDisplay(projectHistoryEntry(source, this.options.attachmentContextKey, this.options.publishedFiles, state.byEntryId));
     const bytes = Buffer.byteLength(JSON.stringify(projected), "utf8");
     // One existing producer page budget for hot previews, not a second transcript.
     if (bytes <= MAX_SEMANTIC_HISTORY_PAGE_BYTES) {
@@ -1017,7 +1035,7 @@ export class PiConversationProjector {
   }
 
   private frame(frame: ConversationFrame): AgentEvent {
-    return { type: "dock_conversation_frame", frame };
+    return { type: "dock_conversation_frame", frame: forDisplay(frame) };
   }
 }
 
@@ -1551,7 +1569,11 @@ function conversationContentBlocks(
     if (item.type === "image") return [imageSource(item)];
     if ((item.type === "toolCall" || item.type === "tool_call") && typeof item.name === "string") {
       try {
-        const argumentsJson = JSON.stringify(item.arguments ?? {});
+        // The client decodes this inner JSON after reassembling the chunks.
+        const argumentsJson = JSON.stringify(item.arguments ?? {}, (key, value: unknown) => {
+          if (key !== toUSVString(key)) throw new Error("Invalid tool argument key");
+          return typeof value === "string" ? toUSVString(value) : value;
+        });
         return [{
           type: "tool_call",
           toolCallId: safeRequiredText(item.id, 128, "unknown"),
@@ -1610,7 +1632,7 @@ function conversationPreviewIsComplete(blocks: readonly ConversationSourceBlock[
     if (source.type !== preview.type) return false;
     switch (source.type) {
       case "text": case "thinking":
-        return (preview.type === "text" || preview.type === "thinking") && source.text === preview.text;
+        return (preview.type === "text" || preview.type === "thinking") && matchesDisplayText(source.text, preview.text);
       case "image":
         // Legacy readers only fetch original image bytes when this is false.
         // A descriptor enables the separate image path, but is not an inline
@@ -1621,13 +1643,18 @@ function conversationPreviewIsComplete(blocks: readonly ConversationSourceBlock[
         return preview.type === "tool_call" && !preview.omittedFields?.length
           && source.argumentsJson === JSON.stringify(preview.args);
       case "tool_result":
-        return preview.type === "tool_result" && !preview.omittedFields?.length && source.text === preview.text
+        return preview.type === "tool_result" && !preview.omittedFields?.length && matchesDisplayText(source.text, preview.text)
           && JSON.stringify(source.publishedFile) === JSON.stringify(preview.publishedFile)
           && JSON.stringify(source.nestedCalls) === JSON.stringify(preview.nestedCalls);
       case "omitted":
         return preview.type === "omitted" && preview.kind === source.kind && preview.description === source.description;
     }
   });
+}
+
+// A replacement occupies one UTF-16 unit. Do not scan a long body for a short preview.
+function matchesDisplayText(source: string, preview: string): boolean {
+  return source.length === preview.length && toUSVString(source) === preview;
 }
 
 export function unicodeSafeEnd(value: string, requestedEnd: number): number {

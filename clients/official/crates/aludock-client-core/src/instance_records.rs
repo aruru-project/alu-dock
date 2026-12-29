@@ -194,7 +194,7 @@ impl InstanceRecords {
             write_file_record(&mut self.writer,&json!({"kind":"instance_record_progress","version":2,"requestId":self.request,"hostEpoch":self.epoch,"receivedWireBytes":self.wire_bytes,"consumedBytes":self.consumed}),&FileActivity::new()).await?;
             if index == count {
                 self.record_index += 1;
-                return Ok(serde_json::from_slice(&bytes)?);
+                return Ok(crate::conversation::decode_conversation(&mut bytes)?);
             }
         }
     }

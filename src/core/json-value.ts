@@ -1,3 +1,4 @@
+import { toUSVString } from "node:util";
 import { truncateWithEllipsis } from "./bounded-text.js";
 
 export const MAX_JSON_VALUE_DEPTH = 8;
@@ -92,7 +93,8 @@ export function projectJsonObject(input: unknown): { value: JsonObject; omittedF
       const itemPath = `${path}/${escapeJsonPointer(key.slice(0, 256))}`;
       if (index >= MAX_JSON_OBJECT_KEYS || budgetExhausted || projectedNodes >= MAX_JSON_NODES) { omit(itemPath); break; }
       index += 1;
-      if (key.length < 1 || key.length > 256 || /[\u0000-\u001f\u007f-\u009f]/u.test(key)) { omit(itemPath); continue; }
+      // Do not merge a broken key with an existing one by replacing its unmatched surrogate.
+      if (key.length < 1 || key.length > 256 || key !== toUSVString(key) || /[\u0000-\u001f\u007f-\u009f]/u.test(key)) { omit(itemPath); continue; }
       const separatorBytes = Object.keys(result).length > 0 ? 1 : 0;
       if (!reserve(separatorBytes + Buffer.byteLength(JSON.stringify(key), "utf8") + 1, itemPath)) break;
       let sourceItem: unknown;

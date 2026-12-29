@@ -1512,7 +1512,7 @@ impl ContentAssembler {
                 } => crate::ContentBlock::ToolCall {
                     tool_call_id: id,
                     tool_name: name,
-                    args: serde_json::from_str(&data)
+                    args: crate::conversation::decode_conversation(&mut data.into_bytes())
                         .map_err(|_| protocol("conversation tool arguments were not valid JSON"))?,
                     omitted_fields: Vec::new(),
                 },
