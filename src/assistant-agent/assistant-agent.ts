@@ -28,7 +28,7 @@ import {
 } from "../core/agent-worker.js";
 import { readAssistantWorkspace, registeredWorkspaceMatches, WORKSPACE_CHANGED } from "../assistant/workspace.js";
 import { ResourceContentError } from "../core/resource-content.js";
-import { DEFAULT_ASSISTANT_HANDOFF, DEFAULT_ASSISTANT_KEY, type AssistantWorkspaceOptions } from "../core/assistant.js";
+import { ASSISTANT_EDITS, DEFAULT_ASSISTANT_HANDOFF, DEFAULT_ASSISTANT_KEY, type AssistantWorkspaceOptions } from "../core/assistant.js";
 import { limitReply } from "./reply-length.js";
 import { ASSISTANT_EXTENSIONS_FILE } from "../assistant/extensions-config.js";
 import { ASSISTANT_CLIENT_IDENTITY } from "../core/assistant-identity.js";
@@ -72,7 +72,7 @@ import { herDockTools } from "./dock-tool-text.js";
 import { memoryTools } from "./memory-tools.js";
 import { AssistantToolExtensions, type AssistantBuiltinExtensions } from "./tool-extensions.js";
 import { AssistantOpening } from "./opening.js";
-import { SessionRecorder, type AssistantCallPort } from "./recorder.js";
+import { replyInput, SessionRecorder, type AssistantCallPort } from "./recorder.js";
 import { MAX_REMINDER_CHARS, Reminders, reminderTime, type Reminder } from "./reminders.js";
 import { firstLine, renderStatus } from "./status.js";
 import { ASSISTANT_SOURCE, assistantSession, PENDING_RECORDINGS, REMINDERS_STATE_TYPE, WORKS_STATE_TYPE } from "./session-records.js";
@@ -220,12 +220,12 @@ class AssistantAgent implements WorkerAgent {
     // Bind all its callbacks to this file and retire them together before publishing New.
     const lifetime = new AbortController();
     const { signal } = lifetime;
-    // A tool called late in a trial reply is still answering the trial input.
-    let inputMs: number | undefined;
     const port: AssistantCallPort = {
       call: async request => {
         signal.throwIfAborted();
-        const result = await this.port.call(request, inputMs);
+        // A report arriving between tool steps does not start a new owner request.
+        const input = this.tagged && ASSISTANT_EDITS.includes(request.op) ? replyInput(session) : undefined;
+        const result = await this.port.call(request, input?.inputMs);
         signal.throwIfAborted();
         return result;
       },
@@ -279,13 +279,7 @@ class AssistantAgent implements WorkerAgent {
         tell: notify,
         shortLocalTime,
       },
-      onEvent: event => {
-        if (signal.aborted) return;
-        if (this.tagged && event.type === "message_end" && (event.message.role === "user" || event.message.role === "custom")) {
-          inputMs = event.message.timestamp;
-        }
-        this.observe(event);
-      },
+      onEvent: event => { if (!signal.aborted) this.observe(event); },
     });
     engine.persistent.onChange = () => { if (!signal.aborted) this.publish({ type: "dock_model_state_changed" }); };
     return new AssistantConversation(session, engine, recorder, lifetime, new PiConversationProjector(attachmentContextKey));
@@ -706,7 +700,8 @@ class AssistantAgent implements WorkerAgent {
   private reminderDue(reminder: Reminder, lateMs: number): void {
     const late = lateMs >= 60_000 ? `（晚了 ${Math.round(lateMs / 60_000)} 分钟）` : "";
     const content = `[提醒 · 你定在 ${localMinute(new Date(reminder.at))}${late}]\n${reminder.text}`;
-    this.arrive({ customType: REMINDER_NOTE_TYPE, content, display: true, details: { id: reminder.id, at: reminder.at } }, `你定的提醒（#${reminder.id}）`);
+    const firedAt = new Date(Date.parse(reminder.at) + lateMs).toISOString();
+    this.arrive({ customType: REMINDER_NOTE_TYPE, content, display: true, details: { id: reminder.id, at: reminder.at, firedAt } }, `你定的提醒（#${reminder.id}）`);
   }
 
   /**

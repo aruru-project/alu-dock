@@ -104,7 +104,7 @@ export class SessionRecorder {
 
   /** An add without a source, or the request to forget, refers to the question still being answered. */
   async ownerInput(): Promise<{ sessionId: string; entryId: string } | undefined> {
-    const entryId = ownerInputAt(this.session, this.session.getLeafEntry());
+    const { ownerEntryId: entryId } = replyInput(this.session);
     if (entryId === undefined) return undefined;
     await this.sync();
     return { sessionId: this.session.getSessionId(), entryId };
@@ -167,9 +167,9 @@ export class SessionRecorder {
       const prior = parent && kept.get(parent.id);
       // Keep the actual previous line for reading. Forgetting the question must also reach
       // the answer beyond an interruption, not the unrelated report that arrived in between.
-      const answering = mapped.kind === "assistant" && (prior === "work" || prior === "summary" || prior === "notice")
-        ? ownerInputAt(source, parent) : undefined;
-      const item = fitBatch({ ...mapped, parentId: parent?.id, answering, inputMs: inputTime(entry, byId) });
+      const input = mapped.kind === "assistant" && (prior === "work" || prior === "summary" || prior === "notice")
+        ? replyInput(source, parent) : undefined;
+      const item = fitBatch({ ...mapped, parentId: parent?.id, answering: input?.ownerEntryId, inputMs: input?.inputMs ?? inputTime(entry, source) });
       const size = Buffer.byteLength(JSON.stringify(item), "utf8") + (batch.length > 0 ? 1 : 0);
       if (batch.length > 0 && bytes + size > MAX_ASSISTANT_RECORD_BATCH_BYTES) await send(pending[index - 1]!.id);
       bytes += Buffer.byteLength(JSON.stringify(item), "utf8") + (batch.length > 0 ? 1 : 0);
@@ -187,15 +187,15 @@ export class SessionRecorder {
 
 /** A queued input may be appended well after it arrived. Pi stores a Work's mail as
  * a custom_message without the original timestamp, but keeps the ID of its durable
- * receipt. That ID works on replay after a crash as well as during the live turn. */
-function inputTime(entry: SessionEntry, byId: ReadonlyMap<string, SessionEntry>): number | undefined {
+ * receipt. Watches and reminders carry the time they actually fired. */
+function inputTime(entry: SessionEntry, session: SessionManager): number | undefined {
   let time: number | undefined;
   if (entry.type === "message" && (entry.message.role === "user" || entry.message.role === "custom")) {
     time = entry.message.timestamp;
   } else if (entry.type === "custom_message") {
     const details = entry.details as { receiptId?: string; firedAt?: string } | undefined;
-    const at = entry.customType === WORK_MESSAGE_TYPE && details?.receiptId ? byId.get(details.receiptId)?.timestamp
-      : entry.customType === WATCH_NOTICE_TYPE ? details?.firedAt : undefined;
+    const at = entry.customType === WORK_MESSAGE_TYPE && details?.receiptId
+      ? session.getEntry(details.receiptId)?.timestamp : details?.firedAt;
     if (typeof at === "string") time = Date.parse(at);
   }
   return time !== undefined && Number.isSafeInteger(time) && time >= 0 ? time : undefined;
@@ -281,21 +281,25 @@ export function assistantEntryOf(entry: SessionEntry, attachmentContextKey: Uint
  * inside the same run. Neither borrows the previous owner's question. Work mail and
  * handoffs between tool steps, on the other hand, do not finish the answer.
  */
-function ownerInputAt(session: SessionManager, entry: SessionEntry | undefined): string | undefined {
+export function replyInput(session: SessionManager, entry = session.getLeafEntry()): { ownerEntryId?: string; inputMs?: number } {
   const omitted = new Set<string>();
+  let wake: SessionEntry | undefined;
   while (entry) {
     if (entry.type === "context_edit" && entry.replacement === null) omitted.add(entry.targetId);
     const message = entry.type === "message" ? entry.message : undefined;
-    if (message?.role === "user" && message.origin === undefined) return entry.id;
+    if (message?.role === "user" && message.origin === undefined) return { ownerEntryId: entry.id, inputMs: inputTime(entry, session) };
     // A failed attempt omitted for a retry is not a final answer.
     if (message?.role === "assistant" && !omitted.has(entry.id)) {
       if (message.stopReason === "aborted" || message.stopReason === "error" || !message.content?.some(block => block.type === "toolCall")) break;
     }
     const custom = entry.type === "custom_message" ? entry : message?.role === "custom" ? message : undefined;
     if (custom?.customType === ASSISTANT_STATUS_NOTE || custom?.customType === WORK_WAKE_TYPE) break;
+    // With no owner question, the first reminder or Work message since the
+    // last answer woke the assistant. Later mail does not reset that time.
+    if (custom && !DOCK_ONLY.has(custom.customType)) wake = entry;
     entry = entry.parentId === null ? undefined : session.getEntry(entry.parentId);
   }
-  return undefined;
+  return { inputMs: wake && inputTime(wake, session) };
 }
 
 function ownToolAction(input: unknown): Record<string, unknown> {

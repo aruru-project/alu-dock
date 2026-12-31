@@ -398,6 +398,11 @@ export type AssistantRequest =
   | ({ op: "settings_set" } & AssistantSettingsEdit)
   | { op: "reorganize"; extractionModel: AssistantModelRef };
 
+/** Trial assistants can record and read conversations. These edits require opt-in. */
+export const ASSISTANT_EDITS: readonly AssistantRequest["op"][] = [
+  "memory_add", "memory_update", "timeline_update", "document_set", "document_edit", "settings_set", "reorganize",
+];
+
 export type AssistantResultFor<R extends AssistantRequest> =
   R extends { op: "info" } ? AssistantInfo
   : R extends { op: "load" } ? AssistantPreview

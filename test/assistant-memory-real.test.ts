@@ -133,6 +133,48 @@ test("a trial message still waiting for a reply stays searchable but out of the 
   await waitFor(async () => (await client.assistantTimeline()).episodes.length === 1, "No timeline entry");
 });
 
+// #705 review: a queued report crossed opt-in, and a second report between tool steps
+// incorrectly gave the assistant permission to save the owner's earlier trial question.
+test("each report keeps its arrival time without changing which owner request the assistant is answering", { timeout: 60_000 }, async context => {
+  const team = await startNativeTeam(context, ["chat", "child", "reader"], {
+    prefix: "alu-report-trial-", assistant: true, modelService: true, assistantTiming: { idleMs: 0, tickMs: 100 },
+  });
+  const { chat, child, reader } = team.providers;
+  const client = await team.startHost();
+  const cwd = join(team.root, "travel");
+  await mkdir(cwd);
+  const { instance } = await client.ensureAssistant("旅途", cwd);
+  await client.prompt(instance.id, "请查一下车次，再记住我喜欢坐靠窗的位置。");
+  (await chat.request(0)).tools({ id: "task", name: "dock_spawn", arguments: {
+    name: "查车次", task: "查车次。", model: { provider: "child", id: "fixture" },
+  } });
+  const before = await child.request(0), checking = await chat.request(1);
+  before.tools({ id: "first", name: "dock_send", arguments: { message: "查到了去程票。", done: false } });
+  const after = await child.request(1);
+  await client.setAssistantSettings({ memorySource: { key: "旅途", enabled: true } });
+  checking.tools({ id: "look", name: "assistant_memory", arguments: { action: "list" } });
+  const first = await chat.request(2);
+  assert.match(JSON.stringify(first.body.messages), /去程票/u);
+  after.tools({ id: "second", name: "dock_send", arguments: { message: "查到了回程票。", done: false } });
+  await child.request(2);
+  first.tools({ id: "more", name: "assistant_memory", arguments: { action: "list" } });
+  const second = await chat.request(3);
+  assert.match(JSON.stringify(second.body.messages), /回程票/u);
+  second.tools({ id: "add", name: "assistant_memory", arguments: { action: "add", topic: "preferences", text: "喜欢靠窗。" } });
+  (await chat.request(4)).text("车次查到了。");
+  await settled(client, instance.id);
+  assert.equal((await client.assistantMemories()).memories.length, 0);
+  assert.equal((await client.assistantSearch("去程票")).hits[0]?.kind, "work");
+  await client.setAssistantSettings({ extractionModel: { provider: "reader", id: "fixture" } });
+  const reading = await reader.request(0);
+  const words = JSON.stringify(reading.body.messages);
+  assert.match(words, /回程票/u);
+  assert.doesNotMatch(words, /去程票|靠窗/u);
+  reading.text(JSON.stringify({ changes: [], timeline: [{ do: "add", text: "查到了回程票。", from: [1] }] }));
+  await waitFor(async () => (await client.assistantTimeline()).episodes.length === 1, "No report on the timeline");
+  await client.setAssistantSettings({ extractionModel: null });
+});
+
 // Card #295: what the owner tells her to remember in a conversation is kept at once with where he
 // said it; what he has her forget is no longer loaded or found: not the words it came from, not what
 // she answered to them, not the request to forget it (review of 2026-11-10: her answer and the request

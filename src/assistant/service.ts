@@ -1,4 +1,5 @@
 import {
+  ASSISTANT_EDITS,
   ASSISTANT_MEMORY_TOPICS,
   AssistantError,
   DEFAULT_ASSISTANT_KEY,
@@ -36,11 +37,6 @@ const TOPIC_HEADINGS: Record<AssistantMemoryTopic, string> = {
 const LOADED_TIMELINE_DAYS = 7;
 const LOADED_TIMELINE_LINES = 40;
 
-// Recording the conversation itself is always allowed: only writes to shared material are gated.
-const SHARED_WRITES: readonly AssistantRequest["op"][] = [
-  "memory_add", "memory_update", "timeline_update", "document_set", "document_edit", "settings_set", "reorganize",
-];
-
 /**
  * The assistant service's answers (card #295). It runs in its own process on Main, holds her persona,
  * the owner's notes, her recorded conversations and her memories, and answers the Works opened as her
@@ -75,7 +71,7 @@ export class AssistantCore {
       if (request.op === "settings_set" && request.memorySource) {
         throw new AssistantError("invalid_request", "只有主人可以选择参与记忆整理的助手，请在助手设置里勾选。");
       }
-      if (key !== DEFAULT_ASSISTANT_KEY && SHARED_WRITES.includes(request.op)) {
+      if (key !== DEFAULT_ASSISTANT_KEY && ASSISTANT_EDITS.includes(request.op)) {
         const input = this.store.memoryInput(key);
         if (!input) throw new AssistantError("invalid_request", "这个助手目前只能读取共享记忆和设置。请主人在助手设置里勾选它参与记忆整理后再修改。");
         if (source.inputMs !== undefined && source.inputMs < input.since_ms) {
