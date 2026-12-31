@@ -14,6 +14,7 @@ import { workMessageInfo } from "./work-message.js";
 import type { WorkMessageInfo } from "./instance-dto.js";
 
 export const DEFAULT_ASSISTANT_DISPLAY_NAME = "alu";
+export const DEFAULT_ASSISTANT_KEY = "default";
 
 /** The two texts the owner and the assistant edit: who she is, and what the owner told her by hand. */
 export const ASSISTANT_DOCUMENTS = ["persona", "notes"] as const;
@@ -127,6 +128,8 @@ export interface AssistantHandoffSettings {
   prompt: string;
 }
 export interface AssistantSettings {
+  /** Enabled assistant keys only. Absent on older Hosts, where only default exists. */
+  memorySources?: string[];
   /** Main's global identity label, independent of persona and session titles. Absent on older Hosts. */
   displayName?: string;
   /** The model that turns her conversations into memories; without it nothing is extracted. */
@@ -137,6 +140,8 @@ export interface AssistantSettings {
   handoff?: AssistantHandoffSettings;
 }
 export interface AssistantSettingsEdit {
+  /** The owner's choice for one registered assistant; other choices stay as they are. */
+  memorySource?: { key: string; enabled: boolean };
   /** Omitted preserves her identity label. */
   displayName?: string;
   /** Omitted leaves it unchanged; null stops making memories. */
@@ -166,8 +171,8 @@ export const DEFAULT_ASSISTANT_HANDOFF: Readonly<AssistantHandoffSettings> = {
 };
 /**
  * Starting over with `extractionModel`: what the background made is set aside, its memories among the
- * retired (where each can be restored) and its timeline lines removed, and every conversation is read
- * again from its start.
+ * retired (where each can be restored) and its timeline lines removed, within the selected range
+ * of conversations. These are read again from the start of that range.
  */
 export interface AssistantReorganizeResult { extractionModel: AssistantModelRef; retiredMemories: number; removedLines: number }
 /**
@@ -192,7 +197,7 @@ export interface AssistantExtractionStatus {
 export interface AssistantInfo { workspacePath: string; maxDocumentBytes: number; maxMemoryChars: number; maxEpisodeChars: number; extraction?: AssistantExtractionStatus }
 
 /** Where something was said: an entry of a recorded conversation. */
-export interface AssistantMemorySource { sessionId: string; entryId: string; at: string }
+export interface AssistantMemorySource { sessionId: string; entryId: string; at: string; assistantKey?: string }
 export interface AssistantMemory {
   id: string;
   topic: AssistantMemoryTopic;
@@ -297,6 +302,8 @@ export interface AssistantEntry {
  */
 export interface AssistantSessionInfo {
   sessionId: string;
+  /** Older records and replies without a key are from the default assistant. */
+  assistantKey?: string;
   sessionFile?: string;
   cwd?: string;
   name?: string;
@@ -320,7 +327,14 @@ export interface AssistantRecordSession { sessionId: string; sessionFile?: strin
  * Without it the asker is a Work opened as her, also when Main does not know that Work's ID, so a
  * question whose source is incomplete never acts with the owner's say.
  */
-export interface AssistantSource { owner?: true; workId?: string; machine?: string }
+export interface AssistantSource {
+  owner?: true;
+  workId?: string;
+  machine?: string;
+  assistantKey?: string;
+  /** The tagged assistant's actual working directory, supplied by the Host. */
+  workspace?: string;
+}
 
 /** Keywords, a time range, or both; without keywords every entry in the range is listed. */
 export interface AssistantSearchRequest { query?: string; from?: string; to?: string; cursor?: string; limit: number }
@@ -571,9 +585,26 @@ function assistantDisplayName(value: unknown): string {
   return name;
 }
 
+function assistantKey(input: unknown, field: string): string {
+  const key = text(input, field, MAX_ASSISTANT_ID_CHARS, 1);
+  if (key.trim() !== key || /[\u0000-\u001f\u007f-\u009f]/u.test(key)) fail("助手标签不能有首尾空格或控制字符，请修改后重试。");
+  return key;
+}
+
+export function parseAssistantKey(input: unknown, field = "assistantKey"): string {
+  return question(() => assistantKey(input, field));
+}
+
+function memorySourceEdit(input: unknown, field: string): AssistantSettingsEdit["memorySource"] {
+  const value = record(input, field);
+  only(value, ["key", "enabled"], field);
+  return { key: assistantKey(value.key, `${field}.key`), enabled: flag(value.enabled, `${field}.enabled`) };
+}
+
 function parseSettingsSet(value: Record<string, unknown>, field: string): AssistantSettingsEdit {
-  if (value.displayName === undefined && value.extractionModel === undefined && value.extractionSpeed === undefined && value.handoff === undefined) fail(`${field} changes nothing`);
+  if (value.memorySource === undefined && value.displayName === undefined && value.extractionModel === undefined && value.extractionSpeed === undefined && value.handoff === undefined) fail(`${field} changes nothing`);
   return {
+    ...(value.memorySource === undefined ? {} : { memorySource: memorySourceEdit(value.memorySource, `${field}.memorySource`) }),
     ...(value.displayName === undefined ? {} : { displayName: assistantDisplayName(value.displayName) }),
     ...(value.extractionModel === undefined ? {} : { extractionModel: value.extractionModel === null ? null : modelRef(value.extractionModel, `${field}.extractionModel`, true) }),
     ...(value.extractionSpeed === undefined ? {} : { extractionSpeed: oneOf(value.extractionSpeed, MODEL_SPEED_TIERS, `${field}.extractionSpeed`) }),
@@ -724,7 +755,7 @@ export function parseAssistantRequest(input: unknown, field = "request"): Assist
         only(value, ["op"], field);
         return { op: "settings_get" };
       case "settings_set":
-        only(value, ["op", "displayName", "extractionModel", "extractionSpeed", "handoff"], field);
+        only(value, ["op", "displayName", "extractionModel", "extractionSpeed", "handoff", "memorySource"], field);
         return { op: "settings_set", ...parseSettingsSet(value, field) };
       case "reorganize":
         only(value, ["op", "extractionModel"], field);
@@ -779,6 +810,9 @@ export function parseAssistantSource(input: unknown): AssistantSource {
   const fits = (item: unknown, max: number): item is string => typeof item === "string" && item.length > 0 && item.length <= max;
   return {
     ...(value.owner === true ? { owner: true as const } : {}),
+    // Never treat an invalid explicit key as the more privileged default assistant.
+    ...(value.assistantKey === undefined ? {} : { assistantKey: parseAssistantKey(value.assistantKey) }),
+    ...(value.workspace === undefined ? {} : { workspace: question(() => text(value.workspace, "source.workspace", MAX_PATH_CHARS, 1)) }),
     ...(fits(value.workId, MAX_ASSISTANT_ID_CHARS) ? { workId: value.workId } : {}),
     ...(fits(value.machine, MAX_ASSISTANT_NAME_CHARS) ? { machine: value.machine } : {}),
   };
@@ -792,6 +826,7 @@ function parseSession(input: unknown, field: string): AssistantSessionInfo {
   };
   return {
     sessionId: id(value.sessionId, `${field}.sessionId`),
+    ...(value.assistantKey === undefined ? {} : { assistantKey: assistantKey(value.assistantKey, `${field}.assistantKey`) }),
     ...optional("sessionFile", MAX_PATH_CHARS), ...optional("cwd", MAX_PATH_CHARS), ...optional("name", MAX_ASSISTANT_NAME_CHARS),
     ...optional("workId", MAX_ASSISTANT_ID_CHARS), ...optional("machine", MAX_ASSISTANT_NAME_CHARS),
     startedAt: time(value.startedAt, `${field}.startedAt`), lastAt: time(value.lastAt, `${field}.lastAt`),
@@ -843,7 +878,11 @@ export function parseAssistantMemory(input: unknown, field = "assistant memory")
       revision: count(value.revision, `${field}.revision`, Number.MAX_SAFE_INTEGER, 1),
       sources: (value.sources as unknown[]).map((raw, index) => {
         const source = record(raw, `${field}.sources[${index}]`);
-        return { sessionId: id(source.sessionId, `${field}.sources[${index}].sessionId`), entryId: id(source.entryId, `${field}.sources[${index}].entryId`), at: time(source.at, `${field}.sources[${index}].at`) };
+        return {
+          sessionId: id(source.sessionId, `${field}.sources[${index}].sessionId`), entryId: id(source.entryId, `${field}.sources[${index}].entryId`),
+          at: time(source.at, `${field}.sources[${index}].at`),
+          ...(source.assistantKey === undefined ? {} : { assistantKey: assistantKey(source.assistantKey, `${field}.sources[${index}].assistantKey`) }),
+        };
       }),
       sourceCount: count(value.sourceCount, `${field}.sourceCount`, Number.MAX_SAFE_INTEGER),
       ...(value.supersededBy === undefined ? {} : { supersededBy: memoryId(value.supersededBy, `${field}.supersededBy`) }),
@@ -911,7 +950,9 @@ export function parseAssistantTimelineList(input: unknown, field = "assistant ti
 export function parseAssistantSettings(input: unknown, field = "assistant settings"): AssistantSettings {
   return answer(() => {
     const value = record(input, field);
+    if (value.memorySources !== undefined && !Array.isArray(value.memorySources)) fail(`${field}.memorySources must list assistant keys`);
     return {
+      ...(value.memorySources === undefined ? {} : { memorySources: (value.memorySources as unknown[]).map((key, i) => assistantKey(key, `${field}.memorySources[${i}]`)) }),
       ...(value.displayName === undefined ? {} : { displayName: assistantDisplayName(value.displayName) }),
       ...(value.extractionModel === undefined ? {} : { extractionModel: modelRef(value.extractionModel, `${field}.extractionModel`, false) }),
       extractionSpeed: value.extractionSpeed === undefined ? "standard" : oneOf(value.extractionSpeed, MODEL_SPEED_TIERS, `${field}.extractionSpeed`),
