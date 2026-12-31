@@ -159,7 +159,6 @@ export const useOperationsStore = defineStore('operations', () => {
         // the page; a late result must still open that same Work when revisited.
         if (snapshot.eventCursor.hostEpoch !== app.payload?.host.hostEpoch) await app.refreshWorksQuietly()
         else if (current && current.lifecycle !== 'active' && snapshot.runtimeGeneration > current.runtimeGeneration) observation.acceptWork(snapshot)
-        if (selected.value?.id === operation.instanceId && selected.value.lifecycle === 'active') void observation.load(operation.instanceId, true)
       }
       // Except for Continue's unavailable-to-active handoff above, results do not
       // update Work state: the Host list, read and live events own it. A result's

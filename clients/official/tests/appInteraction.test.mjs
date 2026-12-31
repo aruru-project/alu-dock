@@ -3946,6 +3946,17 @@ try {
     newSessionNative = () => ({ instance: atHost({ ...main, runtimeGeneration: 2, executor: { ...main.executor, piSessionId: 'next' } }), cancelled: false })
     await type('/new'); await send()
     assert.deepEqual([sent('new_session').instanceId, sent('new_session').operationEditor.sessionId], ['default-assistant', 'chat'])
+
+    // #705 review: selecting the assistant before automatic recovery, then pressing
+    // Refresh, showed an empty chat without following the restored conversation.
+    extraListed[0] = { ...fresh, lifecycle: 'host_lost', execution: 'unavailable', reopenable: true, ownerHostEpoch: undefined }
+    await app.refreshWorksQuietly(); await settle()
+    await click('打开工作列表'); await click('打开小满 · studio的对话')
+    const beforeRecovery = calls.length
+    extraListed[0] = { ...fresh, runtimeGeneration: 3 }
+    await click('刷新状态')
+    assert.equal(app.selectedWork?.lifecycle, 'active')
+    assert.deepEqual(calls.slice(beforeRecovery).filter(call => call.command === 'start_conversation_follow').map(call => call.args.instanceId), ['studio-work'])
     assistantNative = originalAssistant; submitNative = originalSubmit; runCatalogNative = originalRun
     newSessionNative = undefined; bootstrapNative = undefined; modelNative = undefined; extraListed = []
     console.log('PASS: the owner can chat, switch models and start fresh in a registered assistant, see its children and choose its contribution to shared memory')

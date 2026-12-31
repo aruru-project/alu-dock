@@ -220,9 +220,7 @@ export const useWorkActionsStore = defineStore('work-actions', () => {
         try {
           const continued = await reopenWork(work.id, target, continuation)
           if (!app.contextMatches(capturedHost)) return
-          // This Work was not followed while it was lost; the Host's answer opens it now.
           observation.acceptWork(continued, capturedHost)
-          if (feedbackMatches(feedbackScope)) void observation.load(work.id, true)
           return
         } catch (cause) {
           if (!feedbackMatches(feedbackScope)) return
@@ -256,9 +254,7 @@ export const useWorkActionsStore = defineStore('work-actions', () => {
     const context = requireConnectionContext(app)
     if (!await app.refreshWorksQuietly() || !app.contextMatches(context)) return false
     const current = app.works.find((work) => work.id === workId)
-    if (!current || current.lifecycle !== 'active') return false
-    if (selected.value?.id === workId) void observation.load(workId, true)
-    return true
+    return current?.lifecycle === 'active'
   }
 
   async function forgetSelectedWork() {
