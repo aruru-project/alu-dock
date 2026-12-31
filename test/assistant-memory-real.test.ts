@@ -111,14 +111,17 @@ test("a trial message still waiting for a reply stays searchable but out of the 
   assert.equal(later.receipt.queued, true);
   await waitFor(() => Date.now() > Date.parse(later.receipt.acceptedAt), "The trial and selection must have distinct times");
   await client.setAssistantSettings({ memorySource: { key: "故事", enabled: true } });
-  first.text("慢慢讲的开场。");
-  const followUp = await chat.request(1);
+  // The tool was requested by the trial turn, but the model's reply arrives after opt-in.
+  first.tools({ id: "trial", name: "assistant_memory", arguments: { action: "add", text: "试用时写入", topic: "preferences" } });
+  (await chat.request(1)).text("慢慢讲的开场。");
+  const followUp = await chat.request(2);
   assert.match(JSON.stringify(followUp.body.messages), /绿鲸/u);
   followUp.text("绿鲸的故事。");
   await settled(client, instance.id);
   await client.prompt(instance.id, "接下来讲月亮。");
-  (await chat.request(2)).text("月亮升起来了。");
+  (await chat.request(3)).text("月亮升起来了。");
   await settled(client, instance.id);
+  assert.equal((await client.assistantMemories()).memories.length, 0);
   assert.equal((await client.assistantSearch("试用时排队")).hits[0]?.session.assistantKey, "故事");
 
   await client.setAssistantSettings({ extractionModel: { provider: "reader", id: "fixture" } });

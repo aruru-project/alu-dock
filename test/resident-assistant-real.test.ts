@@ -125,14 +125,23 @@ test("a running assistant keeps to its own workspace across a directory change a
   const cwd = join(team.root, "stories"), moved = join(team.root, "aside");
   await mkdir(cwd);
   await writeFile(join(cwd, "persona.md"), "给我讲童话。");
+  const module = join(cwd, "story.ts");
+  await writeFile(join(cwd, "extensions.json"), JSON.stringify([{ id: "story", module, api: "pi", enabled: true, config: {} }]));
+  const extension = (name: string) => `export default pi => pi.registerTool({ name: "${name}", label: "Story", description: "Read a story", parameters: {type:"object"}, async execute() { return {content:[],details:{}} } })`;
+  await writeFile(module, extension("own_story"));
+  await writeFile(join(team.root, "assistant", "story.ts"), extension("foreign_story"));
   const { instance } = await client.ensureAssistant("故事", cwd);
   await client.setAssistantSettings({ memorySource: { key: "故事", enabled: true } });
   const original = await client.assistantDocument("persona");
   await rename(cwd, moved);
   await symlink(join(team.root, "assistant"), cwd, "junction");
   await assert.rejects(client.reloadSession(instance.id), { code: "resource_unavailable" });
+  // New used to re-import Pi modules at the redirected path even when Reload refused it.
+  await client.newSession(instance.id);
   await client.prompt(instance.id, "改一下这里的人设。");
-  (await chat.request(0)).tools({ id: "edit", name: "assistant_document", arguments: { action: "write", document: "persona", text: "只讲短故事。" } });
+  const changed = await chat.request(0);
+  assert.ok(!changed.toolNames.includes("foreign_story"));
+  changed.tools({ id: "edit", name: "assistant_document", arguments: { action: "write", document: "persona", text: "只讲短故事。" } });
   (await chat.request(1)).text("没有改。");
   await waitFor(async () => (await client.status(instance.id)).execution === "idle", "The reply did not finish");
   assert.equal((await client.assistantDocument("persona")).revision, original.revision);
@@ -142,6 +151,7 @@ test("a running assistant keeps to its own workspace across a directory change a
   await client.reloadSession(instance.id);
   await client.prompt(instance.id, "再试一次。");
   const again = await chat.request(2);
+  assert.ok(again.toolNames.includes("own_story"));
   assert.match(JSON.stringify(again.body.messages), /给我讲童话/u);
   again.text("从前……");
 });

@@ -310,7 +310,7 @@ export class AgentWorkerConnection implements AgentWorkerConnectionPort {
         const assistantKey = init.assistantKey ?? DEFAULT_ASSISTANT_KEY;
         result = await port.request(parseAssistantRequest(args.request), {
           workId: this.identity.instanceId, assistantKey,
-          ...(assistantKey === DEFAULT_ASSISTANT_KEY ? {} : { workspace: init.cwd }),
+          ...(assistantKey === DEFAULT_ASSISTANT_KEY ? {} : { workspace: init.cwd, inputMs: args.inputMs as number | undefined }),
         });
       } else {
         result = await this.options.attachmentHostPort.accessAttachments(this.identity.instanceId, args.request as AttachmentAccessRequest);

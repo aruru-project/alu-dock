@@ -20,7 +20,7 @@ import { PENDING_RECORDINGS } from "./session-records.js";
 
 /** How her Worker asks the assistant service on Main; the Host names the Work that asks. */
 export interface AssistantCallPort {
-  call<R extends AssistantRequest>(request: R): Promise<AssistantResultFor<R>>;
+  call<R extends AssistantRequest>(request: R, inputMs?: number): Promise<AssistantResultFor<R>>;
 }
 
 type Notify = (message: string) => void;
@@ -169,11 +169,7 @@ export class SessionRecorder {
       // the answer beyond an interruption, not the unrelated report that arrived in between.
       const answering = mapped.kind === "assistant" && (prior === "work" || prior === "summary" || prior === "notice")
         ? ownerInputAt(source, parent) : undefined;
-      // The message keeps its original timestamp even if Pi appended it much later.
-      const sent = entry.type === "message" && (entry.message.role === "user" || entry.message.role === "custom")
-        ? entry.message.timestamp : undefined;
-      const inputMs = sent !== undefined && Number.isSafeInteger(sent) && sent >= 0 ? sent : undefined;
-      const item = fitBatch({ ...mapped, parentId: parent?.id, answering, inputMs });
+      const item = fitBatch({ ...mapped, parentId: parent?.id, answering, inputMs: inputTime(entry, byId) });
       const size = Buffer.byteLength(JSON.stringify(item), "utf8") + (batch.length > 0 ? 1 : 0);
       if (batch.length > 0 && bytes + size > MAX_ASSISTANT_RECORD_BATCH_BYTES) await send(pending[index - 1]!.id);
       bytes += Buffer.byteLength(JSON.stringify(item), "utf8") + (batch.length > 0 ? 1 : 0);
@@ -187,6 +183,22 @@ export class SessionRecorder {
     const name = source.getSessionName();
     return { sessionId: source.getSessionId(), ...(sessionFile === undefined ? {} : { sessionFile }), cwd: source.getCwd(), ...(name === undefined ? {} : { name: cut(name, MAX_ASSISTANT_NAME_CHARS).text }) };
   }
+}
+
+/** A queued input may be appended well after it arrived. Pi stores a Work's mail as
+ * a custom_message without the original timestamp, but keeps the ID of its durable
+ * receipt. That ID works on replay after a crash as well as during the live turn. */
+function inputTime(entry: SessionEntry, byId: ReadonlyMap<string, SessionEntry>): number | undefined {
+  let time: number | undefined;
+  if (entry.type === "message" && (entry.message.role === "user" || entry.message.role === "custom")) {
+    time = entry.message.timestamp;
+  } else if (entry.type === "custom_message") {
+    const details = entry.details as { receiptId?: string; firedAt?: string } | undefined;
+    const at = entry.customType === WORK_MESSAGE_TYPE && details?.receiptId ? byId.get(details.receiptId)?.timestamp
+      : entry.customType === WATCH_NOTICE_TYPE ? details?.firedAt : undefined;
+    if (typeof at === "string") time = Date.parse(at);
+  }
+  return time !== undefined && Number.isSafeInteger(time) && time >= 0 ? time : undefined;
 }
 
 /**

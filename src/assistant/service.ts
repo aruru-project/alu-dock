@@ -75,8 +75,12 @@ export class AssistantCore {
       if (request.op === "settings_set" && request.memorySource) {
         throw new AssistantError("invalid_request", "只有主人可以选择参与记忆整理的助手，请在助手设置里勾选。");
       }
-      if (key !== DEFAULT_ASSISTANT_KEY && SHARED_WRITES.includes(request.op) && !this.store.memoryInput(key)) {
-        throw new AssistantError("invalid_request", "这个助手目前只能读取共享记忆和设置。请主人在助手设置里勾选它参与记忆整理后再修改。");
+      if (key !== DEFAULT_ASSISTANT_KEY && SHARED_WRITES.includes(request.op)) {
+        const input = this.store.memoryInput(key);
+        if (!input) throw new AssistantError("invalid_request", "这个助手目前只能读取共享记忆和设置。请主人在助手设置里勾选它参与记忆整理后再修改。");
+        if (source.inputMs !== undefined && source.inputMs < input.since_ms) {
+          throw new AssistantError("invalid_request", "收到这条消息时助手还是只读的，这次没有修改。请主人在新消息里重新提出。");
+        }
       }
     }
     switch (request.op) {

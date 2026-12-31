@@ -390,7 +390,9 @@ export class DockRegistry implements LocalDockToolsHostPort {
   }
 
   hasAssistant(key: string): boolean {
-    return this.supportsAssistantWorkspaces && this.catalog.current().instances.some(work => catalogAssistantKey(work) === key);
+    // Main owns the default source even while its first Worker is still starting.
+    return this.supportsAssistantWorkspaces && (key === DEFAULT_ASSISTANT_KEY
+      || this.catalog.current().instances.some(work => catalogAssistantKey(work) === key));
   }
 
   private async registerAssistant(input: EnsureRegistryInstanceInput): Promise<ManagedInstance> {
@@ -747,9 +749,6 @@ export class DockRegistry implements LocalDockToolsHostPort {
     if (record.ownerReleaseUnconfirmed) throw new InstanceNotReopenableError(input.instanceId);
     const previousLifecycle = record.lifecycle;
     const savedFile = catalogReopenSessionFile(record);
-    if (record.assistant === "registered" && input.sessionFile !== undefined && resolve(input.sessionFile) !== savedFile) {
-      throw new InstanceNotReopenableError(record.id, "助手只能继续自己的对话。请打开对应的助手，或用 New 开始新会话。");
-    }
     const parent = record.parentId === undefined || record.childGrant?.mainParent ? undefined : this.instances.get(record.parentId);
     if (record.parentId !== undefined) {
       if (!savedFile || (input.sessionFile !== undefined && resolve(input.sessionFile) !== savedFile)) {
@@ -994,7 +993,13 @@ export class DockRegistry implements LocalDockToolsHostPort {
     // Do not risk a second owner when the old process tree could not be stopped.
     if (record.ownerReleaseUnconfirmed) throw new InstanceNotReopenableError(record.id);
     const previous = this.instances.get(record.id);
-    if (previous) await this.childRetirements.get(previous);
+    const retiring = previous && this.childRetirements.get(previous);
+    if (retiring) {
+      // The owner can reopen and even start a new conversation during cleanup.
+      // Reconsider the current Work instead of opening the file from before the wait.
+      await retiring;
+      return this.ensureAssistant(key);
+    }
     const operationId = randomUUID();
     const sessionFile = record.lifecycle === "stopped" ? record.sessionFile : catalogReopenSessionFile(record);
     const release = sessionFile === undefined ? () => {} : this.claimSessionFile(record.id, operationId, sessionFile);

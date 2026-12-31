@@ -4,7 +4,7 @@ import { join, resolve } from "node:path";
 import type { AgentMessage, AgentTool } from "@earendil-works/pi-agent-core";
 import { clampThinkingLevel, getSupportedThinkingLevels, type Api, type ImageContent, type Model, type TextContent } from "@earendil-works/pi-ai";
 import {
-  ASSISTANT_STATUS_NOTE, AssistantSession, HandoffError, SessionManager, SettingsManager,
+  ASSISTANT_STATUS_NOTE, AssistantSession, HandoffError, type SessionManager, SettingsManager,
   type AssistantSessionEvent, type ModelRuntime, type SessionEntry,
 } from "@earendil-works/pi-coding-agent";
 
@@ -75,7 +75,7 @@ import { AssistantOpening } from "./opening.js";
 import { SessionRecorder, type AssistantCallPort } from "./recorder.js";
 import { MAX_REMINDER_CHARS, Reminders, reminderTime, type Reminder } from "./reminders.js";
 import { firstLine, renderStatus } from "./status.js";
-import { PENDING_RECORDINGS, REMINDERS_STATE_TYPE, WORKS_STATE_TYPE } from "./session-records.js";
+import { ASSISTANT_SOURCE, assistantSession, PENDING_RECORDINGS, REMINDERS_STATE_TYPE, WORKS_STATE_TYPE } from "./session-records.js";
 import { WorkDesk } from "./works.js";
 
 const HANDOFF_STATUS_KEY = "滚动整理";
@@ -136,13 +136,11 @@ export async function createAssistantAgent(
   configurePiNetwork(settings);
   const models = await createModelRuntime();
   const sessionDir = init.sessionDir === undefined ? undefined : resolve(init.sessionDir);
-  const session = init.sessionFile === undefined
-    ? SessionManager.create(cwd, sessionDir)
-    : SessionManager.open(resolve(init.sessionFile), sessionDir, cwd);
+  const key = init.assistantKey ?? DEFAULT_ASSISTANT_KEY;
+  const session = assistantSession(cwd, sessionDir, key, { file: init.sessionFile });
   if (init.initialName !== undefined && session.getSessionName() !== init.initialName) session.appendSessionInfo(init.initialName);
   const attachmentContextKey = await loadAttachmentContextKey(agentDir);
-  const tagged = (init.assistantKey ?? DEFAULT_ASSISTANT_KEY) !== DEFAULT_ASSISTANT_KEY;
-  const her = new AssistantAgent(cwd, host, { call: assistant }, models, settings, session, attachmentContextKey, builtins, modelSpeed, tagged, init.workRecovery);
+  const her = new AssistantAgent(cwd, host, { call: assistant }, models, settings, session, attachmentContextKey, builtins, modelSpeed, key, init.workRecovery);
   await her.loadWorkspace(true);
   await her.chooseStartingModel(init.workerConfig?.model, init.sessionFile === undefined, init.workerConfig?.persistent === true);
   await her.loadExtensions("startup");
@@ -188,7 +186,7 @@ class AssistantAgent implements WorkerAgent {
     private readonly attachmentContextKey: Uint8Array,
     builtins: AssistantBuiltinExtensions,
     private readonly modelSpeed: ModelSpeedRuntime,
-    private readonly tagged: boolean,
+    private readonly assistantKey: string,
     workRecovery?: WorkRecovery,
   ) {
     this.unsubscribeSpeedSupport = modelSpeed.onSupportChanged(data => this.publish({ type: "settings.changed", data }));
@@ -212,6 +210,7 @@ class AssistantAgent implements WorkerAgent {
     this.unsubscribeCapabilities = host.modelCapabilities?.subscribe(() => this.engine.persistent.modelChanged());
   }
 
+  private get tagged(): boolean { return this.assistantKey !== DEFAULT_ASSISTANT_KEY; }
   private get session(): SessionManager { return this.current.session; }
   private get engine(): AssistantSession { return this.current.engine; }
 
@@ -221,10 +220,12 @@ class AssistantAgent implements WorkerAgent {
     // Bind all its callbacks to this file and retire them together before publishing New.
     const lifetime = new AbortController();
     const { signal } = lifetime;
+    // A tool called late in a trial reply is still answering the trial input.
+    let inputMs: number | undefined;
     const port: AssistantCallPort = {
       call: async request => {
         signal.throwIfAborted();
-        const result = await this.port.call(request);
+        const result = await this.port.call(request, inputMs);
         signal.throwIfAborted();
         return result;
       },
@@ -278,7 +279,13 @@ class AssistantAgent implements WorkerAgent {
         tell: notify,
         shortLocalTime,
       },
-      onEvent: event => { if (!signal.aborted) this.observe(event); },
+      onEvent: event => {
+        if (signal.aborted) return;
+        if (this.tagged && event.type === "message_end" && (event.message.role === "user" || event.message.role === "custom")) {
+          inputMs = event.message.timestamp;
+        }
+        this.observe(event);
+      },
     });
     engine.persistent.onChange = () => { if (!signal.aborted) this.publish({ type: "dock_model_state_changed" }); };
     return new AssistantConversation(session, engine, recorder, lifetime, new PiConversationProjector(attachmentContextKey));
@@ -286,8 +293,12 @@ class AssistantAgent implements WorkerAgent {
 
   get persistedName(): string | undefined { return this.session.getSessionName(); }
 
-  async loadWorkspace(starting: boolean): Promise<void> {
+  private async checkWorkspace(): Promise<void> {
     if (this.tagged && !await registeredWorkspaceMatches(this.cwd)) throw new ResourceContentError(WORKSPACE_CHANGED);
+  }
+
+  async loadWorkspace(starting: boolean): Promise<void> {
+    await this.checkWorkspace();
     try {
       this.workspace = await readAssistantWorkspace(this.cwd);
     } catch (error) {
@@ -299,7 +310,7 @@ class AssistantAgent implements WorkerAgent {
   }
 
   async loadExtensions(reason: "startup" | "reload"): Promise<void> {
-    if (this.tagged && !await registeredWorkspaceMatches(this.cwd)) throw new ResourceContentError(WORKSPACE_CHANGED);
+    await this.checkWorkspace();
     try {
       let missing = false;
       try { await lstat(join(this.cwd, ASSISTANT_EXTENSIONS_FILE)); }
@@ -321,6 +332,8 @@ class AssistantAgent implements WorkerAgent {
 
   private async bindExtensions(reason: "startup" | "reload"): Promise<void> {
     const modules = this.extensions.piModules([...this.engine.reservedTools, ...this.extensionTools]);
+    // New also imports Pi modules by path even though it reuses the tool factories.
+    if (modules.paths.length) await this.checkWorkspace();
     await this.engine.setExtensionTools(this.extensionTools, modules, reason);
   }
 
@@ -449,7 +462,7 @@ class AssistantAgent implements WorkerAgent {
 
   private async newSession(operationId: string, parentSession?: string): Promise<void> {
     const previous = this.current;
-    const next = SessionManager.create(this.cwd, this.session.getCustomSessionDir(), { parentSession });
+    const next = assistantSession(this.cwd, this.session.getCustomSessionDir(), this.assistantKey, { parentSession });
     const name = this.session.getSessionName();
     if (name !== undefined) next.appendSessionInfo(name);
     const selected = this.model ?? this.conversationChoice().model;
@@ -472,7 +485,9 @@ class AssistantAgent implements WorkerAgent {
     try { await previous.engine.dispose(); }
     catch { this.tell("旧对话的扩展没有正常关闭。请检查扩展设置后 Reload。", "warning", operationId); }
     try { await this.bindExtensions("startup"); }
-    catch { this.tell("新对话的工具扩展未能全部加载。请检查扩展设置后 Reload。", "warning", operationId); }
+    catch (error) {
+      this.tell(error instanceof ResourceContentError ? error.message : "新对话的工具扩展未能全部加载。请检查扩展设置后 Reload。", "warning", operationId);
+    }
     this.showStatus();
   }
 
@@ -1038,7 +1053,7 @@ class AssistantConversation implements PiConversationSource {
     // Exclude private recovery pointers and snapshots (which may still quote forgotten reports).
     // Show long conversations from the handover before the latest one; earlier text stays searchable.
     const branch = this.session.getBranch().filter(entry =>
-      !(entry.type === "custom" && (entry.customType === WORKS_STATE_TYPE || entry.customType === PENDING_RECORDINGS))
+      !(entry.type === "custom" && (entry.customType === ASSISTANT_SOURCE || entry.customType === WORKS_STATE_TYPE || entry.customType === PENDING_RECORDINGS))
       && !(entry.type === "custom_message" && entry.customType === ASSISTANT_STATUS_NOTE));
     let records = 0;
     for (let index = branch.length - 1; index >= 0; index -= 1) {

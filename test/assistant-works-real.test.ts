@@ -507,6 +507,35 @@ test("the assistant reads the last of 21 reports and answers without a second pr
   assert.ok((await client.history(alu.id)).entries.some(entry => entry.source === "assistant" && entry.visibility === "conversation" && JSON.stringify(entry.content).includes("最后一份报告确认阀门已检查。")));
 });
 
+// #705 review: a late automatic recovery used to replace a manually reopened
+// assistant with the old conversation, even after New had already succeeded.
+test("New after a manual restart survives the last child of the failed Worker leaving", { timeout: 60_000 }, async context => {
+  const team = await startNativeTeam(context, ["coordinator"], { prefix: "alu-new-recovery-", assistant: true });
+  const client = await team.startHost();
+  const alu = await team.assistantWork();
+  await client.prompt(alu.id, "故障前的旧对话");
+  (await team.providers.coordinator.request(0)).text("收到。");
+  await settled(client, alu.id);
+
+  let release: (() => void) | undefined;
+  team.holdNextChild = () => new Promise<void>(done => { release = done; });
+  team.onCleanup = () => release?.();
+  const starting = client.create(team.cwd, "还在启动", "late-child", undefined, undefined, undefined, { parentId: alu.id });
+  void starting.catch(() => {});
+  await waitFor(() => !!release, "The child did not start");
+  process.kill(team.workerPids[0]!, "SIGKILL");
+  await waitFor(async () => (await client.status(alu.id)).lifecycle === "runtime_error", "The failure was not observed");
+  // Allow the first automatic restart (one second after the failure) to reach child cleanup.
+  await new Promise(resolve => setTimeout(resolve, 1_300));
+  await client.reopen(alu.id);
+  const { instance: fresh } = await client.newSession(alu.id);
+  release!();
+  await assert.rejects(starting);
+  const current = (await client.read(alu.id)).instance;
+  assert.equal(current.executor.piSessionId, fresh.executor.piSessionId);
+  assert.equal(current.metrics?.messages.total, 0);
+});
+
 // Card #667: a child Work never outlives its parent's Worker, so after her Work is opened again she
 // is told which ones are gone instead of waiting for results that will not come.
 test("after her Work is opened again she knows which child Works are gone", { timeout: 60_000 }, async (context) => {

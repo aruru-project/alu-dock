@@ -11,7 +11,7 @@ export function limitReply(hook: PayloadHook, limit: number): PayloadHook {
     if (!object(body)) return result;
     // Reduce only an existing output field. Never introduce a provider option that its
     // SDK/extension deliberately left out, nor crop the response or tool calls locally.
-    for (const container of [undefined, "generationConfig", "generation_config", "inferenceConfig"]) {
+    for (const container of [undefined, "config", "generation_config", "inferenceConfig"]) {
       const options = container ? body[container] : body;
       if (!object(options)) continue;
       for (const field of ["max_output_tokens", "max_completion_tokens", "max_tokens", "maxOutputTokens", "maxTokens"]) {

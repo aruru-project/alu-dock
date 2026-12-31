@@ -353,6 +353,8 @@ export interface AssistantSource {
   assistantKey?: string;
   /** The tagged assistant's actual working directory, supplied by the Host. */
   workspace?: string;
+  /** When the input prompting this tool call reached the assistant, before either queue. */
+  inputMs?: number;
 }
 
 /** Keywords, a time range, or both; without keywords every entry in the range is listed. */
@@ -845,6 +847,7 @@ export function parseAssistantSource(input: unknown): AssistantSource {
     // Never treat an invalid explicit key as the more privileged default assistant.
     ...(value.assistantKey === undefined ? {} : { assistantKey: parseAssistantKey(value.assistantKey) }),
     ...(value.workspace === undefined ? {} : { workspace: question(() => text(value.workspace, "source.workspace", MAX_PATH_CHARS, 1)) }),
+    ...(value.inputMs === undefined ? {} : { inputMs: question(() => count(value.inputMs, "source.inputMs", Number.MAX_SAFE_INTEGER)) }),
     ...(fits(value.workId, MAX_ASSISTANT_ID_CHARS) ? { workId: value.workId } : {}),
     ...(fits(value.machine, MAX_ASSISTANT_NAME_CHARS) ? { machine: value.machine } : {}),
   };

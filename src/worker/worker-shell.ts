@@ -64,7 +64,7 @@ export interface WorkerHost {
   /** Present when the Host offers Main's model service: the Work takes its model configuration and credentials from Main. */
   models?: (args: Record<string, unknown>, signal?: AbortSignal) => Promise<unknown>;
   /** Present only for a Work opened as the personal assistant: her persona, notes and memory on Main. */
-  assistant?: <R extends AssistantRequest>(request: R) => Promise<AssistantResultFor<R>>;
+  assistant?: <R extends AssistantRequest>(request: R, inputMs?: number) => Promise<AssistantResultFor<R>>;
 }
 
 interface PendingHostCall {
@@ -174,7 +174,8 @@ export async function runAgentWorker(create: (init: PiWorkerInitOptions, host: W
       models: (args: Record<string, unknown>, signal?: AbortSignal) => callHost("dock.models", args, signal),
     } : {}),
     ...(hostCapabilities.has("dock.assistant") ? {
-      assistant: async <R extends AssistantRequest>(request: R) => parseAssistantResult(request, await callHost("dock.assistant", { request })),
+      assistant: async <R extends AssistantRequest>(request: R, inputMs?: number) => parseAssistantResult(request,
+        await callHost("dock.assistant", { request, ...(inputMs === undefined ? {} : { inputMs }) })),
     } : {}),
   };
 

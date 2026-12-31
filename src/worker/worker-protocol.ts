@@ -572,7 +572,11 @@ export function validateUiCapabilityArgs(capability: WorkerCapability, raw: unkn
       else { keys("op", "request"); record(args.request, "Model request"); }
       return;
     }
-    case "dock.assistant": keys("request"); parseAssistantRequest(args.request); return;
+    case "dock.assistant":
+      keys("request", "inputMs");
+      optionalNonNegativeInteger(args.inputMs, "Assistant input time");
+      parseAssistantRequest(args.request);
+      return;
     case "ui.select": keys("title", "options", "optionsMeta"); boundedString(args.title, 4_096, "Dialog title", true); stringArray(args.options, 256, 16_000, "Dialog options"); validateDialogOptions(args.optionsMeta); return;
     case "ui.confirm": keys("title", "message", "optionsMeta"); boundedString(args.title, 4_096, "Dialog title", true); boundedString(args.message, 16_000, "Dialog message", true); validateDialogOptions(args.optionsMeta); return;
     case "ui.input": keys("title", "placeholder", "optionsMeta"); boundedString(args.title, 4_096, "Dialog title", true); optionalString(args.placeholder, 4_096); validateDialogOptions(args.optionsMeta); return;
