@@ -1,4 +1,4 @@
-import { ASSISTANT_DOCK_NOTE, ASSISTANT_STATUS_NOTE, type SessionEntry, type SessionManager } from "@earendil-works/pi-coding-agent";
+import { ASSISTANT_DOCK_NOTE, ASSISTANT_STATUS_NOTE, type SessionEntry, SessionManager } from "@earendil-works/pi-coding-agent";
 
 import {
   ASSISTANT_TOOL_NAMES,
@@ -14,7 +14,9 @@ import {
 } from "../core/assistant.js";
 import { workMessageInfo } from "../core/work-message.js";
 import { extractDockAttachmentContext } from "../pi/dock-attachment-context.js";
+import { isDurableSessionFile } from "../pi/pi-session-target.js";
 import { WATCH_NOTICE_TYPE, WORK_MESSAGE_TYPE, WORK_WAKE_TYPE } from "../worker/dock-tools-client.js";
+import { PENDING_RECORDINGS } from "./session-records.js";
 
 /** How her Worker asks the assistant service on Main; the Host names the Work that asks. */
 export interface AssistantCallPort {
@@ -22,7 +24,9 @@ export interface AssistantCallPort {
 }
 
 type Notify = (message: string) => void;
-type RecordedSession = Pick<SessionManager, "getSessionId" | "getEntries" | "getSessionFile" | "getSessionName" | "getCwd" | "getEntry" | "getLeafEntry">;
+
+/** Private recovery pointers, never the transcript itself. Stop at the last entry owned by this Work. */
+interface PendingRecording { file: string; sessionId: string; end: string }
 
 const OWN_TOOLS = new Set<string>(ASSISTANT_TOOL_NAMES);
 /** Tool arguments kept of an entry that would not fit one batch otherwise. */
@@ -35,13 +39,68 @@ export class SessionRecorder {
   private running: Promise<void> | undefined;
   private again = false;
   private told = false;
+  private earlier: PendingRecording[] = [];
+  private replaying = false;
+  private warned = false;
 
   constructor(
     private readonly port: AssistantCallPort,
-    private readonly session: RecordedSession,
+    private readonly session: SessionManager,
     private readonly attachmentContextKey: Uint8Array,
     private readonly notify: Notify,
-  ) {}
+  ) {
+    const saved = session.getEntries().findLast(entry => entry.type === "custom" && entry.customType === PENDING_RECORDINGS);
+    if (saved?.type === "custom" && Array.isArray(saved.data)) {
+      this.earlier = saved.data.filter(item => typeof item?.file === "string" && typeof item.sessionId === "string" && typeof item.end === "string");
+    }
+  }
+
+  /** New cannot wait for Main. A new file carries any unfinished recordings across restarts. */
+  carryPendingTo(next: SessionManager): void {
+    const pending = [...this.earlier];
+    const file = this.session.getSessionFile();
+    const entries = this.session.getEntries();
+    const start = this.through === undefined ? 0 : entries.findIndex(entry => entry.id === this.through) + 1;
+    if (file && entries.some((entry, i) => i >= start && assistantEntryOf(entry, this.attachmentContextKey))) {
+      // A notice without a model can precede the first user or assistant message.
+      if (!isDurableSessionFile(file)) this.session.appendCustomEntry(PENDING_RECORDINGS, this.earlier, { durable: true });
+      pending.push({ file, sessionId: this.session.getSessionId(), end: this.session.getLeafId()! });
+    }
+    if (pending.length) next.appendCustomEntry(PENDING_RECORDINGS, pending);
+  }
+
+  /** Replay one file at a time, separately from the current turn and its memory tools. */
+  retryEarlier(): void {
+    if (!this.earlier.length || this.replaying) return;
+    this.replaying = true;
+    void this.replay().catch(() => {
+      if (!this.warned) this.notify("之前的对话还没有全部记进助手的记忆。请保留原对话文件，下次对话或 Reload 时会自动补记。");
+      this.warned = true;
+    }).finally(() => { this.replaying = false; });
+  }
+
+  private async replay(): Promise<void> {
+    const remaining: PendingRecording[] = [];
+    for (const item of this.earlier) {
+      const { file, sessionId, end } = item;
+      const { lastEntryId } = await this.port.call({ op: "recorded", sessionId });
+      if (lastEntryId === end) continue;
+      // A missing or changed file must not strand the conversations after it.
+      try {
+        if (!isDurableSessionFile(file)) throw new Error("Previous conversation file unavailable");
+        const previous = SessionManager.open(file, undefined, this.session.getCwd());
+        const entries = previous.getEntries();
+        const last = entries.findIndex(entry => entry.id === end);
+        if (previous.getSessionId() !== sessionId || last < 0) throw new Error("Previous conversation changed");
+        await this.record(previous, entries.slice(0, last + 1), lastEntryId);
+      } catch { remaining.push(item); }
+    }
+    if (remaining.length !== this.earlier.length) {
+      this.session.appendCustomEntry(PENDING_RECORDINGS, remaining);
+      this.earlier = remaining;
+    }
+    if (remaining.length) throw new Error("Unfinished recordings");
+  }
 
   /** An add without a source, or the request to forget, refers to the question still being answered. */
   async ownerInput(): Promise<{ sessionId: string; entryId: string } | undefined> {
@@ -67,12 +126,15 @@ export class SessionRecorder {
 
   private async once(): Promise<void> {
     const sessionId = this.session.getSessionId();
-    const entries = this.session.getEntries();
     if (!this.known) {
       this.through = (await this.port.call({ op: "recorded", sessionId })).lastEntryId;
       this.known = true;
     }
-    const recordedAt = this.through === undefined ? -1 : entries.findIndex((entry) => entry.id === this.through);
+    await this.record(this.session, this.session.getEntries(), this.through);
+  }
+
+  private async record(source: SessionManager, entries: SessionEntry[], through?: string): Promise<void> {
+    const recordedAt = through === undefined ? -1 : entries.findIndex((entry) => entry.id === through);
     const pending = entries.slice(recordedAt + 1);
     if (pending.length === 0) return;
     const byId = new Map(entries.map((entry) => [entry.id, entry] as const));
@@ -87,13 +149,13 @@ export class SessionRecorder {
       }
       return undefined;
     };
-    const session = this.sessionInfo(sessionId);
+    const session = this.sessionInfo(source);
     // The batch is a JSON array: its brackets, and a comma before every entry but the first.
     let batch: AssistantRecordedEntry[] = [];
     let bytes = 2;
     const send = async (throughEntryId: string) => {
       await this.port.call({ op: "record", session, entries: batch, throughEntryId });
-      this.through = throughEntryId;
+      if (source === this.session) this.through = throughEntryId;
       batch = [];
       bytes = 2;
     };
@@ -106,7 +168,7 @@ export class SessionRecorder {
       // Keep the actual previous line for reading. Forgetting the question must also reach
       // the answer beyond an interruption, not the unrelated report that arrived in between.
       const answering = mapped.kind === "assistant" && (prior === "work" || prior === "summary" || prior === "notice")
-        ? ownerInputAt(this.session, parent) : undefined;
+        ? ownerInputAt(source, parent) : undefined;
       const item = fitBatch({ ...mapped, parentId: parent?.id, answering });
       const size = Buffer.byteLength(JSON.stringify(item), "utf8") + (batch.length > 0 ? 1 : 0);
       if (batch.length > 0 && bytes + size > MAX_ASSISTANT_RECORD_BATCH_BYTES) await send(pending[index - 1]!.id);
@@ -116,10 +178,10 @@ export class SessionRecorder {
     await send(pending.at(-1)!.id);
   }
 
-  private sessionInfo(sessionId: string) {
-    const sessionFile = this.session.getSessionFile();
-    const name = this.session.getSessionName();
-    return { sessionId, ...(sessionFile === undefined ? {} : { sessionFile }), cwd: this.session.getCwd(), ...(name === undefined ? {} : { name: cut(name, MAX_ASSISTANT_NAME_CHARS).text }) };
+  private sessionInfo(source: SessionManager) {
+    const sessionFile = source.getSessionFile();
+    const name = source.getSessionName();
+    return { sessionId: source.getSessionId(), ...(sessionFile === undefined ? {} : { sessionFile }), cwd: source.getCwd(), ...(name === undefined ? {} : { name: cut(name, MAX_ASSISTANT_NAME_CHARS).text }) };
   }
 }
 
@@ -203,7 +265,7 @@ export function assistantEntryOf(entry: SessionEntry, attachmentContextKey: Uint
  * inside the same run. Neither borrows the previous owner's question. Work mail and
  * handoffs between tool steps, on the other hand, do not finish the answer.
  */
-function ownerInputAt(session: RecordedSession, entry: SessionEntry | undefined): string | undefined {
+function ownerInputAt(session: SessionManager, entry: SessionEntry | undefined): string | undefined {
   const omitted = new Set<string>();
   while (entry) {
     if (entry.type === "context_edit" && entry.replacement === null) omitted.add(entry.targetId);

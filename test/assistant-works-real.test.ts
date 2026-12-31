@@ -68,9 +68,16 @@ test("the assistant hands work to a child Work, answers her owner while it works
   afterStop.text("那个 Work 找到了 README，还在核对。");
   await settled(client, alu.id);
 
-  // The child Work's result wakes her, marked as that Work's words.
+  // #705: New drops the old progress quotes, but the same child still owes her a result.
+  await client.newSession(alu.id);
+  await client.prompt(alu.id, "还在等谁？", "auto", "alu-outstanding");
+  const outstanding = await coordinator.request(4);
+  assert.match(latestStatus(outstanding), /子 Work「读 README」.*还欠你结果/u);
+  assert.doesNotMatch(given(outstanding), /README 正在核对|子 Work 刚才说了什么/u);
+  outstanding.text("还在等子 Work。");
+  await settled(client, alu.id);
   reporting.tools({ id: "report", name: "dock_send", arguments: { message: "README 说这是一个测试目录。", done: true } });
-  const woken = await coordinator.request(4);
+  const woken = await coordinator.request(5);
   assert.ok(given(woken).includes("[来自子 Work「读 README」· 最终回复]\\nREADME 说这是一个测试目录。"), "The result reaches her as the child Work's message");
   assert.ok(given(woken).includes("叫醒你的：子 Work「读 README」交来的结果"));
   woken.text("README 说这是一个测试目录。");
@@ -81,13 +88,13 @@ test("the assistant hands work to a child Work, answers her owner while it works
 
   // A reminder she sets wakes her when it comes due, with nobody talking to her.
   await client.prompt(alu.id, "两秒后提醒我喝水。", "auto", "alu-remind");
-  (await coordinator.request(5)).tools({ id: "remind", name: "assistant_remind", arguments: { action: "set", at: new Date(Date.now() + 2_000).toISOString(), text: "提醒主人喝水" } });
-  (await coordinator.request(6)).text("两秒后叫你。");
+  (await coordinator.request(6)).tools({ id: "remind", name: "assistant_remind", arguments: { action: "set", at: new Date(Date.now() + 2_000).toISOString(), text: "提醒主人喝水" } });
+  (await coordinator.request(7)).text("两秒后叫你。");
   await settled(client, alu.id);
-  const due = await coordinator.request(7);
+  const due = await coordinator.request(8);
   assert.ok(given(due).includes("提醒主人喝水") && given(due).includes("叫醒你的：你定的提醒"), "The reminder starts a reply of hers");
   due.tools({ id: "reminded", name: "assistant_memory", arguments: { action: "add", topic: "self", text: "我已提醒喝水。" } });
-  (await coordinator.request(8)).text("喝水啦。");
+  (await coordinator.request(9)).text("喝水啦。");
   await settled(client, alu.id);
   assert.deepEqual((await client.assistantMemories()).memories[0]?.sources, [], "The reminder is a separate wake, not another owner request");
 
@@ -515,6 +522,10 @@ test("after her Work is opened again she knows which child Works are gone", { ti
 
   process.kill(team.workerPids[0]!, "SIGKILL");
   await waitFor(async () => (await client.status(alu.id)).lifecycle === "runtime_error", "The crash was not observed");
+  await team.assistantWork();
+  // #705: New and a second restart before she speaks must not erase that outstanding notice.
+  await client.newSession(alu.id);
+  await client.stop(alu.id);
   await team.assistantWork();
   await client.prompt(alu.id, "测试跑完了吗？", "auto", "alu-back");
   const back = await coordinator.request(2);

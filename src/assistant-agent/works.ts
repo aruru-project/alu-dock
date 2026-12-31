@@ -7,12 +7,10 @@ import { ChildMessages } from "../worker/child-messages.js";
 import { WORK_MESSAGE_TYPE, WATCH_NOTICE_TYPE } from "../worker/dock-tools-client.js";
 import type { WorkerHost } from "../worker/worker-shell.js";
 import { firstLine, type WorkNote } from "./status.js";
-
-/** Kept with her conversation: which Works she handed something to or follows, so a restart does not lose track. */
-export const WORKS_STATE_TYPE = "assistant-works";
+import { WORKS_STATE_TYPE } from "./session-records.js";
 
 interface KnownWork extends WorkNote { name: string; onNamedMachine?: boolean; handed?: number; settled?: number }
-interface SavedWorks { works: Record<string, KnownWork>; followed: string[] }
+interface SavedWorks { works: Record<string, KnownWork>; followed: string[]; lost?: string[] }
 
 // The wake-up status is written before the report has a conversation entry ID.
 const receiptSource = (receiptId: string) => `mail:${receiptId}`;
@@ -36,7 +34,8 @@ export class WorkDesk {
   constructor(private readonly host: WorkerHost, private readonly save: (state: SavedWorks) => void) {}
 
   restore(saved: unknown, recovery?: WorkRecovery): void {
-    const { works, followed } = (saved ?? {}) as Partial<SavedWorks>;
+    const { works, followed, lost } = (saved ?? {}) as Partial<SavedWorks>;
+    if (Array.isArray(lost)) this.lost = lost.filter(name => typeof name === "string");
     const restored = new Map(recovery?.children.map((child) => [child.id, child]));
     this.children.restoreFromHost(recovery?.children ?? []);
     for (const [id, work] of Object.entries(works ?? {})) {
@@ -50,6 +49,19 @@ export class WorkDesk {
     }
     for (const child of restored.values()) if (!this.works.has(child.id)) this.works.set(child.id, { name: child.name, owes: this.children.owes(child.id) });
     for (const id of Array.isArray(followed) ? followed : []) if (typeof id === "string") this.followed.add(id);
+  }
+
+  /** Commit an explicit choice before the first message. New keeps the work, not old quotes. */
+  checkpoint(session: SessionManager, reason: "new" | "selection"): void {
+    const state = this.snapshot();
+    if (reason === "new") {
+      for (const [id, { lastSaid, lastSaidSource, ...work }] of this.works) state.works[id] = work;
+    }
+    session.appendCustomEntry(WORKS_STATE_TYPE, state, { durable: true });
+    if (reason !== "new") return;
+    for (const [id, work] of Object.entries(state.works)) this.works.set(id, work);
+    this.forgottenReports.clear();
+    this.forgottenStatuses.clear();
   }
 
   restoreReceipts(recovery: WorkRecovery, receipts: WorkMessageReceipts, checkpoint?: string) {
@@ -201,7 +213,9 @@ export class WorkDesk {
     }
   }
 
-  private persist(): void {
-    this.save({ works: Object.fromEntries(this.works), followed: [...this.followed] });
+  private snapshot(): SavedWorks {
+    return { works: Object.fromEntries(this.works), followed: [...this.followed], ...(this.lost.length ? { lost: this.lost } : {}) };
   }
+
+  private persist(): void { this.save(this.snapshot()); }
 }
