@@ -24,7 +24,8 @@ import type { ObservationDeliverySink, ObservationNotification } from "../core/i
 import { MACHINE_PLATFORMS, MAX_CONTROL_CWD_CHARS, MAX_CONTROL_LINE_BYTES, MAX_INSTANCE_ID_CHARS, MAX_INSTANCE_LIST_RESULT_BYTES, type ControlError, type ControlRequest, type EnsureResult, type MachineDto, type MachinePlatform, ProtocolValidationError } from "./protocol.js";
 import { requestOptionCapabilities, capabilityForRequest, decodeResponseTransfer, parseControlResponse, parseEnsureResult, parseForgetResult, parseHelloReply, parseInstanceSnapshot, parseResponseTransferFrame, ProtocolHelloRejectedError, requiredCapabilities } from "./protocol.js";
 import { encodeJsonLine, JsonLineDecoder } from "./json-lines.js";
-import { boundedInstanceListPage } from "./instance-list-page.js";
+import { existingKeyOwner } from "./assistant-workspaces.js";
+import { boundedInstanceListPage, orderInstanceList } from "./instance-list-page.js";
 import { MainMachineState, reportedRoute, SubHostMachineState, type MachineRouteRecord, type SubHostUpstreamRecord, type TrustedSubHostRecord } from "./machine-state.js";
 import { MachineSettingsState, machineListenerConfiguration, sameMachineListenerConfiguration, type MachineListenerConfiguration, type MachineSettings } from "./machine-settings-state.js";
 import { dockResultForMain, helperAddress, recordForMainHost, requestForNativeHost, snapshotForMain, type MachineRouteIdentity } from "./machine-route-identity.js";
@@ -682,7 +683,7 @@ export class MainMachineController implements RemoteInstanceDirectory {
         this.keyReservations.set(request.params.key, reservation);
         return { kind: "reserved" as const, reservation };
       });
-      if (decision.kind === "owner") return { created: false, instance: decision.owner };
+      if (decision.kind === "owner") return existingKeyOwner(request.params, decision.owner);
       if (decision.kind === "wait") { await decision.released; continue; }
       try {
         const selectedHost = request.params.hostId;
@@ -793,11 +794,11 @@ export class MainMachineController implements RemoteInstanceDirectory {
   async listPage(local: InstanceSnapshot[], params: Extract<ControlRequest, { type: "instance.list" }>['params']): Promise<unknown> {
     // Publish the same directory that resolves client requests, not a durable batch still being adopted.
     const remote = this.currentSnapshots();
-    const all = [...local, ...remote].sort((left, right) => right.createdAt.localeCompare(left.createdAt) || right.id.localeCompare(left.id));
+    const all = orderInstanceList([...local, ...remote]);
     const fingerprint = all.map((item) => `${item.id}:${item.updatedAt}:${item.lifecycle}:${item.eventCursor.sequence}`).join("|");
     if (this.listFingerprint && fingerprint !== this.listFingerprint) this.revision += 1;
     this.listFingerprint = fingerprint;
-    const selected = params.selector === "all" ? all : all.filter((item) => item.lifecycle !== "stopped");
+    const selected = params.selector === "all" ? all : all.filter(item => item.assistant || item.lifecycle !== "stopped");
     const hiddenStopped = params.selector === "all" ? 0 : all.length - selected.length;
     if (params.cursor && (params.cursor.revision !== this.revision || params.cursor.selector !== params.selector)) throw new ProtocolValidationError("stale_cursor", "The work list changed; refresh it and try again");
     const offset = params.cursor?.offset ?? 0;

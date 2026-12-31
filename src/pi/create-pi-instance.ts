@@ -12,6 +12,7 @@ import { projectWorkExecutor } from "../control/catalog-reconcile.js";
 import type { InstanceFactoryInput } from "../control/dock-registry.js";
 import { ProjectTrustCoordinator } from "../control/project-trust.js";
 import { MAX_HISTORY_ITEMS } from "../control/protocol.js";
+import { catalogAssistantKey } from "../core/catalog.js";
 import type { AgentHistoryEntry } from "../core/agent-worker.js";
 import type { DockToolsHostPort } from "../core/dock-tools.js";
 import { ExtensionUiBroker } from "../core/extension-ui-broker.js";
@@ -41,7 +42,7 @@ function workerInit(options: CreatePiInstanceOptions): PiWorkerInitOptions {
     workRecovery: options.workRecovery,
   };
   // Main names the resident even when adopting a conversation from an older installation.
-  if (options.assistant === true) return { ...common, mode: "assistant", initialName: name };
+  if (options.assistant) return { ...common, mode: "assistant", assistantKey: catalogAssistantKey(options), initialName: name };
   return {
     ...common,
     mode: "coding",
@@ -117,7 +118,7 @@ export async function createPiInstance(options: CreatePiInstanceOptions): Promis
       initialHistory,
       dockToolsEnabled,
       workerConfig: init.workerConfig,
-      assistant: assistant ? true : undefined,
+      assistant: options.assistant,
     });
     await runtime.control({ type: "activate" });
     instance.synchronizeModelState();

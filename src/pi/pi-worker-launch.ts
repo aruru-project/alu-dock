@@ -1,6 +1,7 @@
 import { fileURLToPath } from "node:url";
 
 import { MAX_CONTROL_CWD_CHARS, MAX_INSTANCE_NAME_CHARS } from "../control/protocol.js";
+import { parseAssistantKey } from "../core/assistant.js";
 import type { ChildRole } from "../core/dock-tools.js";
 import type { JsonObject } from "../core/json-value.js";
 import { parseWorkRecovery, type WorkRecovery } from "../core/work-progress.js";
@@ -20,6 +21,7 @@ interface WorkInit {
 
 export interface AssistantWorkerInit extends WorkInit {
   mode: "assistant";
+  assistantKey?: string;
 }
 
 interface CodingWorkerInit extends WorkInit {
@@ -73,7 +75,8 @@ export function parsePiWorkerInit(raw: unknown): PiWorkerInitOptions {
   };
   let init: PiWorkerInitOptions;
   if (value.mode === "assistant") {
-    init = { ...common, mode: "assistant" };
+    init = { ...common, mode: "assistant",
+      ...(value.assistantKey === undefined ? {} : { assistantKey: parseAssistantKey(value.assistantKey) }) };
   } else if (value.mode === "coding") {
     if (typeof value.projectTrusted !== "boolean") throw new Error("Worker init project trust is invalid");
     if (value.parentConversation !== undefined && value.parentConversation !== true) throw new Error("Worker parent conversation flag is invalid");

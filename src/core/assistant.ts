@@ -8,13 +8,21 @@
  * fields they do not know, so a newer Main can add to them.
  */
 
+import { truncateWithEllipsis } from "./bounded-text.js";
 import { MODEL_SPEED_TIERS, type ModelSpeedTier } from "./model-speed.js";
-import { MAX_INSTANCE_DISPLAY_NAME_CHARS } from "./instance-display-name.js";
+import { MAX_INSTANCE_DISPLAY_NAME_CHARS, MAX_INSTANCE_KEY_CHARS } from "./instance-display-name.js";
 import { workMessageInfo } from "./work-message.js";
 import type { WorkMessageInfo } from "./instance-dto.js";
 
 export const DEFAULT_ASSISTANT_DISPLAY_NAME = "alu";
 export const DEFAULT_ASSISTANT_KEY = "default";
+
+/** Preserve the complete distinguishing label even when the owner's name fills the field. */
+export function assistantWorkName(name: string, key: string): string {
+  if (key === DEFAULT_ASSISTANT_KEY) return name;
+  const suffix = ` · ${key}`;
+  return truncateWithEllipsis(name, MAX_INSTANCE_DISPLAY_NAME_CHARS - suffix.length)! + suffix;
+}
 
 /** The two texts the owner and the assistant edit: who she is, and what the owner told her by hand. */
 export const ASSISTANT_DOCUMENTS = ["persona", "notes"] as const;
@@ -127,6 +135,13 @@ export interface AssistantHandoffSettings {
   /** The entire writing instruction; conversation and previous record are supplied separately. */
   prompt: string;
 }
+/** A plugin can prepare these chat defaults alongside its own persona.md and extensions.json. */
+export interface AssistantWorkspaceOptions {
+  model?: AssistantModelRef;
+  maxReplyTokens?: number;
+  handoff?: AssistantHandoffSettings;
+}
+
 export interface AssistantSettings {
   /** Enabled assistant keys only. Absent on older Hosts, where only default exists. */
   memorySources?: string[];
@@ -577,6 +592,18 @@ function parseHandoffSettings(input: unknown, field: string, closed: boolean): A
   return { startTokens, keepRecentTokens, prompt };
 }
 
+export function parseAssistantWorkspaceOptions(input: unknown): AssistantWorkspaceOptions {
+  return question(() => {
+    const value = record(input, "assistant.json");
+    only(value, ["model", "maxReplyTokens", "handoff"], "assistant.json");
+    return {
+      ...(value.model === undefined ? {} : { model: modelRef(value.model, "model", true) }),
+      ...(value.maxReplyTokens === undefined ? {} : { maxReplyTokens: count(value.maxReplyTokens, "maxReplyTokens", Number.MAX_SAFE_INTEGER, 1) }),
+      ...(value.handoff === undefined ? {} : { handoff: parseHandoffSettings(value.handoff, "handoff", true) }),
+    };
+  });
+}
+
 function assistantDisplayName(value: unknown): string {
   if (typeof value !== "string" || !value.trim()) fail("请填写助手的名字；这次没有保存。");
   const name = (value as string).trim();
@@ -586,8 +613,8 @@ function assistantDisplayName(value: unknown): string {
 }
 
 function assistantKey(input: unknown, field: string): string {
-  const key = text(input, field, MAX_ASSISTANT_ID_CHARS, 1);
-  if (key.trim() !== key || /[\u0000-\u001f\u007f-\u009f]/u.test(key)) fail("助手标签不能有首尾空格或控制字符，请修改后重试。");
+  const key = text(input, field, MAX_INSTANCE_KEY_CHARS, 1);
+  if (key.trim() !== key || /[\uD800-\uDFFF]/u.test(key) || /[\u0000-\u001f\u007f-\u009f]/u.test(key)) fail("助手标签不能有首尾空格或控制字符，请修改后重试。");
   return key;
 }
 

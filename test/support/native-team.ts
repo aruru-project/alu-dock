@@ -161,8 +161,10 @@ export function nativeTeamHost(root: string, options: NativeTeamOptions) {
     /** Simulate a temporary memory-service outage without stopping the Host or Workers. */
     async stopAssistantService(): Promise<void> { await assistantService?.stop(); },
     async assistantWork() {
-      await waitFor(async () => (await team.client!.list()).some((work) => work.assistant && work.lifecycle === "active"), "Main did not open its resident assistant");
-      return (await team.client!.list()).find((work) => work.assistant && work.lifecycle === "active")!;
+      const current = async () => (await team.client!.list()).find(work =>
+        work.assistant && (work.assistantKey ?? "default") === "default" && work.lifecycle === "active");
+      await waitFor(async () => !!await current(), "Main did not open its default assistant");
+      return (await current())!;
     },
   };
   return team;

@@ -3,6 +3,7 @@ import type { ModelRuntime } from "@earendil-works/pi-coding-agent";
 
 import {
   ASSISTANT_CONTEXT_DEFAULT_SPAN,
+  DEFAULT_ASSISTANT_KEY,
   ASSISTANT_DOCUMENTS,
   ASSISTANT_MEMORY_STATES,
   ASSISTANT_MEMORY_TOPICS,
@@ -185,7 +186,7 @@ export function memoryTools({ port, recorder, models, confirm }: MemoryToolsCont
     {
       name: "assistant_memory",
       label: "Memories",
-      description: "Your memories of your owner and the two of you. add: remember something new. rewrite: correct what a memory says. retire: set aside one that is no longer true; the background will not record it again from what was said before. forget: forget one when your owner asks; the words it came from, what was said in answer to them and the request to forget it are not found by searches either, the timeline lines covering them are forgotten with it, and the background will not record it again. Other places that happen to mention the same thing stay as they are. restore: bring back a retired or forgotten one, with everything that went with it. resident: whether it is loaded at the start of every session. get: one memory with where it came from and how it changed. list: memories by topic, state or keywords, newest first. settings: which model and speed keep your memories in the background and how that is going. set_model: change that model when your owner asks. set_speed: change the background speed only when your owner asks; never raise it on your own. It does not change chat speed. reorganize: start over with the chosen model when your owner asks: what the background made and nobody touched is set aside (each can be restored), the timeline it wrote is cleared, and every conversation is read again; your owner is asked to confirm first. Use this tool when your owner asks you to remember or forget something, or when something is clearly worth remembering. What you start from is loaded anew when this Work is reopened or reloaded and when an older part of this conversation is handed over; until then you know what you changed from this conversation.",
+      description: "Your memories of your owner and the two of you. add: remember something new. rewrite: correct what a memory says. retire: set aside one that is no longer true; the background will not record it again from what was said before. forget: forget one when your owner asks; the words it came from, what was said in answer to them and the request to forget it are not found by searches either, the timeline lines covering them are forgotten with it, and the background will not record it again. Other places that happen to mention the same thing stay as they are. restore: bring back a retired or forgotten one, with everything that went with it. resident: whether it is loaded at the start of every session. get: one memory with where it came from and how it changed. list: memories by topic, state or keywords, newest first. settings: which model and speed keep your memories in the background and how that is going. set_model: change that model when your owner asks. set_speed: change the background speed only when your owner asks; never raise it on your own. It does not change chat speed. reorganize: start over with the chosen model when your owner asks: what the background made and nobody touched is set aside (each can be restored), only the selected conversation periods and their timeline entries are rebuilt, never opt-out periods; your owner is asked to confirm first. Use this tool when your owner asks you to remember or forget something, or when something is clearly worth remembering. What you start from is loaded anew when this Work is reopened or reloaded and when an older part of this conversation is handed over; until then you know what you changed from this conversation.",
       parameters: MEMORY_SCHEMA,
       execute: async (_id: string, params: { action: string; id?: string; topic?: AssistantMemoryTopic; text?: string; resident?: boolean; sources?: Array<{ sessionId: string; entryId: string }>; state?: AssistantMemoryState; query?: string; cursor?: string; model?: string; speed?: ModelSpeedTier }) => {
         const needId = (): string => {
@@ -224,11 +225,11 @@ export function memoryTools({ port, recorder, models, confirm }: MemoryToolsCont
           if (!extractionModel) throw new Error("No model keeps your memories yet. Ask your owner which one to use, set it with set_model, then start over.");
           known(extractionModel);
           // Starting over sets aside what the background made: the owner says yes first, as in the client.
-          const confirmed = await confirm("从头整理记忆？", `助手会用 ${extractionModel.provider}/${extractionModel.id} 把所有对话从头读一遍：后台整理出、没人改过的记忆挪进「已作废」（可以逐条恢复），后台写的时间线清掉重写；你写过、改过的，和她按你吩咐记下的都留着。读完之前，她能查到的记忆还不全；花费大致等于当初整理这些对话的总和。`);
+          const confirmed = await confirm("从头整理记忆？", `助手会用 ${extractionModel.provider}/${extractionModel.id} 重读勾选范围内的对话，不补读未勾选期间的内容。这个范围里，后台整理出、没人改过的记忆会挪进「已作废」（可以逐条恢复），后台写的时间线清掉重写；你写过、改过的，和她按你吩咐记下的都留着。读完之前，她能查到的记忆还不全；花费大致等于当初整理这些对话的总和。`);
           if (!confirmed) return { content: [{ type: "text", text: "Your owner did not confirm. Nothing was changed." }], details: { confirmed: false } };
           const result = await port.call({ op: "reorganize", extractionModel });
           return {
-            content: [{ type: "text", text: `Started over with ${result.extractionModel.provider}/${result.extractionModel.id}: ${result.retiredMemories} memor${result.retiredMemories === 1 ? "y" : "ies"} the background made were set aside among the retired, ${result.removedLines} timeline line(s) it wrote were cleared, and every conversation is being read again. Until that is done, fewer memories are loaded with what you start from.` }],
+            content: [{ type: "text", text: `Started over with ${result.extractionModel.provider}/${result.extractionModel.id}: ${result.retiredMemories} memor${result.retiredMemories === 1 ? "y" : "ies"} the background made were set aside among the retired, ${result.removedLines} timeline line(s) it wrote were cleared, and the selected periods are being read again. Until that is done, fewer memories are loaded with what you start from.` }],
             details: { confirmed: true, ...result },
           };
         }
@@ -300,7 +301,7 @@ function optional<K extends string>(key: K, value: string | undefined): Partial<
 }
 
 function where(session: AssistantSessionInfo): string {
-  return [session.name ? `"${session.name}"` : undefined, session.cwd, session.machine].filter((part) => part !== undefined).join(" · ");
+  return [`assistant label: ${JSON.stringify(session.assistantKey ?? DEFAULT_ASSISTANT_KEY)}`, session.name ? `"${session.name}"` : undefined, session.cwd, session.machine].filter((part) => part !== undefined).join(" · ");
 }
 
 const SPEAKERS: Record<AssistantEntry["kind"], string> = {
@@ -373,7 +374,7 @@ function renderMemoryDetail(detail: AssistantMemoryDetail): string {
     `Since ${memory.createdAt}; last changed ${memory.updatedAt} by ${memory.author}.`,
     ...(memory.supersededBy === undefined ? [] : [`Merged into #${memory.supersededBy}.`]),
     memory.sources.length === 0 ? "Where it was said: not recorded." : `Where it was said (${memory.sourceCount}):`,
-    ...memory.sources.map((source) => `- ${source.at} sessionId=${source.sessionId} entryId=${source.entryId}`),
+    ...memory.sources.map((source) => `- ${source.at} assistant label: ${JSON.stringify(source.assistantKey ?? DEFAULT_ASSISTANT_KEY)} sessionId=${source.sessionId} entryId=${source.entryId}`),
     ...(detail.history.length === 0 ? [] : ["Changes, newest first:", ...detail.history.map((change) => `- ${change.at} ${change.author} ${change.action}${change.text === undefined ? "" : `: ${change.text}`}`)]),
   ].join("\n");
 }

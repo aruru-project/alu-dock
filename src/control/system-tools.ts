@@ -16,7 +16,7 @@ export async function readDockSystem(port: SystemPort, input: SystemToolRequest,
 /** Both local and Main tools use the canonical catalog/default and create application boundaries. */
 export async function createDockSystem(port: SystemPort, input: DockCreateInput, hostId?: string): Promise<DockToolsResult> {
   if (input.saveDefault && input.systemId === undefined) throw new Error("Saving requires an explicit systemId.");
-  if (input.assistant === true) throw new Error("常驻助手只有一个，由 Main 自动打开。请用 dock_list 找到助手，或去掉助手选择来创建普通 Work；这次没有创建。");
+  if (input.assistant === true) throw new Error("普通 Work 不能指定为助手。请用 dock_list 找到助手，或去掉助手选择来创建普通 Work；这次没有创建。");
   // The starting model and thinking level ride in the same Worker configuration as the system; the target Host still applies its directory default.
   const starting: JsonObject = {
     ...(input.model === undefined ? {} : { model: { provider: input.model.provider, id: input.model.id } }),

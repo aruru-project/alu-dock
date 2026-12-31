@@ -447,6 +447,11 @@ export class DockClient {
     return (await this.request("instance.create", params, workerConfig === undefined ? "instance.catalog" : WORKER_CONFIG_CAPABILITY, parseCreateResult)).instance;
   }
   ensure(key:string,cwd:string,name?:string,operationId=this.createRequestId(),trust?:{challengeId:string;decision:ProjectTrustChoice},hostId?:string):Promise<EnsureResult>{return this.request("instance.ensure",{operationId,key,cwd,name,hostId,trustChallengeId:trust?.challengeId,projectTrustDecision:trust?.decision},INSTANCE_KEYS_CAPABILITY,parseEnsureResult);}
+  /** Register or retrieve a resident assistant in an existing, dedicated directory on Main.
+   * The key is an address, not a role: ordinary Works never become assistants through this call. */
+  ensureAssistant(key: string, cwd: string, operationId = this.createRequestId()): Promise<EnsureResult> {
+    return this.request("instance.ensure", { operationId, key, cwd, assistant: true }, INSTANCE_KEYS_CAPABILITY, parseEnsureResult);
+  }
   async getByKey(key:string):Promise<InstanceSnapshot|undefined>{const result:KeyLookupResult=await this.request("instance.get_by_key",{key},INSTANCE_KEYS_CAPABILITY,parseKeyLookupResult);return result.instance??undefined;}
   adopt(sessionFile:string,name?:string,operationId=this.createRequestId(),trust?:{challengeId:string;decision:ProjectTrustChoice},hostId?:string):Promise<AdoptResult>{return this.request("instance.adopt",{operationId,sessionFile,name,hostId,trustChallengeId:trust?.challengeId,projectTrustDecision:trust?.decision},"session.adopt.v1",parseCreateResult);}
   async list(selector: "actionable" | "all" = "all"): Promise<InstanceSnapshot[]> {

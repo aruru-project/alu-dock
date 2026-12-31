@@ -18,7 +18,7 @@ import { CHILD_MODELS_CAPABILITY, MODEL_CAPABILITIES_CAPABILITY, MODEL_VISIBILIT
 import { ModelVisibilityError, type ModelVisibilityPort } from "./model-visibility.js";
 import type { ChildModelsEditor, ChildModelsSource } from "./child-models.js";
 import { AssistantError, type AssistantHostPort, type AssistantRequest } from "../core/assistant.js";
-import { ASSISTANT_CAPABILITY, INSTANCE_ASSISTANT_CAPABILITY } from "./protocol.js";
+import { ASSISTANT_CAPABILITY, ASSISTANT_WORKSPACES_CAPABILITY, INSTANCE_ASSISTANT_CAPABILITY } from "./protocol.js";
 import { createHash, randomUUID } from "node:crypto";
 import type { Stats } from "node:fs";
 import { chmod, lstat, mkdir, unlink } from "node:fs/promises";
@@ -285,7 +285,8 @@ export class DockHost {
     if (!this.childModelsEditor) capabilities.delete(CHILD_MODELS_CAPABILITY);
     if (!this.modelCapabilities) capabilities.delete(MODEL_CAPABILITIES_CAPABILITY);
     if (!this.assistant) capabilities.delete(ASSISTANT_CAPABILITY);
-    // She is resident on Main; creating another assistant is no longer a client capability.
+    if (!this.assistant || !this.registry.supportsAssistantWorkspaces) capabilities.delete(ASSISTANT_WORKSPACES_CAPABILITY);
+    // An ordinary Work's creation flags and directory defaults never grant the assistant role.
     capabilities.delete(INSTANCE_ASSISTANT_CAPABILITY);
     if (!this.instanceManager.hasRemoteDirectory()) capabilities.delete(MACHINES_CAPABILITY);
     this.capabilities = capabilities;
@@ -668,7 +669,7 @@ export class DockHost {
         if (missing.length > 0) {
           terminal = true;
           this.sendHelloError(socket, hello.requestId, "capability_missing", missing.includes(INSTANCE_ASSISTANT_CAPABILITY)
-            ? "常驻助手只有一个，由 Main 自动打开。请从工作列表打开助手；新建普通 Work 时请去掉助手选择。"
+            ? "普通 Work 不能指定为助手。请从工作列表打开助手；新建普通 Work 时请去掉助手选择。"
             : "Required capabilities are unavailable", { missing: [...missing].sort() });
           return;
         }
@@ -1476,6 +1477,9 @@ export class DockHost {
       case "assistant.settings.set": {
         const { operationId, ...settings } = request.params;
         return this.operationLedger.run(operationId, request.type, request.params, async () => {
+          if (settings.memorySource && !this.registry.hasAssistant(settings.memorySource.key)) {
+            throw new ProtocolValidationError("invalid_request", "没有找到这位助手。请从已注册的助手中选择。");
+          }
           const saved = await assistant.request({ op: "settings_set", ...settings }, { owner: true });
           if (settings.displayName !== undefined && saved.displayName !== undefined) this.registry.setAssistantDisplayName(saved.displayName);
           return saved;

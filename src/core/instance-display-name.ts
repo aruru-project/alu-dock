@@ -3,6 +3,7 @@ import { basename } from "node:path";
 import type { InstanceExecution, InstanceLifecycle } from "./instance-dto.js";
 
 export const MAX_INSTANCE_DISPLAY_NAME_CHARS = 256;
+export const MAX_INSTANCE_KEY_CHARS = 128;
 export const MAX_CWD_FALLBACK_DISPLAY_NAME_CHARS = 20;
 
 const SAFE_EXPLICIT_CHARACTER = /[\p{L}\p{M}\p{N}_-]/u;

@@ -119,6 +119,7 @@ export class InstanceManager {
       const ensureLocal = () => this.registry.ensure({
         operationId: request.params.operationId,
         key: request.params.key,
+        assistant: request.params.assistant,
         cwd: request.params.cwd,
         name: request.params.name,
         trustChallengeId: request.params.trustChallengeId,

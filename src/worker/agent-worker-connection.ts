@@ -6,7 +6,7 @@ import type { DockToolsHostPort, DockToolsRequest } from "../core/dock-tools.js"
 import type { AttachmentAccessRequest, InstanceAttachmentHostPort } from "../core/instance-attachments.js";
 import type { AgentCleanupResult, AgentCommandPreflightResult, AgentEvent, AgentInvokeOptions, AgentModelStateObservation, AgentRequest, AgentWorkerConnection as AgentWorkerConnectionPort, AgentWorkerControl, AgentWorkerState } from "../core/agent-worker.js";
 import type { WorkerIncidentRecorder } from "../core/worker-incident.js";
-import { parseAssistantRequest, type AssistantHostPort } from "../core/assistant.js";
+import { DEFAULT_ASSISTANT_KEY, parseAssistantRequest, type AssistantHostPort } from "../core/assistant.js";
 import { answerModelQuestion, type ModelHostPort } from "../model-service/service-process.js";
 import { AgentMutationEffectUnknownError, AgentQueryTimeoutError, AgentStartupTimeoutError, AgentUnavailableBeforeEffectError, keepsConversationInbox } from "../core/agent-worker.js";
 import { piWorkerLaunch, type PiWorkerInitOptions } from "../pi/pi-worker-launch.js";
@@ -304,9 +304,14 @@ export class AgentWorkerConnection implements AgentWorkerConnectionPort {
         result = await this.handleModelCall(callId, args);
       } else if (capability === "dock.assistant") {
         const port = this.options.assistantHostPort;
-        if (!port) throw new Error("This Work was not opened as the assistant");
-        // The Host names the Work; a Worker cannot record into another Work's name.
-        result = await port.request(parseAssistantRequest(args.request), { workId: this.identity.instanceId });
+        const { init } = this.options;
+        if (!port || init.mode !== "assistant") throw new Error("This Work was not opened as the assistant");
+        // Only the Host's launch data determines whose conversation, settings and permissions apply.
+        const assistantKey = init.assistantKey ?? DEFAULT_ASSISTANT_KEY;
+        result = await port.request(parseAssistantRequest(args.request), {
+          workId: this.identity.instanceId, assistantKey,
+          ...(assistantKey === DEFAULT_ASSISTANT_KEY ? {} : { workspace: init.cwd }),
+        });
       } else {
         result = await this.options.attachmentHostPort.accessAttachments(this.identity.instanceId, args.request as AttachmentAccessRequest);
       }

@@ -1,4 +1,5 @@
 import {
+  catalogAssistantKey,
   type CatalogInstanceRecord,
   type CatalogProjection,
   validateCatalogProjection,
@@ -116,7 +117,7 @@ export function catalogSnapshotFromRecord(
     id: record.id,
     creationOperationId: record.creationOperationId,
     ...(record.parentId === undefined ? {} : { parentId: record.parentId }),
-    ...(record.assistant ? { assistant: true as const } : {}),
+    ...(record.assistant ? { assistant: true as const, assistantKey: catalogAssistantKey(record) } : {}),
     ...(record.key === undefined ? {} : { key: record.key }),
     ...(record.name === undefined ? {} : { name: record.name }),
     displayName: projectInstanceDisplayName(record),
@@ -131,7 +132,7 @@ export function catalogSnapshotFromRecord(
     ...(record.interruption === undefined ? {} : { interruption: structuredClone(record.interruption) }),
     pending: { steering: 0, followUp: 0, total: record.pendingCount },
     executor: {
-      ...projectWorkExecutor(record.assistant === true),
+      ...projectWorkExecutor(!!record.assistant),
       piSessionId: record.piSessionId,
       ...(sessionFile === undefined ? {} : { sessionFile }),
       ...(record.model === undefined ? {} : { model: { ...record.model } }),

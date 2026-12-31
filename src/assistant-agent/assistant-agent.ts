@@ -26,6 +26,9 @@ import {
   type ClearedAgentQueue,
   type ThinkingLevel,
 } from "../core/agent-worker.js";
+import { readAssistantWorkspace } from "../assistant/workspace.js";
+import { DEFAULT_ASSISTANT_HANDOFF, DEFAULT_ASSISTANT_KEY, type AssistantWorkspaceOptions } from "../core/assistant.js";
+import { limitReply } from "./reply-length.js";
 import { ASSISTANT_EXTENSIONS_FILE } from "../assistant/extensions-config.js";
 import { ASSISTANT_CLIENT_IDENTITY } from "../core/assistant-identity.js";
 import { MAX_TEXT_CHARS } from "../core/instance-dto.js";
@@ -137,7 +140,9 @@ export async function createAssistantAgent(
     : SessionManager.open(resolve(init.sessionFile), sessionDir, cwd);
   if (init.initialName !== undefined && session.getSessionName() !== init.initialName) session.appendSessionInfo(init.initialName);
   const attachmentContextKey = await loadAttachmentContextKey(agentDir);
-  const her = new AssistantAgent(cwd, host, { call: assistant }, models, settings, session, attachmentContextKey, builtins, modelSpeed, init.workRecovery);
+  const tagged = (init.assistantKey ?? DEFAULT_ASSISTANT_KEY) !== DEFAULT_ASSISTANT_KEY;
+  const her = new AssistantAgent(cwd, host, { call: assistant }, models, settings, session, attachmentContextKey, builtins, modelSpeed, tagged, init.workRecovery);
+  await her.loadWorkspace(true);
   await her.chooseStartingModel(init.workerConfig?.model, init.sessionFile === undefined, init.workerConfig?.persistent === true);
   await her.loadExtensions("startup");
   her.refreshSkills();
@@ -156,6 +161,7 @@ class AssistantAgent implements WorkerAgent {
   private readonly skills: AgentSkills;
   private readonly workTools: AgentTool[];
   private model: Model<Api> | undefined;
+  private workspace: AssistantWorkspaceOptions = {};
   private thinkingLevel: ThinkingLevel = "off";
   private runOperationId: string | undefined;
   private readonly queue: QueuedInput[] = [];
@@ -181,6 +187,7 @@ class AssistantAgent implements WorkerAgent {
     private readonly attachmentContextKey: Uint8Array,
     builtins: AssistantBuiltinExtensions,
     private readonly modelSpeed: ModelSpeedRuntime,
+    private readonly tagged: boolean,
     workRecovery?: WorkRecovery,
   ) {
     this.unsubscribeSpeedSupport = modelSpeed.onSupportChanged(data => this.publish({ type: "settings.changed", data }));
@@ -226,7 +233,13 @@ class AssistantAgent implements WorkerAgent {
     const opening = new AssistantOpening(port, notify);
     const engine: AssistantSession = new AssistantSession({
       sessionManager: session, settingsManager: settings, modelRuntime: models,
-      identity: ASSISTANT_CLIENT_IDENTITY, wrapPayload: hook => modelSpeed.wrap(hook),
+      identity: ASSISTANT_CLIENT_IDENTITY,
+      wrapPayload: hook => {
+        const wrapped = modelSpeed.wrap(hook);
+        const limit = this.workspace.maxReplyTokens;
+        // Pi supplies its agent hook for chat, not for writing a handoff.
+        return hook && limit ? limitReply(wrapped, limit) : wrapped;
+      },
       selection: () => ({ model: signal.aborted ? undefined : this.model, thinkingLevel: this.thinkingLevel }),
       tools: [
         ...(host.attachments === undefined ? [] : dockAttachmentTools(host.attachments) as AgentTool[]),
@@ -255,7 +268,9 @@ class AssistantAgent implements WorkerAgent {
       },
       forgottenSince: since => this.forgottenSince(port, since),
       handoff: {
-        settings: async () => (await port.call({ op: "settings_get" })).handoff,
+        settings: async () => this.tagged
+          ? this.workspace.handoff ?? DEFAULT_ASSISTANT_HANDOFF
+          : (await port.call({ op: "settings_get" })).handoff,
         status: text => {
           if (!signal.aborted) void host.call("ui.setStatus", { key: HANDOFF_STATUS_KEY, ...(text === undefined ? {} : { text }) }).catch(() => {});
         },
@@ -270,6 +285,17 @@ class AssistantAgent implements WorkerAgent {
 
   get persistedName(): string | undefined { return this.session.getSessionName(); }
 
+  async loadWorkspace(starting: boolean): Promise<void> {
+    try {
+      this.workspace = await readAssistantWorkspace(this.cwd);
+    } catch (error) {
+      // A third party's initial model must not silently fall back to another account.
+      // A pre-existing, unrelated file cannot keep Main's default assistant from starting.
+      if (starting && this.tagged) throw error;
+      this.tell(`${(error as Error).message} 这次继续使用之前的配置。`, "warning");
+    }
+  }
+
   async loadExtensions(reason: "startup" | "reload"): Promise<void> {
     try {
       let missing = false;
@@ -280,7 +306,7 @@ class AssistantAgent implements WorkerAgent {
       }
       // An existing file is independent of the memory service. Only absence needs confirmation:
       // Main may still be migrating the former SQLite settings before its service becomes ready.
-      if (missing) await this.port.call({ op: "info" });
+      if (missing && !this.tagged) await this.port.call({ op: "info" });
     } catch {
       this.tell("暂时无法确认助手扩展配置，现有工具没有改变。请检查 Main 的配置文件和助手服务日志后 Reload。", "warning");
       return;
@@ -450,6 +476,7 @@ class AssistantAgent implements WorkerAgent {
   private async reloadResources(operationId: string): Promise<void> {
     // Finish earlier writes before Main starts counting from the reloaded conversation.
     await this.current.recorder.sync();
+    await this.loadWorkspace(false);
     await this.models.refresh({ allowNetwork: false });
     const previous = this.model;
     const selected = previous ?? this.conversationChoice().model;
@@ -894,7 +921,7 @@ class AssistantAgent implements WorkerAgent {
     } else {
       const provider = this.settings.getDefaultProvider(), modelId = this.settings.getDefaultModel();
       const fromSettings = provider === undefined || modelId === undefined ? undefined : this.models.getModel(provider, modelId);
-      this.model = await resolvePiStartingModel(chosen, this.models) ?? fromSettings ?? (await this.models.getAvailable())[0];
+      this.model = await resolvePiStartingModel(this.tagged ? this.workspace.model : chosen, this.models) ?? fromSettings ?? (await this.models.getAvailable())[0];
     }
     const level = (THINKING_LEVELS as readonly string[]).includes(recorded.thinkingLevel) && !fresh
       ? recorded.thinkingLevel as ThinkingLevel

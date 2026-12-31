@@ -1,3 +1,5 @@
+import { DEFAULT_ASSISTANT_KEY, parseAssistantKey } from "./assistant.js";
+import { MAX_INSTANCE_KEY_CHARS } from "./instance-display-name.js";
 import { parseWorkProgress, type WorkProgress } from "./work-progress.js";
 import type { InstanceExecution, InstanceLifecycle, LastRunResult } from "./managed-instance.js";
 import type { ChildRole } from "./dock-tools.js";
@@ -39,9 +41,9 @@ export interface CatalogInterruption {
   at: string;
 }
 
-/** An interrupted child keeps its file; an inactive top-level Work still permits explicit “Open as new”. */
-export function reservesSessionFile(work: { lifecycle: InstanceLifecycle; parentId?: string }): boolean {
-  return work.lifecycle === "active" || work.lifecycle === "stopping"
+/** Interrupted children and resident assistants keep their file; other top-level Works permit “Open as new”. */
+export function reservesSessionFile(work: Pick<CatalogInstanceRecord, "lifecycle" | "parentId" | "assistant">): boolean {
+  return !!work.assistant || work.lifecycle === "active" || work.lifecycle === "stopping"
     || (work.parentId !== undefined && work.lifecycle !== "stopped");
 }
 
@@ -56,8 +58,9 @@ export interface CatalogInstanceRecord {
   childGrant?: { role: ChildRole; allowedTools?: string[]; mainParent?: true };
   /** Parent-message numbers only; the Worker owns the words in its session. */
   workProgress?: WorkProgress;
-  /** Opened as the personal assistant (card #295); a reopen keeps it. */
-  assistant?: true;
+  /** Pre-registration assistants (including legacy keyed Works) belong to the default migration.
+   * Only Main's explicit registration binds an instance key to an assistant workspace. */
+  assistant?: true | "registered";
   id: string;
   creationOperationId: string;
   key?: string;
@@ -184,6 +187,10 @@ export function validateInstanceStateInvariant(value: {
   if (!value.admissionPending && value.admissionOperationId !== undefined) throw new Error("Admission operation exists without an intent");
 }
 
+export function catalogAssistantKey(record: Pick<CatalogInstanceRecord, "assistant" | "key">): string | undefined {
+  return record.assistant === "registered" ? record.key : record.assistant ? DEFAULT_ASSISTANT_KEY : undefined;
+}
+
 export function validateCatalogRecord(record: CatalogInstanceRecord): void {
   requiredBoundedText(record.id, 128, "Catalog instance ID");
   requiredBoundedText(record.creationOperationId, 128, "Catalog creation operation ID");
@@ -217,13 +224,15 @@ export function validateCatalogRecord(record: CatalogInstanceRecord): void {
     if (!record.parentId) throw new Error("Only a child Work has parent-message progress");
     parseWorkProgress(record.workProgress);
   }
-  if (record.assistant !== undefined && record.assistant !== true) throw new Error("Catalog assistant mark must be true when present");
+  if (record.assistant === "registered") {
+    if (parseAssistantKey(record.key) === DEFAULT_ASSISTANT_KEY) throw new Error("Main owns the default assistant");
+  } else if (record.assistant !== undefined && record.assistant !== true) throw new Error("Invalid catalog assistant role");
   if (record.mainIdentity !== undefined) {
     if (record.parentId === undefined) throw new Error("Only a child Work has a parent-facing identity");
     requiredBoundedText(record.mainIdentity.child, 128, "Child ID on Main");
     if (record.mainIdentity.parent !== undefined) requiredBoundedText(record.mainIdentity.parent, 128, "Parent ID on Main");
   }
-  if (record.assistant === true && record.parentId !== undefined) throw new Error("A child Work cannot be the assistant");
+  if (record.assistant && record.parentId !== undefined) throw new Error("A child Work cannot be the assistant");
   if (record.workerConfig !== undefined) cloneWorkerConfig(record.workerConfig, "Catalog Worker configuration");
   if (record.modelSpeed !== undefined) parseModelSpeedSelection(record.modelSpeed);
   timestamp(record.createdAt, "Catalog createdAt");
@@ -315,7 +324,7 @@ export function validateCatalogProjection(projection: CatalogProjection): void {
 }
 
 export function validateInstanceKey(value: string): void {
-  requiredBoundedText(value, 128, "Catalog instance key");
+  requiredBoundedText(value, MAX_INSTANCE_KEY_CHARS, "Catalog instance key");
 }
 
 function requiredBoundedText(value: string, limit: number, label: string): void {

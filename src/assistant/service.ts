@@ -20,7 +20,7 @@ import {
   type AssistantResultFor,
   type AssistantSource,
 } from "../core/assistant.js";
-import type { AssistantDocuments } from "./documents.js";
+import { AssistantDocuments } from "./documents.js";
 import type { AssistantExtraction } from "./extraction.js";
 import { localSpan, localTime } from "../core/local-time.js";
 import type { AssistantMemories } from "./memories.js";
@@ -49,6 +49,8 @@ const SHARED_WRITES: readonly AssistantRequest["op"][] = [
  * behind another. Memories are few enough to be listed on this thread.
  */
 export class AssistantCore {
+  private readonly workspaceDocuments = new Map<string, AssistantDocuments>();
+
   constructor(
     private readonly documents: AssistantDocuments,
     private readonly store: AssistantStore,
@@ -78,16 +80,16 @@ export class AssistantCore {
       }
     }
     switch (request.op) {
-      case "info": return { workspacePath: this.workspacePath, maxDocumentBytes: MAX_ASSISTANT_DOCUMENT_BYTES, maxMemoryChars: MAX_ASSISTANT_MEMORY_CHARS, maxEpisodeChars: MAX_ASSISTANT_EPISODE_CHARS, extraction: this.extraction.status() };
-      case "load": return this.preview(key);
+      case "info": return { workspacePath: source.workspace ?? this.workspacePath, maxDocumentBytes: MAX_ASSISTANT_DOCUMENT_BYTES, maxMemoryChars: MAX_ASSISTANT_MEMORY_CHARS, maxEpisodeChars: MAX_ASSISTANT_EPISODE_CHARS, extraction: this.extraction.status() };
+      case "load": return this.preview(key, this.documentsFor(source));
       case "recorded": return this.store.recorded(request.sessionId);
       case "forgotten": return this.store.forgotten(request.sessionId, request.fromEntryId);
       case "record": return this.store.record(request.session, request.entries, request.throughEntryId, source);
       case "search": return this.readers.search(request, signal);
       case "context": return this.readers.context(request, signal);
-      case "document_get": return this.documents.get(request.document);
-      case "document_set": return this.documents.set(request.document, request.text, request.baseRevision);
-      case "document_edit": return this.documents.edit(request.document, request.oldText, request.newText);
+      case "document_get": return this.documentsFor(source).get(request.document);
+      case "document_set": return this.documentsFor(source).set(request.document, request.text, request.baseRevision);
+      case "document_edit": return this.documentsFor(source).edit(request.document, request.oldText, request.newText);
       case "memory_list": { const { op: _op, ...list } = request; return this.memories.list(list); }
       case "memory_get": return this.memories.get(request.id);
       case "memory_add": { const { op: _op, ...add } = request; return this.memories.add(add, author); }
@@ -99,6 +101,20 @@ export class AssistantCore {
       case "settings_set": return this.setSettings(request);
       case "reorganize": return this.extraction.reorganize(request.extractionModel);
     }
+  }
+
+  /** Keep the original files in Main's state directory; a registered Work reads and
+   * edits only the documents in its Host-supplied workspace. Never use a recorded cwd. */
+  private documentsFor(source: AssistantSource): AssistantDocuments {
+    if (!source.assistantKey || source.assistantKey === DEFAULT_ASSISTANT_KEY) return this.documents;
+    const path = source.workspace;
+    if (!path) throw new AssistantError("assistant_unavailable", "没有找到助手的工作目录。请检查注册信息后重启这位助手。");
+    let documents = this.workspaceDocuments.get(path);
+    if (!documents) {
+      documents = new AssistantDocuments(path, true);
+      this.workspaceDocuments.set(path, documents);
+    }
+    return documents;
   }
 
   private settings(): AssistantSettings {
@@ -126,9 +142,9 @@ export class AssistantCore {
    * Exactly what a new assistant session loads: the persona, the owner's notes, the memories loaded
    * every session, the last week of her timeline, and how to recall more.
    */
-  private async preview(key: string): Promise<AssistantPreview> {
+  private async preview(key: string, documents: AssistantDocuments): Promise<AssistantPreview> {
     const loaded = this.now();
-    const [persona, notes] = await Promise.all([this.documents.get("persona"), this.documents.get("notes")]);
+    const [persona, notes] = await Promise.all([documents.get("persona"), documents.get("notes")]);
     const parts = [persona.text.trim()];
     if (notes.text.trim().length > 0) {
       parts.push(`## 主人亲手写的设定\n\n这些是主人亲手写下的事实和规矩，和别的说法冲突时以这里为准。\n\n${notes.text.trim()}`);

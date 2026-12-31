@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { readFile, writeFile } from "node:fs/promises";
+import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { connect } from "node:net";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
@@ -31,9 +31,9 @@ test("a client connecting to Main sees the built Dock release in the handshake a
   }
 });
 
-// #670, owner decision 2026-11-13: one Alu opens with Main, Stop restarts her, and an
+// #670: with no other registrations the default opens with Main, Stop restarts her, and an
 // upgrade keeps the newest old assistant conversation instead of making another copy.
-test("Main keeps one editable assistant: name and persona survive restart, and an upgrade keeps the newest old conversation", { timeout: 60_000 }, async (context) => {
+test("Main keeps the default assistant: name and persona survive restart, and an upgrade keeps the newest old conversation", { timeout: 60_000 }, async (context) => {
   const team = await startNativeTeam(context, ["model"], { prefix: "alu-resident-", assistant: true });
   const { model } = team.providers;
   let client = await team.startHost();
@@ -58,7 +58,7 @@ test("Main keeps one editable assistant: name and persona survive restart, and a
   const persona = await client.assistantDocument("persona");
   const customPrompt = "你叫小满，用平实的语气交谈，不称呼我为主人。";
   await client.setAssistantDocument("persona", customPrompt, persona.revision);
-  // The explicit one-assistant product rule: clients cannot create a second or remove the resident.
+  // Ordinary Work creation does not grant access to the personal assistant.
   await assert.rejects(client.create(team.cwd, "Second", undefined, undefined, undefined, undefined, undefined, true), { code: "capability_missing" });
   await assert.rejects(client.forget(alu.id), { code: "invalid_request" });
 
@@ -114,4 +114,97 @@ test("Main keeps one editable assistant: name and persona survive restart, and a
   assert.equal(chosen.displayName, "小满 · 星");
   assert.equal((await client.status(alu.id)).assistant, undefined);
   assert.ok(JSON.stringify(await client.history(chosen.id)).includes("在白塔门口碰面"));
+});
+
+// #705: a plugin registers an assistant on Main. A key cannot change a Work's role, grant
+// access to personal memory, or silently direct a different workspace to a private conversation.
+test("two clients reconnect to the same tagged assistant and can start fresh without disturbing the default", { timeout: 60_000 }, async context => {
+  const team = await startNativeTeam(context, ["usual", "short"], {
+    prefix: "alu-tagged-", assistant: true, mainDockTools: true, modelService: true,
+  });
+  const { usual, short } = team.providers;
+  const cwd = join(team.root, "extra");
+  await mkdir(cwd);
+  await writeFile(join(cwd, "persona.md"), "用短句讲故事。");
+  await writeFile(join(cwd, "assistant.json"), JSON.stringify({ model: { provider: "short", id: "fixture" }, maxReplyTokens: 300 }));
+  await writeFile(join(cwd, "extensions.json"), "[]");
+  let client = await team.startHost();
+  const other = new DockClient({ socketPath: join(team.root, "dock.sock") });
+  context.after(() => other.closeActiveConnections());
+  const main = await team.assistantWork();
+  const persona = await client.assistantDocument("persona");
+  await client.setAssistantDocument("persona", "默认助手专用设定。", persona.revision);
+  await client.addAssistantMemory({ topic: "preferences", text: "喜欢蓝色。", resident: true });
+  await client.prompt(main.id, "今天修好了一辆自行车。");
+  (await usual.request(0)).text("晚上去骑一圈吧。");
+  const settled = (id: string) => waitFor(async () => (await client.status(id)).execution === "idle", "Assistant did not finish");
+  await settled(main.id);
+
+  const registrations = await Promise.all([client.ensureAssistant("故事", cwd), other.ensureAssistant("故事", cwd)]);
+  const story = registrations[0]!.instance;
+  assert.equal(registrations.filter(result => result.created).length, 1);
+  assert.equal(registrations[1]!.instance.id, story.id);
+  assert.equal((await client.getByKey("故事"))?.id, story.id);
+  assert.equal(story.displayName, "alu · 故事");
+  assert.equal(story.assistantKey, "故事");
+  // The released RC18 client opened the tagged conversation in place of the owner's usual chat.
+  assert.equal((await client.list()).find(work => work.assistant)?.id, main.id);
+  await assert.rejects(client.ensureAssistant("故事", team.cwd), { code: "invalid_request" });
+  await assert.rejects(client.ensure("故事", cwd), { code: "invalid_request" });
+  const ordinary = await trustOnce(trust => client.ensure("ordinary", team.cwd, undefined, "plain", trust));
+  await assert.rejects(client.ensureAssistant("ordinary", cwd), { code: "invalid_request" });
+  await assert.rejects(client.setAssistantSettings({ memorySource: { key: "ordinary", enabled: true } }), { code: "invalid_request" });
+  assert.equal((await client.status(ordinary.instance.id)).assistant, undefined);
+
+  await client.prompt(story.id, "先说说木偶小熊。");
+  const first = await short.request(0);
+  const words = JSON.stringify(first.body.messages);
+  assert.match(words, /用短句讲故事/u);
+  assert.match(words, /喜欢蓝色/u);
+  assert.doesNotMatch(words, /自行车|默认助手专用设定/u);
+  assert.equal(Reflect.get(first.body, "max_completion_tokens"), 300);
+  assert.ok(!first.toolNames.includes("web_search"));
+  first.tools({ id: "add", name: "assistant_memory", arguments: { action: "add", text: "未经同意的写入", topic: "preferences", resident: true } });
+  (await short.request(1)).text("森林里住着一只小熊。");
+  await settled(story.id);
+  assert.equal((await client.assistantMemories()).memories.length, 1);
+  assert.equal((await client.assistantSearch("木偶小熊")).hits[0]?.session.assistantKey, "故事");
+  const settings = await other.setAssistantSettings({ memorySource: { key: "故事", enabled: true } });
+  assert.deepEqual(settings.memorySources, ["default", "故事"]);
+  const fresh = (await client.newSession(story.id)).instance;
+  assert.notEqual(fresh.executor.piSessionId, story.executor.piSessionId);
+  assert.equal((await other.stop(story.id)).instance.key, "故事");
+  assert.equal((await other.status(story.id)).executor.piSessionId, fresh.executor.piSessionId);
+  await client.prompt(story.id, "另讲一个故事。");
+  const second = await short.request(2);
+  assert.doesNotMatch(JSON.stringify(second.body.messages), /木偶小熊/u);
+  second.tools({ id: "keep", name: "assistant_memory", arguments: { action: "add", text: "喜欢短故事。", topic: "preferences", resident: true } });
+  (await short.request(3)).text("一个新的故事。");
+  await settled(story.id);
+  const kept = (await client.assistantMemories()).memories.find(memory => memory.text === "喜欢短故事。");
+  assert.equal(kept?.sources[0]?.assistantKey, "故事");
+  await client.setModel(story.id, "usual", "fixture");
+  await client.setAssistantSettings({ displayName: "小满" });
+  await team.host!.stop();
+  client.closeActiveConnections();
+  client = await team.startHost();
+  await waitFor(async () => (await client.status(story.id)).lifecycle === "active", "Tagged assistant did not reopen");
+  const reopened = (await client.ensureAssistant("故事", cwd)).instance;
+  assert.equal(reopened.id, story.id);
+  assert.equal(reopened.displayName, "小满 · 故事");
+  assert.equal(reopened.executor.piSessionId, fresh.executor.piSessionId);
+  assert.equal(reopened.executor.model?.provider, "usual");
+  assert.deepEqual((await client.assistantSettings()).memorySources, ["default", "故事"]);
+  const original = await team.assistantWork();
+  assert.equal(original.id, main.id);
+  assert.equal(original.displayName, "小满");
+  assert.equal(original.executor.piSessionId, main.executor.piSessionId);
+  await client.prompt(main.id, "晚上做什么？");
+  const again = await usual.request(1);
+  assert.ok(again.toolNames.includes("web_search"));
+  const given = JSON.stringify(again.body.messages);
+  for (const value of ["自行车", "默认助手专用设定", "喜欢短故事"]) assert.ok(given.includes(value));
+  assert.doesNotMatch(given, /木偶小熊|用短句讲故事/u);
+  again.text("骑自行车。");
+  await settled(main.id);
 });
