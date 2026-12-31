@@ -503,7 +503,7 @@ export class DockRegistry implements LocalDockToolsHostPort {
       || instance.creationOperationId !== input.operationId
       || instance.hostEpoch !== this.hostEpoch
       || instance.key !== key
-      || instance.assistant !== assistant
+      || instance.assistantKey !== catalogAssistantKey({ assistant, key })
       || instance.parentId !== child?.parentId
       || (adoptedFile !== undefined && instance.snapshot().executor.sessionFile !== adoptedFile)
     ) {
@@ -855,7 +855,7 @@ export class DockRegistry implements LocalDockToolsHostPort {
       || candidate.creationOperationId !== record.creationOperationId
       || candidate.hostEpoch !== this.hostEpoch
       || candidate.key !== record.key
-      || candidate.assistant !== record.assistant
+      || candidate.assistantKey !== catalogAssistantKey(record)
       || candidate.parentId !== record.parentId
       || (child !== undefined && candidate.snapshot().executor.sessionFile !== sessionFile)
       || candidate.runtimeGeneration !== nextGeneration
@@ -922,7 +922,7 @@ export class DockRegistry implements LocalDockToolsHostPort {
   /** Stop retires ordinary Works; her stopped record remains, so reopening keeps her identity. */
   private bindInstanceCatalog(instance: ManagedInstance): void {
     const port = this.catalog.forInstance(instance.id);
-    instance.bindCatalogPort(instance.snapshot().assistant && this.assistantWorkspace !== undefined
+    instance.bindCatalogPort(instance.assistantKey && this.assistantWorkspace !== undefined
       ? { ...port, retire: (context) => port.commit(instance.catalogRecord(), context) }
       : port);
   }
@@ -1330,7 +1330,7 @@ export class DockRegistry implements LocalDockToolsHostPort {
       const snapshot = instance.snapshot();
       // A Work leaves the runtime list only once the Works below it are retired, so a Stop of a Work above
       // it still finds it and waits for them too (card #674).
-      if (!snapshot.assistant) this.departed.add(instance);
+      if (!snapshot.assistantKey) this.departed.add(instance);
       await this.childRetirements.get(instance);
       if (snapshot.assistantKey && this.assistantWorkspace !== undefined) {
         // Return the old Work's truthful stopped receipt. The same ID is already open again when

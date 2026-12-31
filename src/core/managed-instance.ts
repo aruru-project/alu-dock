@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from "node:crypto";
 
-import { ASSISTANT_EXECUTOR_KIND, assistantWorkName } from "./assistant.js";
+import { ASSISTANT_EXECUTOR_KIND, assistantWorkName, DEFAULT_ASSISTANT_KEY } from "./assistant.js";
 import { truncateWithEllipsis as truncate } from "./bounded-text.js";
 import { InstanceEventJournal } from "./instance-event-journal.js";
 import { InstanceCommandScheduler, type InstanceCommandDecision, type InstanceCommandLease, type InstanceProjectionReadReservation } from "./instance-command-scheduler.js";
@@ -411,7 +411,8 @@ export class ManagedInstance {
   private modelSpeedValue: ModelSpeedSelection | undefined;
   get modelSpeed(): ModelSpeedSelection | undefined { return this.modelSpeedValue && { ...this.modelSpeedValue }; }
   readonly parentId: string | undefined;
-  readonly assistant: CatalogInstanceRecord["assistant"];
+  readonly assistant: boolean;
+  /** A legacy marker on a coding runtime does not register an assistant. */
   readonly assistantKey: string | undefined;
   // Retained only for this Work and its canonical cwd, never written to Pi's directory trust store.
   private projectTrustedValue: boolean | undefined;
@@ -485,8 +486,8 @@ export class ManagedInstance {
     this.dockToolsEnabledValue = options.dockToolsEnabled ?? true;
     this.parentId = options.parentId;
     this.modelSpeedValue = options.modelSpeed && { ...options.modelSpeed };
-    this.assistant = options.assistant;
-    this.assistantKey = catalogAssistantKey(options);
+    this.assistant = !!options.assistant;
+    this.assistantKey = options.executor?.kind === ASSISTANT_EXECUTOR_KIND ? catalogAssistantKey(options) : undefined;
     this.projectTrustedValue = options.projectTrusted;
     this.workerConfigValue = options.workerConfig === undefined
       ? undefined
@@ -614,7 +615,7 @@ export class ManagedInstance {
       id: snapshot.id,
       creationOperationId: snapshot.creationOperationId,
       ...(this.parentId === undefined ? {} : { parentId: this.parentId, ...structuredClone(this.childState) }),
-      ...(this.assistant ? { assistant: this.assistant } : {}),
+      ...(this.assistantKey === undefined ? {} : { assistant: this.assistantKey === DEFAULT_ASSISTANT_KEY ? true : "registered" }),
       ...(snapshot.key === undefined ? {} : { key: snapshot.key }),
       ...(snapshot.name === undefined ? {} : { name: snapshot.name }),
       cwd: snapshot.cwd,
@@ -887,7 +888,7 @@ export class ManagedInstance {
   }
 
   setAssistantDisplayName(identity: string): void {
-    if (this.assistantKey === undefined || this.executorIdentity.kind !== ASSISTANT_EXECUTOR_KIND) return;
+    if (this.assistantKey === undefined) return;
     const name = assistantWorkName(identity, this.assistantKey);
     if (this.assistantDisplayName === name) return;
     this.assistantDisplayName = name;
@@ -2581,7 +2582,7 @@ export class ManagedInstance {
         // entry immediately. Cleanup continues by instance ID and must not
         // block a fresh keyed instance in a corrected or moved workspace.
         // An assistant restarts in place, including while its Worker is offline.
-        if (!this.assistant) this.keyValue = undefined;
+        if (!this.assistantKey) this.keyValue = undefined;
         // A crashed child is collected by Stop; its recovery facts are valid only
         // while it is unavailable, never on a stopping record.
         this.recoverySessionFile = undefined;
