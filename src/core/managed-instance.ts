@@ -2094,7 +2094,7 @@ export class ManagedInstance {
           ...(item.attachments === undefined ? {} : { attachments: item.attachments.map((attachment) => attachment.fileId) }),
           delivery: item.delivery,
         }, {
-          context: { type: "force_queue", ...(item.attachments === undefined ? {} : { attachments: cloneInputAttachments(item.attachments) }) },
+          context: { type: "force_queue", acceptedAtMs: Date.parse(item.acceptedAt), ...(item.attachments === undefined ? {} : { attachments: cloneInputAttachments(item.attachments) }) },
           // The Agent may let an input hook take queued input over instead of queueing it.
           preflightResult: (result) => {
             handled = result.success && result.inputKind === "prompt" && result.custody === "runtime" && result.handled === true;
@@ -2170,7 +2170,7 @@ export class ManagedInstance {
         ...(item.attachments === undefined ? {} : { attachments: item.attachments.map((attachment) => attachment.fileId) }),
         delivery: item.delivery,
       }, {
-        context: { type: "host_queue", ...(item.attachments === undefined ? {} : { attachments: cloneInputAttachments(item.attachments) }) },
+        context: { type: "host_queue", acceptedAtMs: Date.parse(item.acceptedAt), ...(item.attachments === undefined ? {} : { attachments: cloneInputAttachments(item.attachments) }) },
         preflightResult: onPreflight,
       });
     } catch (error) {

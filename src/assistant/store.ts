@@ -265,7 +265,7 @@ export interface EntryRow {
 
 export type MemoryEntryRow = EntryRow & { assistant_key: string };
 
-type AnsweredEntry = Pick<EntryRow, "id" | "forgotten" | "kind">;
+type AnsweredEntry = Pick<EntryRow, "id" | "forgotten" | "kind"> & { memory_period: number | null };
 
 export interface SessionRow {
   session_id: string;
@@ -377,7 +377,7 @@ export class AssistantStore {
       if (!changes) throw new AssistantError("invalid_request", "这段会话来自另一个助手，请回到原助手继续聊天。");
       if (key !== DEFAULT_ASSISTANT_KEY) requireSourceAwareService(this.db);
       const input = this.memoryInput(key);
-      const known = this.db.prepare("SELECT id, forgotten, kind FROM entries WHERE session_id = ? AND entry_id = ?");
+      const known = this.db.prepare("SELECT id, forgotten, kind, memory_period FROM entries WHERE session_id = ? AND entry_id = ?");
       const earlier = (entryId?: string) => entryId === undefined ? undefined : known.get(session.sessionId, entryId) as AnsweredEntry | undefined;
       const continued = this.db.prepare("INSERT INTO continued_answers (question, answer) VALUES (?, ?)");
       const latestIn = this.db.prepare("SELECT max(id) AS id FROM entries WHERE id >= ? AND id < ?");
@@ -399,8 +399,11 @@ export class AssistantStore {
         shift = Math.max(shift, Math.floor(id / ENTRY_IDS_PER_MS) - ms);
         const searched = searchText(entry);
         const hiding = this.hidingMemories(session.sessionId, entry, parent, question);
-        // Check when it was said as well as when it arrived: the recorder can catch up after a restart.
-        const period = input && ms >= input.since_ms ? input.period : null;
+        // Waiting for delivery, a tool or a reply must not bring a trial turn into a
+        // later opt-in. Keep the entry's own time and position for interactive search.
+        const replyTo = entry.kind === "assistant" || entry.kind === "tool_result" ? question ?? parent : undefined;
+        const period = input && ms >= input.since_ms && (entry.inputMs ?? ms) >= input.since_ms
+          && (!replyTo || replyTo.memory_period === input.period) ? input.period : null;
         if (period !== null) {
           active = true;
           if (ASSISTANT_SPOKEN_KINDS.includes(entry.kind)) waiting += entry.text.length;

@@ -17,7 +17,18 @@ export function limitReply(hook: PayloadHook, limit: number): PayloadHook {
       for (const field of ["max_output_tokens", "max_completion_tokens", "max_tokens", "maxOutputTokens", "maxTokens"]) {
         const value = options[field];
         if (typeof value !== "number" || value <= limit) continue;
-        const capped = { ...options, [field]: limit };
+        // The SDK has already enforced the Responses minimum. Google uses the same
+        // spelling inside generation_config but has no such minimum.
+        let ceiling = !container && field === "max_output_tokens" ? Math.max(16, limit) : limit;
+        // For budget-based thinking the total has to exceed the explicit thinking
+        // budget. Keep that selection intact and leave room for the requested reply.
+        const extra = container === "inferenceConfig" ? body.additionalModelRequestFields : body;
+        const thinking = object(extra) ? extra.thinking : undefined;
+        if (object(thinking) && thinking.type === "enabled" && typeof thinking.budget_tokens === "number") {
+          ceiling += thinking.budget_tokens;
+        }
+        if (value <= ceiling) return result;
+        const capped = { ...options, [field]: ceiling };
         return container ? { ...body, [container]: capped } : capped;
       }
     }

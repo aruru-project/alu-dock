@@ -390,8 +390,8 @@ export type AgentInvokeContext =
   | { type: "session_reload"; workerConfig?: import("./json-value.js").JsonObject; attachments?: never }
   | { type: "command"; attachments?: AttachmentDto[]; queueAvailable: boolean }
   | { type: "defer_to_host"; attachments?: AttachmentDto[]; queueAvailable: boolean }
-  | { type: "force_queue"; attachments?: AttachmentDto[] }
-  | { type: "host_queue"; attachments?: AttachmentDto[] };
+  /** A handover must keep the time the Host accepted this input, not the time it drained the queue. */
+  | { type: "force_queue" | "host_queue"; acceptedAtMs: number; attachments?: AttachmentDto[] };
 
 /**
  * How the Agent took a submission. `handled` means an extension input hook took it

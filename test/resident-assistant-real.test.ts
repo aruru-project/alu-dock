@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdir, readFile, writeFile } from "node:fs/promises";
+import { mkdir, readFile, rename, symlink, unlink, writeFile } from "node:fs/promises";
 import { connect } from "node:net";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
@@ -116,6 +116,36 @@ test("Main keeps the default assistant: name and persona survive restart, and an
   assert.ok(JSON.stringify(await client.history(chosen.id)).includes("在白塔门口碰面"));
 });
 
+// #705 review: after a directory was replaced by a link, Reload used the other profile
+// and the document tool could overwrite its persona. Restoring the directory must suffice.
+test("a running assistant keeps to its own workspace across a directory change and Reload", { timeout: 60_000 }, async context => {
+  const team = await startNativeTeam(context, ["chat"], { prefix: "alu-moved-", assistant: true });
+  const { chat } = team.providers;
+  const client = await team.startHost();
+  const cwd = join(team.root, "stories"), moved = join(team.root, "aside");
+  await mkdir(cwd);
+  await writeFile(join(cwd, "persona.md"), "给我讲童话。");
+  const { instance } = await client.ensureAssistant("故事", cwd);
+  await client.setAssistantSettings({ memorySource: { key: "故事", enabled: true } });
+  const original = await client.assistantDocument("persona");
+  await rename(cwd, moved);
+  await symlink(join(team.root, "assistant"), cwd, "junction");
+  await assert.rejects(client.reloadSession(instance.id), { code: "resource_unavailable" });
+  await client.prompt(instance.id, "改一下这里的人设。");
+  (await chat.request(0)).tools({ id: "edit", name: "assistant_document", arguments: { action: "write", document: "persona", text: "只讲短故事。" } });
+  (await chat.request(1)).text("没有改。");
+  await waitFor(async () => (await client.status(instance.id)).execution === "idle", "The reply did not finish");
+  assert.equal((await client.assistantDocument("persona")).revision, original.revision);
+
+  await unlink(cwd);
+  await rename(moved, cwd);
+  await client.reloadSession(instance.id);
+  await client.prompt(instance.id, "再试一次。");
+  const again = await chat.request(2);
+  assert.match(JSON.stringify(again.body.messages), /给我讲童话/u);
+  again.text("从前……");
+});
+
 // #705: a plugin registers an assistant on Main. A key cannot change a Work's role, grant
 // access to personal memory, or silently direct a different workspace to a private conversation.
 test("two clients reconnect to the same tagged assistant and can start fresh without disturbing the default", { timeout: 60_000 }, async context => {
@@ -150,6 +180,8 @@ test("two clients reconnect to the same tagged assistant and can start fresh wit
   // The released RC18 client opened the tagged conversation in place of the owner's usual chat.
   assert.equal((await client.list()).find(work => work.assistant)?.id, main.id);
   await assert.rejects(client.ensureAssistant("故事", team.cwd), { code: "invalid_request" });
+  // #705 review: a second registration here could overwrite the default assistant's persona.
+  await assert.rejects(client.ensureAssistant("副本", join(team.root, "assistant")), { code: "invalid_request" });
   await assert.rejects(client.ensure("故事", cwd), { code: "invalid_request" });
   const ordinary = await trustOnce(trust => client.ensure("ordinary", team.cwd, undefined, "plain", trust));
   await assert.rejects(client.ensureAssistant("ordinary", cwd), { code: "invalid_request" });

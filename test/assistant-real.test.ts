@@ -117,6 +117,7 @@ test("New leaves the assistant's previous words searchable and keeps the new con
   const writing = await chat.request(3);
   assert.match(systemPrompt(writing.body), /记录早先的话题/u);
 
+  const previousFile = (await client.status(alu.id)).executor.sessionFile!;
   const { instance: fresh, cancelled } = await client.newSession(alu.id);
   assert.equal(cancelled, false);
   assert.equal(fresh.id, alu.id);
@@ -125,6 +126,11 @@ test("New leaves the assistant's previous words searchable and keeps the new con
   assert.notEqual(fresh.executor.piSessionId, alu.executor.piSessionId);
   assert.equal(fresh.metrics?.messages.total, 0);
   await waitFor(() => writing.closed, "New did not cancel the old handover");
+  // The owner can still Resume the old conversation as ordinary context, not as an assistant.
+  const { instance: resumed } = await trustOnce(trust => client.adopt(previousFile, "Earlier chat", "resume-earlier", trust));
+  assert.ok(JSON.stringify(await client.history(resumed.id)).includes("橙色风筝"));
+  assert.equal(resumed.assistant, undefined);
+  assert.equal(resumed.executor.kind, "pi-sdk");
   await client.prompt(alu.id, "现在呢？");
   const next = await chat.request(4);
   assert.ok(next.toolNames.includes("web_search"));

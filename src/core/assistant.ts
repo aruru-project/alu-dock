@@ -333,7 +333,11 @@ export interface AssistantSearchResult { hits: AssistantSearchHit[]; nextCursor?
 export interface AssistantContextResult { session: AssistantSessionInfo; entries: AssistantEntry[]; hasBefore: boolean; hasAfter: boolean }
 
 /** Private to recording: her answer can continue a question across intervening Work mail or a handoff. */
-export interface AssistantRecordedEntry extends AssistantEntry { answering?: string }
+export interface AssistantRecordedEntry extends AssistantEntry {
+  answering?: string;
+  /** An input may have waited in either queue. Its entry time still determines transcript order. */
+  inputMs?: number;
+}
 
 /** The session an assistant Work records into; the Host adds the Work and machine. */
 export interface AssistantRecordSession { sessionId: string; sessionFile?: string; cwd: string; name?: string }
@@ -642,7 +646,7 @@ function parseSettingsSet(value: Record<string, unknown>, field: string): Assist
 /** `closed` refuses unknown fields, as in a question; an answer ignores them. */
 function parseEntry(input: unknown, field: string, closed: boolean): AssistantRecordedEntry {
   const value = record(input, field);
-  if (closed) only(value, ["entryId", "parentId", "answering", "at", "kind", "text", "workMessage", "toolName", "toolCalls", "truncated"], field);
+  if (closed) only(value, ["entryId", "parentId", "answering", "inputMs", "at", "kind", "text", "workMessage", "toolName", "toolCalls", "truncated"], field);
   const parentId = value.parentId === undefined ? undefined : id(value.parentId, `${field}.parentId`);
   const toolName = optionalText(value.toolName, `${field}.toolName`, MAX_ASSISTANT_NAME_CHARS, 1);
   let toolCalls: AssistantToolCall[] | undefined;
@@ -664,6 +668,7 @@ function parseEntry(input: unknown, field: string, closed: boolean): AssistantRe
     entryId: id(value.entryId, `${field}.entryId`),
     ...(parentId === undefined ? {} : { parentId }),
     ...(closed && value.answering !== undefined ? { answering: id(value.answering, `${field}.answering`) } : {}),
+    ...(closed && value.inputMs !== undefined ? { inputMs: count(value.inputMs, `${field}.inputMs`, Number.MAX_SAFE_INTEGER) } : {}),
     at,
     kind,
     text: text(value.text, `${field}.text`, assistantEntryTextLimit(kind)),

@@ -722,7 +722,7 @@ function parseAgentInvokeContext(raw: unknown): AgentInvokeContext {
   const value = record(raw, "Worker Agent invoke context");
   if (value.type === "command" || value.type === "defer_to_host" || value.type === "force_queue" || value.type === "host_queue") {
     const carriesQueueAvailability = value.type === "command" || value.type === "defer_to_host";
-    exactKeys(value, carriesQueueAvailability ? ["type", "attachments", "queueAvailable"] : ["type", "attachments"], "Worker Agent invoke context");
+    exactKeys(value, carriesQueueAvailability ? ["type", "attachments", "queueAvailable"] : ["type", "attachments", "acceptedAtMs"], "Worker Agent invoke context");
     if (carriesQueueAvailability && typeof value.queueAvailable !== "boolean") throw new Error("Worker command queue availability is invalid");
     if (value.attachments !== undefined && (!Array.isArray(value.attachments) || value.attachments.length > 32)) throw new Error("Worker attachments must be a bounded array");
     const attachments = value.attachments === undefined
@@ -736,8 +736,7 @@ function parseAgentInvokeContext(raw: unknown): AgentInvokeContext {
         queueAvailable: value.queueAvailable as boolean,
       };
     }
-    if (value.type === "force_queue") return { type: "force_queue", ...(attachments === undefined ? {} : { attachments }) };
-    return { type: "host_queue", ...(attachments === undefined ? {} : { attachments }) };
+    return { type: value.type, acceptedAtMs: nonNegativeInteger(value.acceptedAtMs, "Queue acceptance time"), ...(attachments === undefined ? {} : { attachments }) };
   }
   if (value.type === "session_reload") {
     exactKeys(value, ["type", "workerConfig"], "Worker reload context");

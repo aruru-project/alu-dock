@@ -1,10 +1,26 @@
 import { realpath } from "node:fs/promises";
-import { relative, resolve } from "node:path";
+import { dirname, join, relative, resolve } from "node:path";
 
 import { DEFAULT_ASSISTANT_KEY } from "../core/assistant.js";
 import { isNativeAbsoluteLocalPath } from "../core/local-path.js";
 import type { InstanceSnapshot } from "../core/instance-dto.js";
 import { type ControlRequest, type EnsureResult, ProtocolValidationError } from "./protocol.js";
+
+/** Main's persona and notes live beside its catalog, not in the default chat workspace. */
+export function assistantStateDirectory(catalogPath: string): string {
+  return join(dirname(catalogPath), "assistant");
+}
+
+export async function checkIndependentWorkspace(cwd: string, home: string, catalogPath?: string): Promise<void> {
+  const reserved = [home];
+  if (catalogPath) reserved.push(assistantStateDirectory(catalogPath));
+  for (const path of reserved) {
+    const original = await realpath(path).catch(() => resolve(path));
+    if (relative(original, cwd) === "") {
+      throw new ProtocolValidationError("invalid_request", "这是默认助手正在使用的目录。请为新助手准备单独的目录。");
+    }
+  }
+}
 
 /** Both the native and machine directories may find the existing key first. An ordinary
  * ensure keeps its original key-only semantics, but must never hand a caller an assistant. */

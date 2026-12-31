@@ -169,7 +169,11 @@ export class SessionRecorder {
       // the answer beyond an interruption, not the unrelated report that arrived in between.
       const answering = mapped.kind === "assistant" && (prior === "work" || prior === "summary" || prior === "notice")
         ? ownerInputAt(source, parent) : undefined;
-      const item = fitBatch({ ...mapped, parentId: parent?.id, answering });
+      // The message keeps its original timestamp even if Pi appended it much later.
+      const sent = entry.type === "message" && (entry.message.role === "user" || entry.message.role === "custom")
+        ? entry.message.timestamp : undefined;
+      const inputMs = sent !== undefined && Number.isSafeInteger(sent) && sent >= 0 ? sent : undefined;
+      const item = fitBatch({ ...mapped, parentId: parent?.id, answering, inputMs });
       const size = Buffer.byteLength(JSON.stringify(item), "utf8") + (batch.length > 0 ? 1 : 0);
       if (batch.length > 0 && bytes + size > MAX_ASSISTANT_RECORD_BATCH_BYTES) await send(pending[index - 1]!.id);
       bytes += Buffer.byteLength(JSON.stringify(item), "utf8") + (batch.length > 0 ? 1 : 0);

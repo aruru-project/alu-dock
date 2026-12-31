@@ -37,7 +37,7 @@ import { isNativeAbsoluteLocalPath, isPortableAbsoluteLocalPath, MISSING_WORKING
 import type { JsonObject } from "../core/json-value.js";
 import { cloneWorkerConfig } from "../core/worker-config.js";
 import { InstanceBusyError, InstanceNotActiveError, type InstanceLifecycle, type ManagedInstance, type InstanceSnapshot, type StopReceipt } from "../core/managed-instance.js";
-import { AssistantRecovery, existingKeyOwner } from "./assistant-workspaces.js";
+import { AssistantRecovery, checkIndependentWorkspace, existingKeyOwner } from "./assistant-workspaces.js";
 import { helperAddress } from "./machine-route-identity.js";
 import { catalogBranches } from "./catalog-family.js";
 import { CatalogTransactionCoordinator, type CatalogFault, type CatalogHealth } from "./catalog-transactions.js";
@@ -337,10 +337,18 @@ export class DockRegistry implements LocalDockToolsHostPort {
       .filter((record) => record.assistant === true && record.parentId === undefined)
       .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt) || a.id.localeCompare(b.id))[0]?.id;
     const reconciled = reconcileCatalogProjection(loaded, this.hostEpoch, new Date(this.startedAt));
-    for (const record of reconciled.projection.instances) {
-      if (record.assistant === "registered" && this.supportsAssistantWorkspaces) continue;
-      if (record.id !== selected) delete record.assistant;
-      else record.cwd = resolve(this.assistantWorkspace!);
+    const { instances } = reconciled.projection;
+    if (this.assistantWorkspace === undefined) {
+      // A SubHost does not take over the old Main's assistant Works, even as coding
+      // Workers. Retire their registrations and children; the saved files remain resumable.
+      const retired = new Set(catalogBranches(instances.filter(record => record.assistant), instances));
+      reconciled.projection.instances = instances.filter(record => !retired.has(record));
+    } else {
+      for (const record of instances) {
+        if (record.assistant !== true) continue;
+        if (record.id === selected) record.cwd = resolve(this.assistantWorkspace);
+        else delete record.assistant;
+      }
     }
     await this.catalogStore.commit(reconciled.projection, {
       kind: "host.startup_reconcile",
@@ -392,11 +400,10 @@ export class DockRegistry implements LocalDockToolsHostPort {
       throw new ProtocolValidationError("invalid_request", "请为新助手指定独立标签和 Main 上的完整目录路径。");
     }
     const cwd = await canonicalDirectory(input.cwd);
-    const home = await realpath(this.assistantWorkspace).catch(() => resolve(this.assistantWorkspace!));
     const records = this.catalog.current().instances;
     if (records.some(record => record.creationOperationId === input.operationId)) throw new CatalogOperationRecordedError(input.operationId);
     // A second tag must not adopt another assistant's private settings and executable extensions.
-    if (relative(home, cwd) === "" || this.openingAssistantDirectories.has(cwd)
+    if (this.openingAssistantDirectories.has(cwd)
       || records.some(record => record.assistant && relative(record.cwd, cwd) === "")) {
       throw new ProtocolValidationError("invalid_request", "这份目录已有助手使用。请为新助手准备单独的目录。");
     }
@@ -958,8 +965,11 @@ export class DockRegistry implements LocalDockToolsHostPort {
 
   private async assistantDirectory(path: string, role: NonNullable<CatalogInstanceRecord["assistant"]>): Promise<ProjectTrustResolution> {
     const canonicalCwd = await canonicalDirectory(path);
-    if (role === "registered" && relative(path, canonicalCwd) !== "") {
-      throw new ProtocolValidationError("invalid_request", "助手的目录已指向别处。请恢复原目录，或用新标签注册。");
+    if (role === "registered") {
+      if (relative(path, canonicalCwd) !== "") {
+        throw new ProtocolValidationError("invalid_request", "助手的目录已指向别处。请恢复原目录，或用新标签注册。");
+      }
+      await checkIndependentWorkspace(canonicalCwd, this.assistantWorkspace!, this.catalogStore?.path);
     }
     return { canonicalCwd, projectTrusted: false };
   }

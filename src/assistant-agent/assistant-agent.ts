@@ -26,7 +26,8 @@ import {
   type ClearedAgentQueue,
   type ThinkingLevel,
 } from "../core/agent-worker.js";
-import { readAssistantWorkspace } from "../assistant/workspace.js";
+import { readAssistantWorkspace, registeredWorkspaceMatches, WORKSPACE_CHANGED } from "../assistant/workspace.js";
+import { ResourceContentError } from "../core/resource-content.js";
 import { DEFAULT_ASSISTANT_HANDOFF, DEFAULT_ASSISTANT_KEY, type AssistantWorkspaceOptions } from "../core/assistant.js";
 import { limitReply } from "./reply-length.js";
 import { ASSISTANT_EXTENSIONS_FILE } from "../assistant/extensions-config.js";
@@ -252,7 +253,7 @@ class AssistantAgent implements WorkerAgent {
       ],
       opening: async () => {
         signal.throwIfAborted();
-        this.refreshSkills();
+        if (!this.tagged || await registeredWorkspaceMatches(this.cwd)) this.refreshSkills();
         const { text, changed } = await opening.text();
         return { text: text + this.skills.prompt, changed };
       },
@@ -286,6 +287,7 @@ class AssistantAgent implements WorkerAgent {
   get persistedName(): string | undefined { return this.session.getSessionName(); }
 
   async loadWorkspace(starting: boolean): Promise<void> {
+    if (this.tagged && !await registeredWorkspaceMatches(this.cwd)) throw new ResourceContentError(WORKSPACE_CHANGED);
     try {
       this.workspace = await readAssistantWorkspace(this.cwd);
     } catch (error) {
@@ -297,6 +299,7 @@ class AssistantAgent implements WorkerAgent {
   }
 
   async loadExtensions(reason: "startup" | "reload"): Promise<void> {
+    if (this.tagged && !await registeredWorkspaceMatches(this.cwd)) throw new ResourceContentError(WORKSPACE_CHANGED);
     try {
       let missing = false;
       try { await lstat(join(this.cwd, ASSISTANT_EXTENSIONS_FILE)); }
@@ -637,7 +640,7 @@ class AssistantAgent implements WorkerAgent {
       preflight({ success: false });
       throw error;
     }
-    const userMessage: AgentMessage = { role: "user", content, timestamp: Date.now() };
+    const userMessage: AgentMessage = { role: "user", content, timestamp: handedOver ? context.acceptedAtMs : Date.now() };
     // Decided only now, after the files were read: a reply can end while they are being read.
     // A reply that began meanwhile takes this message at its next step; one that ended lets it start the next.
     const actual = !this.engine.isStreaming ? "prompt" : delivery === "prompt" ? "steer" : delivery;

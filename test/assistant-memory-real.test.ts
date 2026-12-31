@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { readFile, writeFile } from "node:fs/promises";
+import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import test from "node:test";
 
@@ -93,6 +93,41 @@ test("what she hears becomes a memory and a timeline line her next session start
   const again = await memory.request(3);
   assert.ok(JSON.stringify(again.body.messages).includes("主人：我不吃香菜，以后点外卖记得避开。"), "The conversation is read again from its start");
   again.text(JSON.stringify({ changes: [], timeline: [{ do: "add", text: "聊外卖。", from: [1] }] }));
+});
+
+// #705 review: a follow-up queued during the trial was read after the owner ticked the box.
+test("a trial message still waiting for a reply stays searchable but out of the next memory pass", { timeout: 60_000 }, async context => {
+  const team = await startNativeTeam(context, ["chat", "reader"], {
+    prefix: "alu-queued-trial-", assistant: true, modelService: true, assistantTiming: { idleMs: 0, tickMs: 100 },
+  });
+  const { chat, reader } = team.providers;
+  const client = await team.startHost();
+  const cwd = join(team.root, "stories");
+  await mkdir(cwd);
+  const { instance } = await client.ensureAssistant("故事", cwd);
+  await client.prompt(instance.id, "先试一试慢慢讲。");
+  const first = await chat.request(0);
+  const later = await client.prompt(instance.id, "试用时排队的绿鲸。", "followUp");
+  assert.equal(later.receipt.queued, true);
+  await waitFor(() => Date.now() > Date.parse(later.receipt.acceptedAt), "The trial and selection must have distinct times");
+  await client.setAssistantSettings({ memorySource: { key: "故事", enabled: true } });
+  first.text("慢慢讲的开场。");
+  const followUp = await chat.request(1);
+  assert.match(JSON.stringify(followUp.body.messages), /绿鲸/u);
+  followUp.text("绿鲸的故事。");
+  await settled(client, instance.id);
+  await client.prompt(instance.id, "接下来讲月亮。");
+  (await chat.request(2)).text("月亮升起来了。");
+  await settled(client, instance.id);
+  assert.equal((await client.assistantSearch("试用时排队")).hits[0]?.session.assistantKey, "故事");
+
+  await client.setAssistantSettings({ extractionModel: { provider: "reader", id: "fixture" } });
+  const reading = await reader.request(0);
+  const words = JSON.stringify(reading.body.messages);
+  assert.match(words, /接下来讲月亮/u);
+  assert.doesNotMatch(words, /绿鲸|慢慢讲/u);
+  reading.text(JSON.stringify({ changes: [], timeline: [{ do: "add", text: "一起讲月亮。", from: [1] }] }));
+  await waitFor(async () => (await client.assistantTimeline()).episodes.length === 1, "No timeline entry");
 });
 
 // Card #295: what the owner tells her to remember in a conversation is kept at once with where he
