@@ -12,7 +12,8 @@ import {
 } from '../lib/localState'
 import type { AttachmentDto, PendingAttachmentSelection, BootstrapPayload, HostCatalog, HostConnectionProfile, ConnectionContext, MachinePlatform, Work } from '../lib/types'
 import { userErrorMessage as humanError } from '../lib/userError'
-import { draftAfterSubmit } from '../lib/uiBoundaries'
+import { draftAfterSubmit, isResidentAssistant } from '../lib/uiBoundaries'
+import { DEFAULT_ASSISTANT_KEY } from '../lib/assistant'
 import { prependRestoredQueue, attachmentsAfterSubmit } from '../lib/attachmentDraft'
 
 export const useAppStore = defineStore('app', () => {
@@ -42,6 +43,12 @@ export const useAppStore = defineStore('app', () => {
     ? { connectionId: activeConnectionId.value, selectionGeneration: catalog.value.selectionGeneration }
     : null)
   const works = computed(() => payload.value?.works ?? [])
+  const supportsAssistantWorkspaces = computed(() => !!payload.value?.host.supportsAssistantWorkspaces)
+  // Main keeps these Works in the catalog even while their Worker is offline.
+  const isDefault = (work: Work) => !work.assistantKey || work.assistantKey === DEFAULT_ASSISTANT_KEY
+  const residentAssistants = computed(() => works.value.filter(isResidentAssistant)
+    .sort((left, right) => Number(isDefault(right)) - Number(isDefault(left))))
+  const defaultAssistant = computed(() => residentAssistants.value.find(isDefault))
   const selectedWork = computed<Work | null>(() =>
     works.value.find((work) => work.id === selectedWorkId.value) ?? null,
   )
@@ -597,6 +604,7 @@ export const useAppStore = defineStore('app', () => {
 
   return {
     catalog, localSelected, activeConnectionId, activeHost, connectionContext, payload, works, selectedWork, selectedWorkId,
+    supportsAssistantWorkspaces, residentAssistants, defaultAssistant,
     currentDraft, currentAttachments, currentPendingAttachments, currentRestoredImageCount, hasRestoredImages, setRestoredImageCount, setPendingAttachments, completeAttachmentSelection, operationResultsReady, loading, error, hostUnreachable, needsPairing, workDrawerOpen,
     load, loadActive, refreshWorksQuietly, switchHost, connectLocal, saveLocalEndpoint, removeHost, removeOtherHost, contextMatches, applyHostProfile, applyWorkSnapshot, addCreatedWork, dropStoppedWork, removeWorkSnapshot, selectWork,
     operationWasApplied, retainAppliedOperations, confirmAppliedOperation, captureOperation, captureOperationTarget, captureHostOperation, nativeOperations, bindNativeOperation, forgetNativeOperation, shownFailures, failureShown, shownFailureReleased, applyReturnedDraft, restoreOperationQueue, appendOperationText, flushLocalState, setCurrentDraft, setCurrentAttachments, captureSubmitDraft, completeSubmitDraft, invalidateSubmitDraft, recentWorkspaces, rememberCreatedWorkspace,

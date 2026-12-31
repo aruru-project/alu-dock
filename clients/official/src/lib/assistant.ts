@@ -21,11 +21,18 @@ export function assistantEntryLabel(kind: AssistantEntryKind, toolName?: string)
   return '其他'
 }
 
+export const DEFAULT_ASSISTANT_KEY = 'default'
+
+/** Old records have no tag. Like the default assistant, leave their labels alone. */
+export function assistantSourceTag(key?: string) {
+  return key && key !== DEFAULT_ASSISTANT_KEY ? key : ''
+}
+
 /** The session's name, or else the last two parts of its directory. */
 export function assistantSessionLabel(session: AssistantSessionInfo): string {
-  if (session.name?.trim()) return session.name.trim()
   const parts = (session.cwd ?? '').split(/[\\/]/u).filter(Boolean)
-  return parts.length ? parts.slice(-2).join('/') : '未命名的对话'
+  const name = session.name?.trim() || parts.slice(-2).join('/') || '未命名的对话'
+  return [assistantSourceTag(session.assistantKey), name].filter(Boolean).join(' · ')
 }
 
 /** Where something was said: the conversation and the machine it ran on. */

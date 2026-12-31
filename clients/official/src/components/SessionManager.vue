@@ -155,12 +155,15 @@ watch([
   if (props.mode !== 'sessions') sessionPages.reset()
   if (props.mode === 'sessions') void loadSessionList()
   else if (props.mode === 'tree') void loadTree()
-  else if (props.mode === 'new-session') void createNew()
-  else if (props.mode !== 'compact-session') {
+  else if (props.mode !== 'compact-session' && props.mode !== 'new-session') {
     renameDraft.value = props.work.name ?? ''
     reloadSummary.value = null
   }
 }, { immediate: true })
+
+// Only opening New starts a session. A replacement snapshot or Work change
+// can arrive while its panel is still mounted; it must not request another.
+watch(() => props.mode, mode => { if (mode === 'new-session') void createNew() }, { immediate: true })
 
 async function loadSessionList(): Promise<boolean> {
   const epoch = ++loadEpoch; const scope = { ...context.value }

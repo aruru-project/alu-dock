@@ -98,6 +98,7 @@ async function cancelCommand() {
 const presence = computed(() => workPresence(props.work))
 const thinkingOverridden = computed(() => props.work.executor.persistent?.enabled && props.work.executor.persistent.overridesThinking)
 const residentAssistant = computed(() => isResidentAssistant(props.work))
+const handoffRetry = computed(() => workActions.handoffRetries.get(props.work.id))
 const emit = defineEmits<{
   section: [section: ControlSection]
   prefill: [name: string]
@@ -132,7 +133,7 @@ const localControlIcons = {
 /** Managing quick buttons lives only in the palette; it is not a slash command. */
 const manageQuickButtons: LocalControlCommand = { id: 'quick-buttons', name: '', label: '管理快捷按钮', keywords: '快捷按钮 钉住 自定义 quick button pin', description: '新建、修改、排序或删除输入框下方的快捷按钮', section: 'quick-buttons' }
 const switchSystem: LocalControlCommand = { id: 'system', name: '', label: '切换 system', keywords: 'system prompt 模板 系统提示 SYSTEM.md', description: '更换当前 Work 的基础 system 并重新加载', section: 'system' }
-const staticCommands = computed(() => [...workControlCommands(residentAssistant.value, props.work.displayName).filter(command => command.id !== 'speed' || panel.speedAvailable), manageQuickButtons, ...(residentAssistant.value ? [] : [switchSystem])].map((command) => ({ ...command, icon: localControlIcons[command.id as keyof typeof localControlIcons] })))
+const staticCommands = computed(() => [...workControlCommands(surfaces.assistantControls).filter(command => command.id !== 'speed' || panel.speedAvailable), manageQuickButtons, ...(residentAssistant.value ? [] : [switchSystem])].map((command) => ({ ...command, icon: localControlIcons[command.id as keyof typeof localControlIcons] })))
 
 const commandSearch = ref('')
 const modelSearch = ref('')
@@ -300,7 +301,7 @@ watch([...workTarget, () => props.work.runtimeGeneration], (current, previous) =
   panel.reset()
   // The choices the user opened belong to that session. Don't silently reload
   // the same buttons for a different session under the pointer or Enter key.
-  if (previous.length && ['models', 'thinking', 'tools'].includes(props.section)) {
+  if (previous.length && ['models', 'thinking', 'tools', 'new-session'].includes(props.section)) {
     surfaces.closeControl()
     return
   }
@@ -820,7 +821,7 @@ function isCurrentModel(model: ModelInfo) {
 
     <section v-else-if="section === 'tools'" class="alu-select-panel">
       <div class="ui-dialog-search-wrap"><input v-model="toolSearch" class="ui-dialog-input ui-dialog-search" placeholder="搜索名称、内容或 ID…" @keydown="!residentAssistant && handleOptionKeydown($event, filteredTools, toggleTool)" /></div>
-      <p v-if="residentAssistant" class="alu-project-status-note">下面列出助手实际注册的工具。扩展由 Main 本机的 extensions.json 管理，修改后用 Reload 载入；每个扩展的加载结果见下方 Diagnostics。</p>
+      <p v-if="residentAssistant" class="alu-project-status-note">下面列出助手实际注册的工具。扩展由这个助手工作区内的 extensions.json 管理，修改后用 Reload 载入；每个扩展的加载结果见下方 Diagnostics。</p>
       <div v-if="tools?.truncated" class="alu-project-status-note">{{ residentAssistant ? '工具列表未完整返回。' : '工具列表未完整返回，暂时不能切换工具。' }}</div>
       <div class="ui-dialog-options"><component :is="residentAssistant ? 'div' : 'button'" v-for="(tool, index) in filteredTools" :key="tool.name" :id="`cc-opt-${index}`" class="ui-dialog-option" :class="{ 'is-current': !residentAssistant && tool.active, 'is-cursor': !residentAssistant && optionCursor === index }" :disabled="residentAssistant ? undefined : !!pending || !!tools?.truncated" @click="!residentAssistant && toggleTool(tool)"><span class="ui-dialog-option-marker">{{ tool.active ? '●' : '•' }}</span><span class="ui-dialog-option-content"><span class="ui-dialog-option-top"><span class="ui-dialog-option-label">{{ tool.name }}</span><span v-if="tool.active" class="ui-dialog-option-badge">{{ residentAssistant ? '可用' : 'ACTIVE' }}</span></span><span class="ui-dialog-option-detail"><span>{{ tool.description }}</span><span v-if="tool.source" class="ui-dialog-option-meta">{{ tool.source.kind === 'extension' ? `extension / ${tool.source.package ?? '扩展'}` : '内置' }}</span></span></span></component></div>
     </section>
@@ -856,9 +857,9 @@ function isCurrentModel(model: ModelInfo) {
         </template>
         <div v-if="residentAssistant && work.extensionStatus['滚动整理']" class="alu-project-status-resource-group alu-handoff-retry">
           <span>{{ work.extensionStatus['滚动整理'] }}</span>
-          <button type="button" class="alu-link-button" :disabled="workActions.handoffRetryPending" @click="workActions.retryAssistantHandoff()">{{ workActions.handoffRetryPending ? '正在请求…' : '立即重试' }}</button>
+          <button type="button" class="alu-link-button" :disabled="handoffRetry?.pending" @click="workActions.retryAssistantHandoff(work)">{{ handoffRetry?.pending ? '正在请求…' : '立即重试' }}</button>
         </div>
-        <p v-if="residentAssistant && workActions.handoffRetryError" class="alu-dialog-error" role="alert">{{ workActions.handoffRetryError }}</p>
+        <p v-if="residentAssistant && handoffRetry?.error" class="alu-dialog-error" role="alert">{{ handoffRetry.error }}</p>
         <template v-if="resources">
         <div v-if="filteredDiagnostics.length" class="alu-project-status-resource-group"><h4>Diagnostics <span class="alu-project-status-count">{{ resources?.diagnosticTotal ?? filteredDiagnostics.length }}</span></h4><div v-for="(diagnostic, index) in filteredDiagnostics" :key="index" class="alu-project-status-diagnostic" :class="`is-${diagnostic.severity}`">{{ diagnostic.message }}</div></div>
         <div v-if="resources.resourcesTruncated || resources.diagnosticsTruncated" class="alu-project-status-note">资源或诊断列表未完整返回</div>

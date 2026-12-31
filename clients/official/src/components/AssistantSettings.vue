@@ -6,7 +6,6 @@ import { assistantTime, extractionStateLabel } from '../lib/assistant'
 import { modelKey } from '../lib/modelLists'
 import { modelSpeedOptions } from '../lib/settingLabels'
 import type { ModelSpeedTier } from '../lib/types'
-import { isResidentAssistant } from '../lib/uiBoundaries'
 import { useAppStore } from '../stores/app'
 import { useAssistantStore } from '../stores/assistant'
 import { useAssistantMemoryStore } from '../stores/assistant-memory'
@@ -18,7 +17,7 @@ import AssistantIdentity from './AssistantIdentity.vue'
 const app = useAppStore()
 const handoffStatus = computed(() => {
   // “滚动整理” corresponds to the Worker's HANDOFF_STATUS_KEY.
-  const status = app.works.find(isResidentAssistant)?.extensionStatus['滚动整理']
+  const status = app.defaultAssistant?.extensionStatus['滚动整理']
   return typeof status === 'string' ? status : undefined
 })
 const assistant = useAssistantStore()
@@ -26,9 +25,10 @@ const memory = useAssistantMemoryStore()
 const actions = useWorkActionsStore()
 onMounted(() => { void app.refreshWorksQuietly() })
 const retryRequested = ref(false)
+const handoffRetry = computed(() => app.defaultAssistant && actions.handoffRetries.get(app.defaultAssistant.id))
 async function retryHandoff() {
   retryRequested.value = false
-  if (await actions.retryAssistantHandoff()) {
+  if (app.defaultAssistant && await actions.retryAssistantHandoff(app.defaultAssistant)) {
     retryRequested.value = true
     await app.refreshWorksQuietly()
   }
@@ -102,6 +102,19 @@ function choose(value: string) {
 
 <template>
   <AssistantIdentity />
+  <section v-if="app.supportsAssistantWorkspaces" class="assistant-setting" aria-labelledby="assistant-memory-sources">
+    <h4 id="assistant-memory-sources">参与记忆提炼与整理的助手</h4>
+    <p class="assistant-setting-text">勾选后才开始提炼。未勾选期间的对话仍可搜索，不生成时间线，从头整理也不补读。带标签的助手未勾选时只能读取共享记忆。取消勾选保留已有记忆。</p>
+    <div v-for="source in memory.sourceOptions" :key="source.key" class="memory-source-choice">
+      <label>
+        <input type="checkbox" :aria-label="source.name" :checked="source.checked" :disabled="source.pending" @change="memory.chooseSource(source.key, ($event.target as HTMLInputElement).checked)" />
+        {{ source.name }}
+        <span v-if="source.pending" class="assistant-status" role="status">正在保存…</span>
+      </label>
+      <p v-if="source.error" class="assistant-error" role="alert">{{ source.error }}</p>
+    </div>
+    <p v-if="!memory.sourceOptions.length" class="assistant-status" role="status">{{ settings.loading ? '正在读取…' : '暂时没有读到助手列表或设置。请重新打开助手设置。' }}</p>
+  </section>
   <section class="assistant-setting" aria-labelledby="assistant-extraction-model">
     <h4 id="assistant-extraction-model">整理记忆的模型</h4>
     <p class="assistant-setting-text">一段对话停下一阵后，她会用这个模型把值得记住的事记下来；空闲时再对照原话，把记下的整理一遍。没选模型就不整理。</p>
@@ -123,7 +136,7 @@ function choose(value: string) {
     <p v-else-if="settings.current && !settings.current.extractionModel" class="assistant-note is-warning" role="status">还没选模型，她不会从对话里自动记东西。选一个模型就会开始。</p>
     <div v-if="settings.current?.extractionModel || restart.state !== 'idle'" class="assistant-restart">
       <div v-if="restart.state === 'confirming'" class="assistant-restart-confirm" role="alertdialog" aria-labelledby="assistant-restart-what">
-        <p id="assistant-restart-what">她会用「{{ chosenLabel }}」把所有对话从头读一遍、重新整理：后台整理出的记忆挪进「已作废」，可以一条条恢复；后台写的时间线清掉。你写过或改过的，和她按你吩咐记下的，都留着。</p>
+        <p id="assistant-restart-what">她会用「{{ chosenLabel }}」重读参与整理的对话：后台整理出的记忆挪进「已作废」，可以一条条恢复；后台写的时间线清掉。你写过或改过的，和她按你吩咐记下的，都留着。</p>
         <p>对话多的话要读一阵，读完之前她能查到的记忆还不全；用掉的额度大致和当初整理这些对话加起来差不多。</p>
         <div class="assistant-restart-actions">
           <button type="button" class="button primary" @click="memory.startOver()">从头整理</button>
@@ -156,11 +169,11 @@ function choose(value: string) {
   </section>
 
   <section class="assistant-setting" aria-labelledby="assistant-handoff-settings">
-    <h4 id="assistant-handoff-settings">滚动整理对话</h4>
+    <h4 id="assistant-handoff-settings">{{ app.supportsAssistantWorkspaces ? '默认助手 · 滚动整理对话' : '滚动整理对话' }}</h4>
     <p class="assistant-setting-text">对话变长时，用聊天模型整理较早的内容，保留最近的原话。原始记录不会删除。</p>
     <p v-if="handoffStatus" class="assistant-note is-warning" role="status">{{ handoffStatus }}</p>
-    <button v-if="handoffStatus" type="button" class="button secondary" :disabled="actions.handoffRetryPending" @click="retryHandoff">{{ actions.handoffRetryPending ? '正在请求…' : '立即重试' }}</button>
-    <p v-if="actions.handoffRetryError" class="assistant-error" role="alert">{{ actions.handoffRetryError }}</p>
+    <button v-if="handoffStatus" type="button" class="button secondary" :disabled="handoffRetry?.pending" @click="retryHandoff">{{ handoffRetry?.pending ? '正在请求…' : '立即重试' }}</button>
+    <p v-if="handoffRetry?.error" class="assistant-error" role="alert">{{ handoffRetry.error }}</p>
     <p v-else-if="retryRequested" class="assistant-setting-saved" role="status">已请求重试。整理结果会显示在她对话上方的状态里。</p>
     <details v-if="handoffValues && handoff.current" class="assistant-handoff-options">
       <summary>整理参数与提示词<span v-if="handoff.draft" class="assistant-handoff-dirty">未保存</span></summary>
@@ -194,6 +207,8 @@ function choose(value: string) {
 .assistant-setting-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
 .assistant-setting-text { max-width: 640px; margin: 0; color: var(--alu-text-muted); font-size: var(--alu-meta-size); line-height: 1.7; }
 .assistant-setting-row { display: flex; align-items: center; gap: 8px; max-width: 520px; }
+.memory-source-choice label { display: flex; min-height: 38px; align-items: center; gap: 10px; font-size: var(--alu-ui-size); color: var(--alu-text); cursor: pointer; overflow-wrap: anywhere; }
+.memory-source-choice input { flex: none; width: 18px; height: 18px; margin: 0; accent-color: var(--alu-highlight); }
 .assistant-handoff-options { min-width: 0; }
 .assistant-handoff-options > summary { padding: 5px 0; cursor: pointer; color: var(--alu-accent); font-size: var(--alu-meta-size); line-height: 1.6; }
 .assistant-handoff-dirty { margin-left: 8px; color: var(--alu-warning-text); font-size: var(--alu-micro-size); }

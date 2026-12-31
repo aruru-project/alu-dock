@@ -26,6 +26,8 @@ pub struct HostInfo {
     pub supports_persistent: bool,
     #[serde(skip)]
     pub supports_model_capabilities: bool,
+    #[serde(skip)]
+    pub supports_assistant_workspaces: bool,
     pub state: String,
     pub host: HostIdentity,
     pub catalog: Value,
@@ -90,6 +92,10 @@ impl DockClient {
             .capabilities
             .iter()
             .any(|capability| capability == capabilities::MODEL_INPUTS_V1);
+        result.supports_assistant_workspaces = hello
+            .capabilities
+            .iter()
+            .any(|capability| capability == capabilities::ASSISTANT_WORKSPACES_V1);
         Ok(result)
     }
 }

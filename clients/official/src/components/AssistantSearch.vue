@@ -105,7 +105,7 @@ function rewriteInput(id: string, event: Event) {
 .assistant-timeline-list { display: grid; gap: 6px; margin: 0; padding: 0; list-style: none; }
 .assistant-timeline-line { display: grid; gap: 5px; padding: 9px 11px; border: 1px solid var(--alu-border); border-left: 3px solid var(--alu-accent-border); border-radius: 9px; background: var(--alu-bg-raised); }
 .assistant-timeline-line.is-forgotten { border-left-color: var(--alu-border); opacity: .7; }
-.assistant-timeline-meta { display: flex; flex-wrap: wrap; gap: 4px 12px; color: var(--alu-text-muted); font-size: var(--alu-micro-size); }
+.assistant-timeline-meta { overflow-wrap: anywhere; display: flex; flex-wrap: wrap; gap: 4px 12px; color: var(--alu-text-muted); font-size: var(--alu-micro-size); }
 .assistant-timeline-text { color: var(--alu-text); font: var(--alu-meta-size)/1.6 var(--font-reading); overflow-wrap: anywhere; white-space: pre-wrap; }
 .assistant-timeline-line.is-forgotten .assistant-timeline-text { text-decoration: line-through; }
 .assistant-timeline-editor { width: 100%; box-sizing: border-box; padding: 6px 8px; border: 1px solid var(--alu-border-light); border-radius: 7px; background: var(--alu-bg); color: var(--alu-text); font: var(--alu-meta-size)/1.6 var(--font-reading); resize: vertical; }
@@ -118,7 +118,7 @@ function rewriteInput(id: string, event: Event) {
 .assistant-results { display: grid; gap: 6px; }
 .assistant-hit { display: grid; gap: 4px; width: 100%; padding: 9px 11px; cursor: pointer; border: 1px solid var(--alu-border); border-radius: 9px; background: var(--alu-bg-raised); text-align: left; }
 .assistant-hit:hover { border-color: var(--alu-border-light); background: var(--alu-hover); }
-.assistant-hit-meta { display: flex; flex-wrap: wrap; gap: 4px 12px; color: var(--alu-text-muted); font-size: var(--alu-micro-size); }
+.assistant-hit-meta { overflow-wrap: anywhere; display: flex; flex-wrap: wrap; gap: 4px 12px; color: var(--alu-text-muted); font-size: var(--alu-micro-size); }
 .assistant-hit-snippet { color: var(--alu-text); font: var(--alu-meta-size)/1.6 var(--font-reading); overflow-wrap: anywhere; white-space: pre-wrap; }
 @media (max-width: 640px) {
   .assistant-search label input { width: 132px; }
