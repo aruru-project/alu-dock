@@ -169,7 +169,7 @@ class AssistantAgent implements WorkerAgent {
   private readonly savedState = new Map<string, string>();
   private manualCompacting = false;
   /** The messages themselves are already in the conversation. Only their wake-up waits. */
-  private replacing?: { wokenBy?: string };
+  private replacing?: { wake?: { reason: string; firedAt: string } };
   private readonly workReceipts: WorkMessageReceipts;
   readonly recoveredChildReceipts?: WorkerAgent["recoveredChildReceipts"];
   private disposed: Promise<AgentCleanupResult> | undefined;
@@ -355,7 +355,7 @@ class AssistantAgent implements WorkerAgent {
       ...(sessionFile === undefined ? {} : { sessionFile }),
       ...(this.current.onDisk ? { durableSessionFile: sessionFile } : {}),
       isStreaming: this.engine.isStreaming,
-      ...(this.replacing?.wokenBy && this.model && !this.disposed ? { hasPendingMail: true } : {}),
+      ...(this.replacing?.wake && this.model && !this.disposed ? { hasPendingMail: true } : {}),
       isCompacting: this.manualCompacting,
       modelState: this.modelState(),
       metrics: this.current.metrics(this.model?.contextWindow),
@@ -440,13 +440,15 @@ class AssistantAgent implements WorkerAgent {
       ready = true;
       return { cancelled: false };
     } finally {
-      const { wokenBy } = this.replacing;
+      const { wake } = this.replacing;
       this.replacing = undefined;
-      if (wokenBy && !this.disposed) {
-        // Only start a reply after the new tools and the replacement event. Passing the
-        // mail again would duplicate the entries recorded during the transition.
-        if (ready && this.model) void this.engine.prompt([], wokenBy);
-        else {
+      if (wake && !this.disposed) {
+        // The triggering message precedes the status note in this case. Carry its
+        // arrival time to the note without sending the message to the model twice.
+        if (ready && this.model) {
+          this.current.recordedWakeAt = wake.firedAt;
+          void this.engine.prompt([], wake.reason);
+        } else {
           void this.current.recorder.sync();
           if (!ready) this.publish({ type: "dock_extension_error", error: "重新加载未完成，收到的消息已保留。请重新加载后继续对话。" });
         }
@@ -700,22 +702,25 @@ class AssistantAgent implements WorkerAgent {
   private reminderDue(reminder: Reminder, lateMs: number): void {
     const late = lateMs >= 60_000 ? `（晚了 ${Math.round(lateMs / 60_000)} 分钟）` : "";
     const content = `[提醒 · 你定在 ${localMinute(new Date(reminder.at))}${late}]\n${reminder.text}`;
-    const firedAt = new Date(Date.parse(reminder.at) + lateMs).toISOString();
-    this.arrive({ customType: REMINDER_NOTE_TYPE, content, display: true, details: { id: reminder.id, at: reminder.at, firedAt } }, `你定的提醒（#${reminder.id}）`);
+    this.arrive({ customType: REMINDER_NOTE_TYPE, content, display: true, details: { id: reminder.id, at: reminder.at } }, `你定的提醒（#${reminder.id}）`);
   }
 
   /**
    * Something that is not her owner speaking reached her. While she replies it joins the reply at
    * its next step; while she is idle it starts a reply. Without a model it waits in the conversation.
    */
-  private arrive(entry: { customType: string; content: string; display: boolean; details?: unknown }, wokenBy: string, delivery?: "steer" | "followUp"): void {
-    const message = customMessage(entry.customType, entry.content, entry.display, entry.details);
+  private arrive(entry: { customType: string; content: string; display: boolean; details: object }, wokenBy: string, delivery?: "steer" | "followUp"): void {
+    // Pi appends queued custom messages later. Keep the actual time for every kind
+    // of notice, including reminders and quiet children. Watches supply their own.
+    const timestamp = Date.now();
+    const details = { firedAt: new Date(timestamp).toISOString(), ...entry.details };
+    const message: AgentMessage = { role: "custom", ...entry, details, timestamp };
     if (this.replacing) {
       // The first message event must already tell a watcher that the reply is pending.
-      const previous = this.replacing.wokenBy;
-      this.replacing.wokenBy ??= wokenBy;
+      const previous = this.replacing.wake;
+      this.replacing.wake ??= { reason: wokenBy, firedAt: details.firedAt };
       try { this.engine.recordUnanswered(message); }
-      catch (error) { this.replacing.wokenBy = previous; throw error; }
+      catch (error) { this.replacing.wake = previous; throw error; }
       return;
     }
     this.engine.arrive(message, wokenBy, delivery);
@@ -851,6 +856,8 @@ class AssistantAgent implements WorkerAgent {
    * clients, and stays where it was written so the model's cached prefix does not change.
    */
   private async noteStatus(wokenBy: string) {
+    const firedAt = this.current.recordedWakeAt;
+    this.current.recordedWakeAt = undefined;
     const lost = this.desk.takeLost();
     const status = renderStatus({
       now: new Date(), wokenBy, dockTools: this.host.dockToolsEnabled(), works: this.host.dockToolsEnabled() ? await this.desk.list() : [], selfId: this.host.identity.instanceId,
@@ -860,7 +867,8 @@ class AssistantAgent implements WorkerAgent {
       status.content,
       ...(lost.length === 0 ? [] : [`这个 Work 重新打开过，下面这些你派出去的子 Work 已经不在了，它们没交的结果不会再来：${lost.map((name) => `「${name}」`).join("、")}。有事叫醒你时再跟主人说，需要的话重新派。`]),
     ].join("\n");
-    return status.details ? { content, details: status.details } : content;
+    const details = firedAt ? { ...status.details, firedAt } : status.details;
+    return details ? { content, details } : content;
   }
 
   private observe(event: AssistantSessionEvent): void {
@@ -974,6 +982,7 @@ class AssistantAgent implements WorkerAgent {
 
 /** The conversation, its client history and its counts have the same lifetime. */
 class AssistantConversation implements PiConversationSource {
+  recordedWakeAt?: string;
   private durable = false;
   private countedThrough: string | undefined;
   private metricsValue: AgentSessionMetrics = {
@@ -1056,9 +1065,4 @@ class AssistantConversation implements PiConversationSource {
     }
     return branch;
   }
-}
-
-/** A message in the conversation that is neither her owner's nor hers, as Pi's sessions keep them. */
-function customMessage(customType: string, content: string, display: boolean, details?: unknown): AgentMessage {
-  return { role: "custom", customType, content, display, ...(details === undefined ? {} : { details }), timestamp: Date.now() };
 }

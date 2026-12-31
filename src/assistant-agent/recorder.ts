@@ -194,8 +194,9 @@ function inputTime(entry: SessionEntry, session: SessionManager): number | undef
     time = entry.message.timestamp;
   } else if (entry.type === "custom_message") {
     const details = entry.details as { receiptId?: string; firedAt?: string } | undefined;
-    const at = entry.customType === WORK_MESSAGE_TYPE && details?.receiptId
-      ? session.getEntry(details.receiptId)?.timestamp : details?.firedAt;
+    const receipt = entry.customType === WORK_MESSAGE_TYPE && details?.receiptId
+      ? session.getEntry(details.receiptId) : undefined;
+    const at = receipt?.timestamp ?? details?.firedAt;
     if (typeof at === "string") time = Date.parse(at);
   }
   return time !== undefined && Number.isSafeInteger(time) && time >= 0 ? time : undefined;
@@ -293,7 +294,14 @@ export function replyInput(session: SessionManager, entry = session.getLeafEntry
       if (message.stopReason === "aborted" || message.stopReason === "error" || !message.content?.some(block => block.type === "toolCall")) break;
     }
     const custom = entry.type === "custom_message" ? entry : message?.role === "custom" ? message : undefined;
-    if (custom?.customType === ASSISTANT_STATUS_NOTE || custom?.customType === WORK_WAKE_TYPE) break;
+    if (custom?.customType === ASSISTANT_STATUS_NOTE) {
+      // Mail already recorded during New or Reload woke this reply before the
+      // status note. Its timestamp is on the note, not in a previous owner turn.
+      const deferred = inputTime(entry, session);
+      if (deferred !== undefined) return { inputMs: deferred };
+      break;
+    }
+    if (custom?.customType === WORK_WAKE_TYPE) break;
     // With no owner question, the first reminder or Work message since the
     // last answer woke the assistant. Later mail does not reset that time.
     if (custom && !DOCK_ONLY.has(custom.customType)) wake = entry;
