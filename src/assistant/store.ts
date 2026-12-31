@@ -1,10 +1,13 @@
 import { DatabaseSync, type SQLInputValue, type StatementSync } from "node:sqlite";
 import { ASSISTANT_DB_BUSY_TIMEOUT_MS } from "./backup.js";
+import { writeTransaction } from "./transaction.js";
 import { workMessageInfo } from "../core/work-message.js";
 
 import {
   ASSISTANT_SPOKEN_KINDS,
+  ASSISTANT_TIME_RANGE_MS,
   ASSISTANT_TOOL_NAMES,
+  DEFAULT_ASSISTANT_KEY,
   AssistantError,
   MAX_ASSISTANT_FORGOTTEN_ENTRIES,
   MAX_ASSISTANT_RESULT_BYTES,
@@ -45,8 +48,9 @@ import {
  * read connections on other threads (see readers.ts), which SQLite's WAL journal lets run alongside a write.
  */
 
+const BASE_SCHEMA = "1";
+const SOURCE_AWARE_SCHEMA = "2";
 const SCHEMA = `
-PRAGMA journal_mode = WAL;
 CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS sessions (
   session_id TEXT PRIMARY KEY,
@@ -163,11 +167,41 @@ CREATE TABLE IF NOT EXISTS skipped_parts (
   after_row INTEGER NOT NULL, through_row INTEGER NOT NULL,
   due INTEGER NOT NULL DEFAULT 0
 );
-INSERT OR IGNORE INTO meta (key, value) VALUES ('schema', '1');
+INSERT OR IGNORE INTO meta (key, value) VALUES ('schema', '${BASE_SCHEMA}');
 INSERT OR IGNORE INTO meta (key, value) VALUES ('max_shift_ms', '0');
 `;
-/** The database layout this code reads and writes; a newer one is refused rather than misread. */
-const SCHEMA_VERSION = "1";
+
+// One row per choice the owner has made; NULL since_ms means off. A new opt-in starts a
+// new period even within the same session. Existing entries predate the first choice and
+// belong to default's initial period. A trial entry is recorded with a NULL period forever.
+const MEMORY_INPUTS = `
+ALTER TABLE sessions ADD COLUMN assistant_key TEXT NOT NULL DEFAULT '${DEFAULT_ASSISTANT_KEY}';
+ALTER TABLE entries ADD COLUMN memory_period INTEGER DEFAULT 1;
+CREATE TABLE memory_inputs (assistant_key TEXT PRIMARY KEY, period INTEGER NOT NULL, since_ms INTEGER);
+INSERT INTO memory_inputs VALUES ('${DEFAULT_ASSISTANT_KEY}', 1, ${-ASSISTANT_TIME_RANGE_MS});
+-- Background reading uses these views, including for lead-in, retry and starting over.
+-- Interactive search, recall and attribution still see the full shared history.
+CREATE VIEW memory_entries AS
+  SELECT e.*, s.assistant_key FROM entries e JOIN sessions s USING (session_id)
+    JOIN memory_inputs i ON i.assistant_key = s.assistant_key AND i.period = e.memory_period
+  WHERE i.since_ms IS NOT NULL;
+-- Keep a memory intact when even one of its sources is outside the current selection.
+CREATE VIEW selected_memories AS
+  SELECT m.*, (SELECT json_group_array(DISTINCT e.assistant_key) FROM memory_sources p
+    JOIN memory_entries e ON e.id = p.entry_row WHERE p.memory_id = m.id) AS source_keys
+  FROM memories m WHERE EXISTS (SELECT 1 FROM memory_inputs WHERE since_ms IS NOT NULL)
+    AND NOT EXISTS (SELECT 1 FROM memory_sources p WHERE p.memory_id = m.id
+      AND NOT EXISTS (SELECT 1 FROM memory_entries e WHERE e.id = p.entry_row));
+`;
+
+/**
+ * The extra columns have defaults for old writers. Require a source-aware service in the
+ * same transaction as the first tagged session or change of selection: starting over on an
+ * older release would otherwise read even trial conversations. Default-only use can roll back.
+ */
+export function requireSourceAwareService(db: DatabaseSync): void {
+  db.prepare("UPDATE meta SET value = ? WHERE key = 'schema' AND value = ?").run(SOURCE_AWARE_SCHEMA, BASE_SCHEMA);
+}
 
 /**
  * The entries that are words said, by the owner, by her or by another Work, as an SQL condition on
@@ -229,10 +263,13 @@ export interface EntryRow {
   forgotten: number;
 }
 
+export type MemoryEntryRow = EntryRow & { assistant_key: string };
+
 type AnsweredEntry = Pick<EntryRow, "id" | "forgotten" | "kind">;
 
 export interface SessionRow {
   session_id: string;
+  assistant_key: string;
   session_file: string | null;
   cwd: string | null;
   name: string | null;
@@ -261,15 +298,18 @@ export class AssistantStore {
         ? (this.db.prepare("SELECT value FROM meta WHERE key = 'schema'").get() as { value: string } | undefined)?.value
         : undefined;
       const fresh = tables.length === 0;
-      if (!(version === SCHEMA_VERSION || (fresh && !options.reader))) {
+      if (!(version === SOURCE_AWARE_SCHEMA || version === BASE_SCHEMA || (fresh && !options.reader))) {
         throw new Error(`The assistant's memory at ${path} has ${fresh ? "not been set up" : `layout ${version ?? "unknown"}`}, which this Dock cannot read. It is left as it is.`);
       }
       if (!options.reader) {
-        this.db.exec(SCHEMA);
-        // Nullable and additive: older writers use named columns; existing records remain unchanged.
-        if (!this.db.prepare("SELECT 1 FROM pragma_table_info('entries') WHERE name = 'work_message'").get()) {
-          this.db.exec("ALTER TABLE entries ADD COLUMN work_message TEXT");
-        }
+        this.db.exec("PRAGMA journal_mode = WAL");
+        writeTransaction(this.db, () => {
+          this.db.exec(SCHEMA);
+          if (!this.db.prepare("SELECT 1 FROM pragma_table_info('entries') WHERE name = 'work_message'").get()) {
+            this.db.exec("ALTER TABLE entries ADD COLUMN work_message TEXT");
+          }
+          if (!tables.includes("memory_inputs") && version !== SOURCE_AWARE_SCHEMA) this.db.exec(MEMORY_INPUTS);
+        });
       }
     } catch (error) {
       this.db.close();
@@ -281,6 +321,16 @@ export class AssistantStore {
 
   /** The writing connection, shared with her memories (memories.ts), her timeline and extraction, which keep their rows beside the conversations. */
   get connection(): DatabaseSync { return this.db; }
+
+  memorySources(): string[] {
+    const rows = this.db.prepare("SELECT assistant_key FROM memory_inputs WHERE since_ms IS NOT NULL ORDER BY assistant_key = ? DESC, assistant_key")
+      .all(DEFAULT_ASSISTANT_KEY) as Array<{ assistant_key: string }>;
+    return rows.map(row => row.assistant_key);
+  }
+
+  memoryInput(key: string): { period: number; since_ms: number } | undefined {
+    return this.db.prepare("SELECT period, since_ms FROM memory_inputs WHERE assistant_key = ? AND since_ms IS NOT NULL").get(key) as { period: number; since_ms: number } | undefined;
+  }
 
   /** The last entry of the Agent's session recorded so far, kept or not. */
   recorded(sessionId: string): { lastEntryId?: string } {
@@ -309,11 +359,11 @@ export class AssistantStore {
           started_ms = min(started_ms, excluded.started_ms),
           last_at = CASE WHEN excluded.last_ms > last_ms THEN excluded.last_at ELSE last_at END,
           last_ms = max(last_ms, excluded.last_ms),`;
-    this.db.exec("BEGIN IMMEDIATE");
-    try {
-      this.db.prepare(`
-        INSERT INTO sessions (session_id, session_file, cwd, name, work_id, machine, started_at, started_ms, last_at, last_ms, through_entry_id)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    const key = source.assistantKey ?? DEFAULT_ASSISTANT_KEY;
+    writeTransaction(this.db, () => {
+      const { changes } = this.db.prepare(`
+        INSERT INTO sessions (session_id, session_file, cwd, name, work_id, machine, started_at, started_ms, last_at, last_ms, through_entry_id, assistant_key)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT (session_id) DO UPDATE SET
           session_file = coalesce(excluded.session_file, session_file),
           cwd = excluded.cwd,
@@ -321,20 +371,24 @@ export class AssistantStore {
           work_id = coalesce(excluded.work_id, work_id),
           machine = coalesce(excluded.machine, machine),${moveTimes}
           through_entry_id = excluded.through_entry_id
+        WHERE sessions.assistant_key = excluded.assistant_key
       `).run(session.sessionId, session.sessionFile ?? null, session.cwd, session.name ?? null, source.workId ?? null, source.machine ?? null,
-        first.at, first.ms, last.at, last.ms, throughEntryId);
+        first.at, first.ms, last.at, last.ms, throughEntryId, key);
+      if (!changes) throw new AssistantError("invalid_request", "这段会话来自另一个助手，请回到原助手继续聊天。");
+      if (key !== DEFAULT_ASSISTANT_KEY) requireSourceAwareService(this.db);
+      const input = this.memoryInput(key);
       const known = this.db.prepare("SELECT id, forgotten, kind FROM entries WHERE session_id = ? AND entry_id = ?");
       const earlier = (entryId?: string) => entryId === undefined ? undefined : known.get(session.sessionId, entryId) as AnsweredEntry | undefined;
       const continued = this.db.prepare("INSERT INTO continued_answers (question, answer) VALUES (?, ?)");
       const latestIn = this.db.prepare("SELECT max(id) AS id FROM entries WHERE id >= ? AND id < ?");
       const insert = this.db.prepare(`
-        INSERT INTO entries (id, session_id, entry_id, parent_id, at, at_ms, work_id, machine, kind, text, tool_name, tool_calls, truncated, search_text, forgotten, work_message)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        INSERT INTO entries (id, session_id, entry_id, parent_id, at, at_ms, work_id, machine, kind, text, tool_name, tool_calls, truncated, search_text, forgotten, work_message, memory_period)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       `);
       const hide = this.db.prepare("INSERT OR IGNORE INTO memory_hides (memory_id, entry_row) VALUES (?, ?)");
       let shift = 0;
       let waiting = 0;
-      let inserted = 0;
+      let active = false;
       for (const entry of entries) {
         if (known.get(session.sessionId, entry.entryId)) continue;
         // A parent this session has not kept, such as history before a resume, is not named.
@@ -345,22 +399,21 @@ export class AssistantStore {
         shift = Math.max(shift, Math.floor(id / ENTRY_IDS_PER_MS) - ms);
         const searched = searchText(entry);
         const hiding = this.hidingMemories(session.sessionId, entry, parent, question);
-        if (ASSISTANT_SPOKEN_KINDS.includes(entry.kind) && entry.text.length > 0) waiting += entry.text.length;
-        inserted += 1;
+        // Check when it was said as well as when it arrived: the recorder can catch up after a restart.
+        const period = input && ms >= input.since_ms ? input.period : null;
+        if (period !== null) {
+          active = true;
+          if (ASSISTANT_SPOKEN_KINDS.includes(entry.kind)) waiting += entry.text.length;
+        }
         insert.run(id, session.sessionId, entry.entryId, parent ? entry.parentId! : null, entry.at, ms, source.workId ?? null, source.machine ?? null,
-          entry.kind, entry.text, entry.toolName ?? null, entry.toolCalls === undefined ? null : JSON.stringify(entry.toolCalls), entry.truncated ? 1 : 0, searched, hiding.length, entry.workMessage ? JSON.stringify(entry.workMessage) : null);
+          entry.kind, entry.text, entry.toolName ?? null, entry.toolCalls === undefined ? null : JSON.stringify(entry.toolCalls), entry.truncated ? 1 : 0, searched, hiding.length, entry.workMessage ? JSON.stringify(entry.workMessage) : null, period);
         if (question) continued.run(question.id, id);
         for (const memoryId of hiding) hide.run(memoryId, id);
       }
-      // Anything said or done keeps the conversation going; only words said wait to be read.
-      if (inserted > 0) this.db.prepare("UPDATE sessions SET waiting_chars = waiting_chars + ?, recorded_ms = ? WHERE session_id = ?").run(waiting, Date.now(), session.sessionId);
+      // Only a selected conversation can postpone background work.
+      if (active) this.db.prepare("UPDATE sessions SET waiting_chars = waiting_chars + ?, recorded_ms = ? WHERE session_id = ?").run(waiting, Date.now(), session.sessionId);
       if (shift > 0) this.db.prepare("UPDATE meta SET value = max(CAST(value AS INTEGER), ?) WHERE key = 'max_shift_ms'").run(shift);
-      this.db.exec("COMMIT");
-    } catch (error) {
-      // SQLite may already have rolled back (a full disk, an I/O error); the first error is the one to report.
-      try { this.db.exec("ROLLBACK"); } catch { /* no transaction was left open */ }
-      throw error;
-    }
+    });
     return { lastEntryId: throughEntryId };
   }
 
@@ -565,6 +618,7 @@ export class AssistantStore {
 export function sessionInfoOf(row: SessionRow): AssistantSessionInfo {
   return {
     sessionId: row.session_id,
+    assistantKey: row.assistant_key,
     ...(row.session_file ? { sessionFile: row.session_file } : {}),
     ...(row.cwd ? { cwd: row.cwd } : {}),
     ...(row.name ? { name: row.name } : {}),

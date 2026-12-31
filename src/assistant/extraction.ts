@@ -18,8 +18,8 @@ import {
   type ModelPrompt,
   type ShownMemory,
 } from "./extraction-prompt.js";
-import type { AssistantMemories, MemoryRow } from "./memories.js";
-import { SPOKEN, forgettings, type EntryRow } from "./store.js";
+import type { AssistantMemories, MemoryRow, SelectedMemoryRow } from "./memories.js";
+import { SPOKEN, forgettings, requireSourceAwareService, type EntryRow, type MemoryEntryRow } from "./store.js";
 import type { AssistantTimeline, EpisodeRow } from "./timeline.js";
 
 /*
@@ -47,7 +47,8 @@ import type { AssistantTimeline, EpisodeRow } from "./timeline.js";
  * A conversation read again later, as after starting over, would otherwise bring those back.
  *
  * One pass runs at a time, with the model chosen in the assistant's settings; without one, nothing
- * runs. Starting over (reorganize) sets aside what the background made and reads everything again.
+ * runs. Both passes, including starting over, read only the owner's selected periods. See the
+ * memory_entries and selected_memories views in store.ts. Other conversations remain searchable.
  * Neither pass changes a memory or a timeline line the owner changed last, nor whether a memory
  * is loaded every session once the owner chose that. Changes are checked against what the model was
  * shown, so one the owner or the assistant made meanwhile is never overwritten. When something was
@@ -78,7 +79,7 @@ export interface ExtractionTiming {
   chunkChars: number;
   /** How often to look for work while there is none. */
   tickMs: number;
-  /** Dreaming waits until nothing was recorded anywhere for this long, */
+  /** Dreaming waits until all selected conversations have been quiet for this long, */
   quietMs: number;
   /** and then runs once this many memories changed, */
   dreamChanges: number;
@@ -154,7 +155,7 @@ export class AssistantExtraction {
   private notice: string | undefined;
   private readonly unreadable = new Map<string, number>();
   private readonly refused = new Map<string, Refusal>();
-  /** Goes up when everything is read again, so a pass started before does not apply what it made. */
+  /** Invalidates work started before a reorganization or withdrawal of a memory source. */
   private generation = 0;
 
   constructor(
@@ -210,29 +211,59 @@ export class AssistantExtraction {
     return this.settings();
   }
 
+  /** Only a real change starts a new period. In particular a repeated "on" preserves its start. */
+  setMemorySource(key: string, enabled: boolean): void {
+    const changed = this.memories.write(() => {
+      const { changes } = enabled
+        ? this.db.prepare(`INSERT INTO memory_inputs (assistant_key, period, since_ms) VALUES (?, 1, ?)
+            ON CONFLICT (assistant_key) DO UPDATE SET period = period + 1, since_ms = excluded.since_ms
+            WHERE since_ms IS NULL`).run(key, this.now())
+        : this.db.prepare("UPDATE memory_inputs SET since_ms = NULL WHERE assistant_key = ? AND since_ms IS NOT NULL").run(key);
+      if (!changes) return false;
+      requireSourceAwareService(this.db);
+      if (!enabled) {
+        this.db.prepare("UPDATE sessions SET waiting_chars = 0, recorded_ms = 0, extracted_through = 0 WHERE assistant_key = ?").run(key);
+        this.db.prepare("DELETE FROM skipped_parts WHERE session_id IN (SELECT session_id FROM sessions WHERE assistant_key = ?)").run(key);
+      }
+      return true;
+    });
+    // A dream or extraction of another session may also have been shown its words.
+    if (changed && !enabled) this.invalidate();
+  }
+
   /**
    * The owner starts over with `model`: what the background made is set aside, its memories among
-   * the retired, where each can be restored, and its timeline lines removed; every conversation is
-   * read again from its start. What the owner or she wrote or changed stays, and so does whatever
+   * the retired, where each can be restored, and its timeline lines removed; selected conversations
+   * are read again. What the owner or she wrote or changed stays, and so does whatever
    * the owner had her forget, with the lines that went with it.
    */
   reorganize(model: AssistantModelRef): AssistantReorganizeResult {
     const counts = this.memories.write(() => {
-      const made = this.db.prepare(`SELECT * FROM memories m WHERE m.state = 'active' AND m.resident_fixed = 0
+      const made = this.db.prepare(`SELECT * FROM selected_memories m WHERE m.state = 'active' AND m.resident_fixed = 0
         AND NOT EXISTS (SELECT 1 FROM memory_changes c WHERE c.memory_id = m.id AND c.author IN ('owner', 'assistant'))`).all() as unknown as MemoryRow[];
       // Set aside as the background's own doing: what the owner himself set aside is not made again (BARRED), these are.
       for (const row of made) this.memories.change(row, { state: "retired" }, "extraction");
       const lines = this.db.prepare(`DELETE FROM episodes WHERE edited = 0
+        AND EXISTS (SELECT 1 FROM memory_entries e WHERE e.id = episodes.from_row)
         AND NOT EXISTS (SELECT 1 FROM episodes_forgotten_with w WHERE w.episode_id = episodes.id)`).run();
       this.db.prepare("DELETE FROM skipped_parts").run();
-      this.db.prepare(`UPDATE sessions SET extracted_through = 0, waiting_chars = (SELECT coalesce(sum(length(text)), 0) FROM entries
-        WHERE entries.session_id = sessions.session_id AND ${SPOKEN})`).run();
+      this.db.prepare(`UPDATE sessions SET extracted_through = 0, waiting_chars = (SELECT coalesce(sum(length(text)), 0) FROM memory_entries e
+        WHERE e.session_id = sessions.session_id AND ${SPOKEN})`).run();
       this.setMeta("extraction_model", JSON.stringify({ provider: model.provider, id: model.id }));
       return { retiredMemories: made.length, removedLines: Number(lines.changes) };
     });
-    this.generation += 1;
-    this.restart();
+    this.invalidate();
     return { extractionModel: { provider: model.provider, id: model.id }, ...counts };
+  }
+
+  /** Cancel what is in flight and discard even a late successful reply to the old prompt. */
+  private invalidate(): void {
+    this.generation += 1;
+    if (this.running) {
+      this.cancel.abort();
+      this.cancel = new AbortController();
+    }
+    this.restart();
   }
 
   /** After the owner's change: earlier failures are forgotten and the next pass may start at once. */
@@ -280,16 +311,18 @@ export class AssistantExtraction {
     if (now < this.retryAt) { this.schedule(this.retryAt - now); return; }
     const job = this.nextJob(now);
     if (!job) { this.schedule(this.timing.tickMs); return; }
+    const generation = this.generation;
     this.running = (async () => {
       try {
         if (job.kind === "extract") await this.extract(job, model);
         else await this.dream(job, model);
+        if (generation !== this.generation) return;
         this.failure = undefined;
         this.streak = 0;
         this.retryAt = 0;
         this.setMeta("last_run_ms", String(this.now()));
       } catch (error) {
-        if (!this.stopped) this.fail(error);
+        if (!this.stopped && generation === this.generation) this.fail(error);
       }
     })().finally(() => {
       this.running = undefined;
@@ -312,7 +345,7 @@ export class AssistantExtraction {
     const parts = this.db.prepare("SELECT id, session_id, after_row, through_row FROM skipped_parts WHERE due = 1 ORDER BY after_row LIMIT ?")
       .all(room) as Array<{ id: number; session_id: string; after_row: number; through_row: number }>;
     const sessions = this.db.prepare(`SELECT s.session_id, s.extracted_through FROM sessions s WHERE s.waiting_chars > 0 AND (s.recorded_ms <= ? OR s.waiting_chars >= ?)
-      ORDER BY (SELECT min(id) FROM entries WHERE entries.session_id = s.session_id AND entries.id > s.extracted_through AND ${SPOKEN}) LIMIT ?`)
+      ORDER BY (SELECT min(id) FROM memory_entries e WHERE e.session_id = s.session_id AND e.id > s.extracted_through AND ${SPOKEN}) LIMIT ?`)
       .all(now - this.timing.idleMs, this.timing.busyChars, room) as Array<{ session_id: string; extracted_through: number }>;
     const reading: Job[] = [
       ...parts.map((part) => ({ kind: "extract" as const, key: `part ${part.id}:${part.after_row}`, sessionId: part.session_id, part: { id: part.id, after: part.after_row, through: part.through_row } })),
@@ -327,12 +360,12 @@ export class AssistantExtraction {
       .reduce<Job | undefined>((first, job) => (first === undefined || due(job) < due(first) ? job : first), undefined);
   }
 
-  /** Dreaming, once nothing was recorded anywhere for a while and enough memories changed or enough time passed. */
+  /** Dreaming, once selected conversations are quiet and enough memories changed or enough time passed. */
   private dreamDue(now: number): Job | undefined {
-    const { latest } = this.db.prepare("SELECT max(recorded_ms) AS latest FROM sessions").get() as { latest: number | null };
+    const { latest } = this.db.prepare("SELECT max(recorded_ms) AS latest FROM sessions WHERE recorded_ms > 0").get() as { latest: number | null };
     if (latest !== null && latest > now - this.timing.quietMs) return undefined;
     const dreamedThrough = Number(this.meta("dreamed_through") ?? 0);
-    const { changed } = this.db.prepare(`SELECT count(DISTINCT m.id) AS changed FROM memory_changes c JOIN memories m ON m.id = c.memory_id
+    const { changed } = this.db.prepare(`SELECT count(DISTINCT m.id) AS changed FROM memory_changes c JOIN selected_memories m ON m.id = c.memory_id
       WHERE c.id > ? AND c.author IN ('extraction', 'assistant') AND m.state = 'active' AND m.author <> 'owner'`).get(dreamedThrough) as { changed: number };
     if (changed === 0) return undefined;
     const dreamed = Number(this.meta("dreamed_ms") ?? 0);
@@ -348,8 +381,8 @@ export class AssistantExtraction {
     const generation = this.generation;
     const forgetting = forgettings(this.db);
     const after = part?.after ?? (this.db.prepare("SELECT extracted_through FROM sessions WHERE session_id = ?").get(sessionId) as { extracted_through: number }).extracted_through;
-    const rows = this.db.prepare(`SELECT * FROM entries WHERE session_id = ? AND id > ? AND id <= ? AND ${SPOKEN} ORDER BY id LIMIT ?`)
-      .all(sessionId, after, part?.through ?? Number.MAX_SAFE_INTEGER, ENTRIES_PER_READ) as unknown as EntryRow[];
+    const rows = this.db.prepare(`SELECT * FROM memory_entries WHERE session_id = ? AND id > ? AND id <= ? AND ${SPOKEN} ORDER BY id LIMIT ?`)
+      .all(sessionId, after, part?.through ?? Number.MAX_SAFE_INTEGER, ENTRIES_PER_READ) as unknown as MemoryEntryRow[];
     const lines: string[] = [];
     const refs: number[] = [];
     const rowById = new Map<number, EntryRow>();
@@ -386,6 +419,7 @@ export class AssistantExtraction {
     const shownEpisodes = this.timeline.latestOf(sessionId, EPISODES_SHOWN, rowById.get(refs[0]!)!.at_ms);
     const found = new Map<number, MemoryRow>();
     const [persona, notes] = await Promise.all([this.documents.get("persona"), this.documents.get("notes")]);
+    if (this.stopped || generation !== this.generation) return;
     let reply: string;
     try {
       reply = await this.model.complete(model, extractionPrompt({ persona: persona.text, notes: notes.text, resident, episodes: shownEpisodes, leadIn, lines }), this.cancel.signal,
@@ -404,7 +438,7 @@ export class AssistantExtraction {
       this.log(`Assistant extraction passed over part of session ${sessionId} after repeated failures: ${error instanceof Error ? error.message : String(error)}`);
       return;
     }
-    // Everything is being read again from the start: what this pass made is not wanted.
+    // The owner started over or withdrew a source while this pass was running.
     if (generation !== this.generation) return;
     this.answered(key);
     let parsed: ReturnType<typeof parseExtractionReply>;
@@ -502,9 +536,10 @@ export class AssistantExtraction {
     if (focus.length === 0) { this.memories.write(finish); return; }
     const focusIds = new Set(focus.map((memory) => memory.row.id));
     const resident = this.residentShown().filter((memory) => !focusIds.has(memory.row.id));
-    const residentTotal = this.db.prepare("SELECT count(*) AS count, coalesce(sum(length(text)), 0) AS chars FROM memories WHERE state = 'active' AND resident = 1").get() as { count: number; chars: number };
+    const residentTotal = this.db.prepare("SELECT count(*) AS count, coalesce(sum(length(text)), 0) AS chars FROM selected_memories WHERE state = 'active' AND resident = 1").get() as { count: number; chars: number };
     const found = new Map<number, MemoryRow>();
     const [persona, notes] = await Promise.all([this.documents.get("persona"), this.documents.get("notes")]);
+    if (this.stopped || generation !== this.generation) return;
     let reply: string;
     try {
       reply = await this.model.complete(model, dreamPrompt({ persona: persona.text, notes: notes.text, focus, resident, residentTotal }), this.cancel.signal,
@@ -520,7 +555,7 @@ export class AssistantExtraction {
       this.log(`Assistant dreaming passed over its changes after repeated failures: ${error instanceof Error ? error.message : String(error)}`);
       return;
     }
-    // Everything is being read again from the start: the old model's tidying is not wanted.
+    // This batch may include words from a source the owner has just withdrawn.
     if (generation !== this.generation) return;
     this.answered(job.key);
     let parsed: ReturnType<typeof parseDreamReply>;
@@ -537,7 +572,8 @@ export class AssistantExtraction {
       }
       throw new ExtractionModelError("整理记忆时，模型的回答不是约定的格式，稍后再试。");
     }
-    const known = new Map([...focus, ...resident].map((memory) => memory.row).concat([...found.values()]).map((row) => [row.id, row] as const));
+    const shown = [...focus, ...resident].map(memory => memory.row);
+    const known = new Map([...shown, ...found.values()].map((row) => [row.id, row] as const));
     this.memories.write(() => {
       // Something was forgotten while the model looked: these memories are looked at again as they are now.
       if (this.outdated(forgetting, job.key)) return;
@@ -622,8 +658,8 @@ export class AssistantExtraction {
   /** Inside a write: marks the conversation read through `through` and counts the words still waiting. */
   private advance(sessionId: string, through: number): void {
     this.db.prepare("UPDATE sessions SET extracted_through = max(extracted_through, ?) WHERE session_id = ?").run(through, sessionId);
-    this.db.prepare(`UPDATE sessions SET waiting_chars = (SELECT coalesce(sum(length(text)), 0) FROM entries
-      WHERE entries.session_id = sessions.session_id AND entries.id > sessions.extracted_through AND ${SPOKEN}) WHERE session_id = ?`).run(sessionId);
+    this.db.prepare(`UPDATE sessions SET waiting_chars = (SELECT coalesce(sum(length(text)), 0) FROM memory_entries e
+      WHERE e.session_id = sessions.session_id AND e.id > sessions.extracted_through AND ${SPOKEN}) WHERE session_id = ?`).run(sessionId);
   }
 
   /** Inside a write: a part passed over is read through `through`; once all of it is, it is done. */
@@ -635,7 +671,7 @@ export class AssistantExtraction {
   /** The last words said before a part, up to LEAD_IN_CHARS of them, oldest first. */
   private leadIn(sessionId: string, after: number): string[] {
     if (after === 0) return [];
-    const rows = this.db.prepare(`SELECT * FROM entries WHERE session_id = ? AND id <= ? AND ${SPOKEN} ORDER BY id DESC LIMIT ?`).all(sessionId, after, LEAD_IN_ENTRIES) as unknown as EntryRow[];
+    const rows = this.db.prepare(`SELECT * FROM memory_entries WHERE session_id = ? AND id <= ? AND ${SPOKEN} ORDER BY id DESC LIMIT ?`).all(sessionId, after, LEAD_IN_ENTRIES) as unknown as MemoryEntryRow[];
     const lines: string[] = [];
     let room = LEAD_IN_CHARS;
     for (const row of rows) {
@@ -648,9 +684,9 @@ export class AssistantExtraction {
     return lines;
   }
 
-  /** The memories in use loaded every session, as a session loads them. */
+  /** Resident memories in scope for this pass. Interactive recall still sees all of them. */
   private residentShown(): ShownMemory[] {
-    return (this.db.prepare("SELECT * FROM memories WHERE state = 'active' AND resident = 1 ORDER BY id").all() as unknown as MemoryRow[]).map((row) => ({ row }));
+    return (this.db.prepare("SELECT * FROM selected_memories WHERE state = 'active' AND resident = 1 ORDER BY id").all() as unknown as SelectedMemoryRow[]).map((row) => ({ row }));
   }
 
   /** The search the model calls while it reads; every memory it finds goes into `found`, and may then be changed. */
@@ -662,8 +698,8 @@ export class AssistantExtraction {
         if (queries === undefined) return "queries 要给至少一组词。";
         return searchResultText(queries.map((words) => {
           // Those in use, which may then be changed, and those on record as not to be made again.
-          const rows = this.db.prepare(`SELECT * FROM memories WHERE (state = 'active' OR ${BARRED}) ${words.map(() => "AND text LIKE ? ESCAPE '\\'").join(" ")} ORDER BY id DESC LIMIT ?`)
-            .all(...words.map((word) => `%${word.replace(/[\\%_]/gu, (character) => `\\${character}`)}%`), SEARCH_HITS) as unknown as MemoryRow[];
+          const rows = this.db.prepare(`SELECT * FROM selected_memories WHERE (state = 'active' OR ${BARRED}) ${words.map(() => "AND text LIKE ? ESCAPE '\\'").join(" ")} ORDER BY id DESC LIMIT ?`)
+            .all(...words.map((word) => `%${word.replace(/[\\%_]/gu, (character) => `\\${character}`)}%`), SEARCH_HITS) as unknown as SelectedMemoryRow[];
           for (const row of rows) if (row.state === "active") found.set(row.id, row);
           return { words, rows };
         }));
@@ -675,15 +711,15 @@ export class AssistantExtraction {
    * Memories in use, not last changed by the owner, that extraction or the assistant changed after
    * `after` (up to `through`), oldest change first, with their newest such change.
    */
-  private dreamFocus(after: number, through: number, limit: number): Array<MemoryRow & { last_change: number }> {
-    return this.db.prepare(`SELECT m.*, max(c.id) AS last_change FROM memory_changes c JOIN memories m ON m.id = c.memory_id
+  private dreamFocus(after: number, through: number, limit: number): Array<SelectedMemoryRow & { last_change: number }> {
+    return this.db.prepare(`SELECT m.*, max(c.id) AS last_change FROM memory_changes c JOIN selected_memories m ON m.id = c.memory_id
       WHERE c.id > ? AND c.id <= ? AND c.author IN ('extraction', 'assistant') AND m.state = 'active' AND m.author <> 'owner'
-      GROUP BY m.id ORDER BY last_change LIMIT ?`).all(after, through, limit) as unknown as Array<MemoryRow & { last_change: number }>;
+      GROUP BY m.id ORDER BY last_change LIMIT ?`).all(after, through, limit) as unknown as Array<SelectedMemoryRow & { last_change: number }>;
   }
 
   /** Every place a memory was said, as the model reads it, in the order said. */
   private sourcesOf(memoryId: number): string[] {
-    const rows = this.db.prepare("SELECT e.* FROM memory_sources s JOIN entries e ON e.id = s.entry_row WHERE s.memory_id = ? ORDER BY e.id").all(memoryId) as unknown as EntryRow[];
+    const rows = this.db.prepare("SELECT e.* FROM memory_sources s JOIN memory_entries e ON e.id = s.entry_row WHERE s.memory_id = ? ORDER BY e.id").all(memoryId) as unknown as MemoryEntryRow[];
     return rows.map((row) => spokenLine(row)).filter((line): line is string => line !== undefined);
   }
 
