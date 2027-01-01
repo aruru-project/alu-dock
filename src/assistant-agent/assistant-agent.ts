@@ -28,8 +28,8 @@ import {
 } from "../core/agent-worker.js";
 import { readAssistantWorkspace, registeredWorkspaceMatches, WORKSPACE_CHANGED } from "../assistant/workspace.js";
 import { ResourceContentError } from "../core/resource-content.js";
-import { ASSISTANT_EDITS, DEFAULT_ASSISTANT_HANDOFF, DEFAULT_ASSISTANT_KEY, type AssistantWorkspaceOptions } from "../core/assistant.js";
-import { limitReply } from "./reply-length.js";
+import { SHARED_MEMORY_EDITS, DEFAULT_ASSISTANT_HANDOFF, DEFAULT_ASSISTANT_KEY, type AssistantWorkspaceOptions } from "../core/assistant.js";
+import { configureReplyBudget } from "./reply-length.js";
 import { ASSISTANT_EXTENSIONS_FILE } from "../assistant/extensions-config.js";
 import { ASSISTANT_CLIENT_IDENTITY } from "../core/assistant-identity.js";
 import { MAX_TEXT_CHARS } from "../core/instance-dto.js";
@@ -205,6 +205,7 @@ class AssistantAgent implements WorkerAgent {
     );
     this.workTools = this.dockTools();
     this.current = this.createConversation(session);
+    configureReplyBudget(models, id => id === this.session.getSessionId() ? this.workspace.maxReplyTokens : undefined);
     const worksCheckpoint = this.restoreState(workRecovery);
     if (workRecovery) this.recoveredChildReceipts = this.desk.restoreReceipts(workRecovery, this.workReceipts, worksCheckpoint);
     this.unsubscribeCapabilities = host.modelCapabilities?.subscribe(() => this.engine.persistent.modelChanged());
@@ -224,7 +225,7 @@ class AssistantAgent implements WorkerAgent {
       call: async request => {
         signal.throwIfAborted();
         // A report arriving between tool steps does not start a new owner request.
-        const input = this.tagged && ASSISTANT_EDITS.includes(request.op) ? replyInput(session) : undefined;
+        const input = this.tagged && SHARED_MEMORY_EDITS.includes(request.op) ? replyInput(session) : undefined;
         const result = await this.port.call(request, input?.inputMs);
         signal.throwIfAborted();
         return result;
@@ -236,12 +237,7 @@ class AssistantAgent implements WorkerAgent {
     const engine: AssistantSession = new AssistantSession({
       sessionManager: session, settingsManager: settings, modelRuntime: models,
       identity: ASSISTANT_CLIENT_IDENTITY,
-      wrapPayload: hook => {
-        const wrapped = modelSpeed.wrap(hook);
-        const limit = this.workspace.maxReplyTokens;
-        // Pi supplies its agent hook for chat, not for writing a handoff.
-        return hook && limit ? limitReply(wrapped, limit) : wrapped;
-      },
+      wrapPayload: hook => modelSpeed.wrap(hook),
       selection: () => ({ model: signal.aborted ? undefined : this.model, thinkingLevel: this.thinkingLevel }),
       tools: [
         ...(host.attachments === undefined ? [] : dockAttachmentTools(host.attachments) as AgentTool[]),

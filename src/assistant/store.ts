@@ -48,8 +48,7 @@ import {
  * read connections on other threads (see readers.ts), which SQLite's WAL journal lets run alongside a write.
  */
 
-const BASE_SCHEMA = "1";
-const SOURCE_AWARE_SCHEMA = "2";
+const SCHEMA_VERSION = "2";
 const SCHEMA = `
 CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS sessions (
@@ -167,41 +166,32 @@ CREATE TABLE IF NOT EXISTS skipped_parts (
   after_row INTEGER NOT NULL, through_row INTEGER NOT NULL,
   due INTEGER NOT NULL DEFAULT 0
 );
-INSERT OR IGNORE INTO meta (key, value) VALUES ('schema', '${BASE_SCHEMA}');
 INSERT OR IGNORE INTO meta (key, value) VALUES ('max_shift_ms', '0');
 `;
 
-// One row per choice the owner has made; NULL since_ms means off. A new opt-in starts a
-// new period even within the same session. Existing entries predate the first choice and
-// belong to default's initial period. A trial entry is recorded with a NULL period forever.
-const MEMORY_INPUTS = `
+// Old conversations belong to the default assistant. A new Work can reuse a retired
+// label, but it does not inherit the previous Work's permission to write memories.
+export const SESSION_INPUT = `CASE WHEN s.assistant_key = '${DEFAULT_ASSISTANT_KEY}' THEN s.assistant_key ELSE s.work_id END`;
+
+// Existing entries belong to the default's initial period. Trial entries get NULL,
+// so no subsequent selection or rebuild brings them into background reading.
+const MIGRATE_TO_V2 = `
 ALTER TABLE sessions ADD COLUMN assistant_key TEXT NOT NULL DEFAULT '${DEFAULT_ASSISTANT_KEY}';
 ALTER TABLE entries ADD COLUMN memory_period INTEGER DEFAULT 1;
-CREATE TABLE memory_inputs (assistant_key TEXT PRIMARY KEY, period INTEGER NOT NULL, since_ms INTEGER);
+CREATE TABLE memory_inputs (source_id TEXT PRIMARY KEY, period INTEGER NOT NULL, since_ms INTEGER);
 INSERT INTO memory_inputs VALUES ('${DEFAULT_ASSISTANT_KEY}', 1, ${-ASSISTANT_TIME_RANGE_MS});
--- Background reading uses these views, including for lead-in, retry and starting over.
--- Interactive search, recall and attribution still see the full shared history.
+-- Only the original conversation is filtered, including for lead-in, retry and starting over.
 CREATE VIEW memory_entries AS
   SELECT e.*, s.assistant_key FROM entries e JOIN sessions s USING (session_id)
-    JOIN memory_inputs i ON i.assistant_key = s.assistant_key AND i.period = e.memory_period
+    JOIN memory_inputs i ON i.source_id = ${SESSION_INPUT} AND i.period = e.memory_period
   WHERE i.since_ms IS NOT NULL;
--- Keep a memory intact when even one of its sources is outside the current selection.
-CREATE VIEW selected_memories AS
-  SELECT m.*, (SELECT json_group_array(DISTINCT e.assistant_key) FROM memory_sources p
-    JOIN memory_entries e ON e.id = p.entry_row WHERE p.memory_id = m.id) AS source_keys
-  FROM memories m WHERE EXISTS (SELECT 1 FROM memory_inputs WHERE since_ms IS NOT NULL)
-    AND NOT EXISTS (SELECT 1 FROM memory_sources p WHERE p.memory_id = m.id
-      AND NOT EXISTS (SELECT 1 FROM memory_entries e WHERE e.id = p.entry_row));
+-- All memories remain shared. Derive provenance from their sources without reading the words.
+CREATE VIEW memories_with_sources AS
+  SELECT m.*, (SELECT json_group_array(DISTINCT s.assistant_key) FROM memory_sources p
+    JOIN entries e ON e.id = p.entry_row JOIN sessions s USING (session_id) WHERE p.memory_id = m.id) AS source_keys
+  FROM memories m;
+INSERT OR REPLACE INTO meta (key, value) VALUES ('schema', '${SCHEMA_VERSION}');
 `;
-
-/**
- * The extra columns have defaults for old writers. Require a source-aware service in the
- * same transaction as the first tagged session or change of selection: starting over on an
- * older release would otherwise read even trial conversations. Default-only use can roll back.
- */
-export function requireSourceAwareService(db: DatabaseSync): void {
-  db.prepare("UPDATE meta SET value = ? WHERE key = 'schema' AND value = ?").run(SOURCE_AWARE_SCHEMA, BASE_SCHEMA);
-}
 
 /**
  * The entries that are words said, by the owner, by her or by another Work, as an SQL condition on
@@ -298,7 +288,7 @@ export class AssistantStore {
         ? (this.db.prepare("SELECT value FROM meta WHERE key = 'schema'").get() as { value: string } | undefined)?.value
         : undefined;
       const fresh = tables.length === 0;
-      if (!(version === SOURCE_AWARE_SCHEMA || version === BASE_SCHEMA || (fresh && !options.reader))) {
+      if (version !== SCHEMA_VERSION && (options.reader || !(fresh || version === "1"))) {
         throw new Error(`The assistant's memory at ${path} has ${fresh ? "not been set up" : `layout ${version ?? "unknown"}`}, which this Dock cannot read. It is left as it is.`);
       }
       if (!options.reader) {
@@ -308,7 +298,7 @@ export class AssistantStore {
           if (!this.db.prepare("SELECT 1 FROM pragma_table_info('entries') WHERE name = 'work_message'").get()) {
             this.db.exec("ALTER TABLE entries ADD COLUMN work_message TEXT");
           }
-          if (!tables.includes("memory_inputs") && version !== SOURCE_AWARE_SCHEMA) this.db.exec(MEMORY_INPUTS);
+          if (version !== SCHEMA_VERSION) this.db.exec(MIGRATE_TO_V2);
         });
       }
     } catch (error) {
@@ -323,13 +313,13 @@ export class AssistantStore {
   get connection(): DatabaseSync { return this.db; }
 
   memorySources(): string[] {
-    const rows = this.db.prepare("SELECT assistant_key FROM memory_inputs WHERE since_ms IS NOT NULL ORDER BY assistant_key = ? DESC, assistant_key")
-      .all(DEFAULT_ASSISTANT_KEY) as Array<{ assistant_key: string }>;
-    return rows.map(row => row.assistant_key);
+    const rows = this.db.prepare("SELECT source_id FROM memory_inputs WHERE since_ms IS NOT NULL").all() as Array<{ source_id: string }>;
+    return rows.map(row => row.source_id);
   }
 
-  memoryInput(key: string): { period: number; since_ms: number } | undefined {
-    return this.db.prepare("SELECT period, since_ms FROM memory_inputs WHERE assistant_key = ? AND since_ms IS NOT NULL").get(key) as { period: number; since_ms: number } | undefined;
+  memoryInput(source: AssistantSource): { period: number; since_ms: number } | undefined {
+    const id = !source.assistantKey || source.assistantKey === DEFAULT_ASSISTANT_KEY ? DEFAULT_ASSISTANT_KEY : source.workId;
+    return this.db.prepare("SELECT period, since_ms FROM memory_inputs WHERE source_id = ? AND since_ms IS NOT NULL").get(id ?? null) as { period: number; since_ms: number } | undefined;
   }
 
   /** The last entry of the Agent's session recorded so far, kept or not. */
@@ -375,8 +365,7 @@ export class AssistantStore {
       `).run(session.sessionId, session.sessionFile ?? null, session.cwd, session.name ?? null, source.workId ?? null, source.machine ?? null,
         first.at, first.ms, last.at, last.ms, throughEntryId, key);
       if (!changes) throw new AssistantError("invalid_request", "这段会话来自另一个助手，请回到原助手继续聊天。");
-      if (key !== DEFAULT_ASSISTANT_KEY) requireSourceAwareService(this.db);
-      const input = this.memoryInput(key);
+      const input = this.memoryInput(source);
       const known = this.db.prepare("SELECT id, forgotten, kind, memory_period FROM entries WHERE session_id = ? AND entry_id = ?");
       const earlier = (entryId?: string) => entryId === undefined ? undefined : known.get(session.sessionId, entryId) as AnsweredEntry | undefined;
       const continued = this.db.prepare("INSERT INTO continued_answers (question, answer) VALUES (?, ?)");

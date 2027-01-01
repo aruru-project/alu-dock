@@ -17,7 +17,7 @@ import type { ModelCapabilitiesEditor } from "../model-service/capabilities.js";
 import { CHILD_MODELS_CAPABILITY, MODEL_CAPABILITIES_CAPABILITY, MODEL_VISIBILITY_CAPABILITY } from "./protocol.js";
 import { ModelVisibilityError, type ModelVisibilityPort } from "./model-visibility.js";
 import type { ChildModelsEditor, ChildModelsSource } from "./child-models.js";
-import { AssistantError, type AssistantHostPort, type AssistantRequest } from "../core/assistant.js";
+import { AssistantError, DEFAULT_ASSISTANT_KEY, type AssistantHostPort, type AssistantRequest, type AssistantSettings } from "../core/assistant.js";
 import { ASSISTANT_CAPABILITY, ASSISTANT_WORKSPACES_CAPABILITY, INSTANCE_ASSISTANT_CAPABILITY } from "./protocol.js";
 import { createHash, randomUUID } from "node:crypto";
 import type { Stats } from "node:fs";
@@ -332,7 +332,7 @@ export class DockHost {
     if (this.startupRecovery) return this.startupRecovery;
     if (this.state !== "running") return Promise.resolve();
     // An interrupted child keeps its place, but consumes no resources until its parent needs it.
-    const candidates = this.registry.list().filter((instance) => instance.parentId === undefined && instance.reopenable && !instance.assistant);
+    const candidates = this.registry.list().filter((instance) => instance.parentId === undefined && instance.reopenable && instance.assistantKey !== DEFAULT_ASSISTANT_KEY);
     this.startupRecovery = Promise.all(candidates.map((instance) => {
       let task!: Promise<void>;
       task = this.reopenInstance({ instanceId: instance.id, operationId: randomUUID() })
@@ -1447,6 +1447,12 @@ export class DockHost {
     if (!assistant) throw new ProtocolValidationError("capability_missing", "助手只能在 Main 上管理。请连接 Main 后再试。");
     // A client is the owner's own hand: its changes are the owner's, which the background leaves alone.
     const ask = (question: AssistantRequest) => assistant.request(question, { owner: true });
+    // Only Host knows which Work currently owns a public label. The memory service
+    // stores the identity so a later registration cannot inherit a stale checkmark.
+    const publicSettings = (settings: AssistantSettings): AssistantSettings => {
+      const enabled = new Set(settings.memorySources);
+      return { ...settings, memorySources: [...this.registry.assistantInputs()].filter(([, id]) => enabled.has(id)).map(([key]) => key) };
+    };
     switch (request.type) {
       case "assistant.info": return ask({ op: "info" });
       case "assistant.preview": return ask({ op: "load" });
@@ -1473,16 +1479,18 @@ export class DockHost {
         const { operationId, ...update } = request.params;
         return this.operationLedger.run(operationId, request.type, request.params, () => ask({ op: "timeline_update", ...update }));
       }
-      case "assistant.settings.get": return ask({ op: "settings_get" });
+      case "assistant.settings.get": return publicSettings(await assistant.request({ op: "settings_get" }, { owner: true }));
       case "assistant.settings.set": {
         const { operationId, ...settings } = request.params;
         return this.operationLedger.run(operationId, request.type, request.params, async () => {
-          if (settings.memorySource && !this.registry.hasAssistant(settings.memorySource.key)) {
-            throw new ProtocolValidationError("invalid_request", "没有找到这位助手。请从已注册的助手中选择。");
+          if (settings.memorySource) {
+            const id = this.registry.assistantInputs().get(settings.memorySource.key);
+            if (!id) throw new ProtocolValidationError("invalid_request", "没有找到这位助手。请从已注册的助手中选择。");
+            settings.memorySource = { ...settings.memorySource, key: id };
           }
           const saved = await assistant.request({ op: "settings_set", ...settings }, { owner: true });
           if (settings.displayName !== undefined && saved.displayName !== undefined) this.registry.setAssistantDisplayName(saved.displayName);
-          return saved;
+          return publicSettings(saved);
         });
       }
       case "assistant.reorganize": {

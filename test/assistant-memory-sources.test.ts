@@ -36,7 +36,8 @@ async function setup(context: TestContext, complete: ExtractionModel["complete"]
   context.after(async () => { await extraction.stop(); await readers.close(); store.close(); await rm(root, { recursive: true, force: true }); });
   const ask = async <R extends AssistantRequest>(request: R, source: AssistantSource = owner) =>
     parseAssistantResult(request, await core.answer(parseAssistantRequest(request), parseAssistantSource(source)));
-  const select = (enabled: boolean) => ask({ op: "settings_set", memorySource: { key: "voice", enabled } });
+  // The service receives Main's resolved identity, not a reusable plugin label.
+  const select = (enabled: boolean) => ask({ op: "settings_set", memorySource: { key: voice.workId, enabled } });
   const say = (sessionId: string, entryId: string, text: string, source: AssistantSource, at = new Date(Date.now()).toISOString()) => ask({
     op: "record", session: { sessionId, cwd: "/work" }, throughEntryId: entryId, entries: [{ entryId, text, kind: "user", at }],
   }, source);
@@ -56,10 +57,10 @@ test("主人勾选新助手前它能搜原话、读记忆，勾选后才可写�
   assert.equal((await ask({ op: "memory_get", id: old.id }, voice)).memory.text, "主人喜欢听故事");
   for (const change of [add, { op: "memory_update", id: old.id, revision: old.revision, state: "forgotten" },
     { op: "timeline_update", id: "1", revision: 1, state: "forgotten" },
-    { op: "document_set", document: "notes", text: "试用期设定" }, { op: "settings_set", extractionModel },
+    { op: "settings_set", extractionModel },
     { op: "reorganize", extractionModel }] as const) await assert.rejects(ask(change, voice), { code: "invalid_request" });
   await assert.rejects(ask({ op: "settings_set", memorySource: { key: "voice", enabled: true } }, {}), { code: "invalid_request" });
-  assert.deepEqual((await select(true)).memorySources, ["default", "voice"]);
+  assert.deepEqual((await select(true)).memorySources, ["default", "voice-work"]);
   const written = await ask({ ...add, text: "主人喜欢睡前故事" }, voice);
   assert.deepEqual((await select(false)).memorySources, ["default"]);
   assert.equal((await ask({ op: "memory_get", id: written.id }, voice)).memory.text, "主人喜欢睡前故事");
@@ -68,9 +69,10 @@ test("主人勾选新助手前它能搜原话、读记忆，勾选后才可写�
 // #705: the owner's choice covers only words said from that point. Neither delayed recording,
 // lead-in, nor starting over may supply trial words to a background model.
 test("只整理勾选后的原话；未勾选的聊天不推迟做梦，跨助手合并和从头整理都能追溯出处", async context => {
-  const prompts: string[] = [];
-  const { ask, say, select, extraction, advance } = await setup(context, async (_model, { prompt }) => {
+  const prompts: string[] = [], lookups: string[] = [];
+  const { ask, say, select, extraction, advance } = await setup(context, async (_model, { prompt }, _signal, tools) => {
     prompts.push(prompt);
+    lookups.push(tools!.list[0]!.run({ queries: ["喜欢故事"] }));
     if (prompt.includes("## 最近变过的记忆")) return JSON.stringify({ changes: [{ do: "merge", ids: ["1", "2"], text: "主人喜欢故事" }] });
     const text = prompt.includes("主人：睡前想听故事") ? "睡前故事" : "爱听故事";
     return JSON.stringify({ changes: [{ do: "add", topic: "preferences", text, resident: true, from: [1] }], timeline: [{ do: "add", text, from: [1] }] });
@@ -92,10 +94,17 @@ test("只整理勾选后的原话；未勾选的聊天不推迟做梦，跨助�
   const [merged] = (await ask({ op: "memory_list", limit: 10 })).memories;
   assert.deepEqual(merged?.sources.map(s => [s.assistantKey, s.entryId]), [["default", "d1"], ["voice", "v3"]]);
   for (const marker of ["default", "voice", "主人：喜欢听故事", "主人：睡前想听故事"]) assert.ok(prompts.at(-1)?.includes(marker));
+  // The merged memory is still shared. Only the unchecked conversation is out of scope.
+  await select(false);
   const prior = prompts.length;
   await ask({ op: "reorganize", extractionModel });
   await waitFor(() => !extraction.busy(), "没有完成从头整理");
-  assert.ok(prompts.slice(prior).some(p => p.includes("voice") && p.includes("主人：睡前想听故事")));
+  const rebuilt = prompts.slice(prior).join("\n");
+  assert.match(rebuilt, /主人：喜欢听故事/u);
+  assert.doesNotMatch(rebuilt, /主人：睡前想听故事/u);
+  assert.ok(rebuilt.includes("主人喜欢故事") && rebuilt.includes("voice"));
+  assert.ok(lookups.slice(prior).some(result => result.includes("主人喜欢故事")));
+  assert.deepEqual((await ask({ op: "memory_get", id: merged!.id })).memory.sources.map(s => s.entryId), ["d1", "v3"]);
   assert.ok(prompts.every(p => !p.includes("试用")));
 });
 
@@ -107,6 +116,7 @@ test("整理中取消勾选保留已有记忆，重选后只整理新一段", as
   const { ask, say, select, extraction, advance } = await setup(context, async (_model, { prompt }, _signal, tools) => {
     const found = tools!.list[0]!.run({ queries: ["偏好"] });
     prompts.push(prompt + found);
+    if (prompt.includes("## 最近变过的记忆")) return JSON.stringify({ changes: [] });
     if (prompt.includes("还在整理的事")) await cancel();
     const text = prompt.includes("新的事") ? "新偏好" : "原偏好";
     return JSON.stringify({ changes: [{ do: "add", topic: "preferences", text, resident: true, from: [1] }], timeline: [{ do: "add", text, from: [1] }] });
@@ -124,12 +134,16 @@ test("整理中取消勾选保留已有记忆，重选后只整理新一段", as
   assert.ok(prompts.some(p => p.includes("以前的事") && p.includes("还在整理的事")));
   assert.ok(prompts.every(p => !p.includes("试用原话")));
   await say("v", "v3", "暂停期间的事", voice);
-  advance(1000);
+  advance(61_000);
+  await waitFor(() => prompts.at(-1)?.includes("## 最近变过的记忆") === true && !extraction.busy(), "取消来源后已有记忆仍应参与整理");
+  assert.match(prompts.at(-1)!, /原偏好/u);
+  assert.doesNotMatch(prompts.at(-1)!, /以前的事|还在整理的事|暂停期间的事/u);
   await select(true);
   await say("v", "v4", "新的事", voice);
   await ask({ op: "reorganize", extractionModel });
   await waitFor(() => !extraction.busy(), "没有整理重新勾选后的对话");
   assert.deepEqual((await ask({ op: "memory_list", limit: 10 })).memories.map(m => m.text), ["新偏好", "原偏好"]);
   assert.deepEqual((await ask({ op: "timeline_list", limit: 10 })).episodes.map(e => e.entryId), ["v4", "v1"]);
-  assert.doesNotMatch(prompts.at(-1)!, /原偏好|以前的事|还在整理的事|暂停期间的事/u);
+  assert.match(prompts.at(-1)!, /原偏好/u);
+  assert.doesNotMatch(prompts.at(-1)!, /以前的事|还在整理的事|暂停期间的事/u);
 });

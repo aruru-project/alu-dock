@@ -18,8 +18,8 @@ import {
   type ModelPrompt,
   type ShownMemory,
 } from "./extraction-prompt.js";
-import type { AssistantMemories, MemoryRow, SelectedMemoryRow } from "./memories.js";
-import { SPOKEN, forgettings, requireSourceAwareService, type EntryRow, type MemoryEntryRow } from "./store.js";
+import type { AssistantMemories, MemoryRow, MemoryWithSources } from "./memories.js";
+import { SESSION_INPUT, SPOKEN, forgettings, type EntryRow, type MemoryEntryRow } from "./store.js";
 import type { AssistantTimeline, EpisodeRow } from "./timeline.js";
 
 /*
@@ -47,8 +47,8 @@ import type { AssistantTimeline, EpisodeRow } from "./timeline.js";
  * A conversation read again later, as after starting over, would otherwise bring those back.
  *
  * One pass runs at a time, with the model chosen in the assistant's settings; without one, nothing
- * runs. Both passes, including starting over, read only the owner's selected periods. See the
- * memory_entries and selected_memories views in store.ts. Other conversations remain searchable.
+ * runs. Only original words from selected periods are read (memory_entries in store.ts).
+ * Both passes can look up, revise and merge all shared memories independently of that choice.
  * Neither pass changes a memory or a timeline line the owner changed last, nor whether a memory
  * is loaded every session once the owner chose that. Changes are checked against what the model was
  * shown, so one the owner or the assistant made meanwhile is never overwritten. When something was
@@ -212,18 +212,17 @@ export class AssistantExtraction {
   }
 
   /** Only a real change starts a new period. In particular a repeated "on" preserves its start. */
-  setMemorySource(key: string, enabled: boolean): void {
+  setMemorySource(sourceId: string, enabled: boolean): void {
     const changed = this.memories.write(() => {
       const { changes } = enabled
-        ? this.db.prepare(`INSERT INTO memory_inputs (assistant_key, period, since_ms) VALUES (?, 1, ?)
-            ON CONFLICT (assistant_key) DO UPDATE SET period = period + 1, since_ms = excluded.since_ms
-            WHERE since_ms IS NULL`).run(key, this.now())
-        : this.db.prepare("UPDATE memory_inputs SET since_ms = NULL WHERE assistant_key = ? AND since_ms IS NOT NULL").run(key);
+        ? this.db.prepare(`INSERT INTO memory_inputs (source_id, period, since_ms) VALUES (?, 1, ?)
+            ON CONFLICT (source_id) DO UPDATE SET period = period + 1, since_ms = excluded.since_ms
+            WHERE since_ms IS NULL`).run(sourceId, this.now())
+        : this.db.prepare("UPDATE memory_inputs SET since_ms = NULL WHERE source_id = ? AND since_ms IS NOT NULL").run(sourceId);
       if (!changes) return false;
-      requireSourceAwareService(this.db);
       if (!enabled) {
-        this.db.prepare("UPDATE sessions SET waiting_chars = 0, recorded_ms = 0, extracted_through = 0 WHERE assistant_key = ?").run(key);
-        this.db.prepare("DELETE FROM skipped_parts WHERE session_id IN (SELECT session_id FROM sessions WHERE assistant_key = ?)").run(key);
+        this.db.prepare(`UPDATE sessions AS s SET waiting_chars = 0, recorded_ms = 0, extracted_through = 0 WHERE ${SESSION_INPUT} = ?`).run(sourceId);
+        this.db.prepare(`DELETE FROM skipped_parts WHERE session_id IN (SELECT session_id FROM sessions s WHERE ${SESSION_INPUT} = ?)`).run(sourceId);
       }
       return true;
     });
@@ -239,7 +238,12 @@ export class AssistantExtraction {
    */
   reorganize(model: AssistantModelRef): AssistantReorganizeResult {
     const counts = this.memories.write(() => {
-      const made = this.db.prepare(`SELECT * FROM selected_memories m WHERE m.state = 'active' AND m.resident_fixed = 0
+      // Only set aside what can be rebuilt in full. A shared memory with even one
+      // out-of-scope source stays available for comparison during the new pass.
+      const made = this.db.prepare(`SELECT * FROM memories m WHERE m.state = 'active' AND m.resident_fixed = 0
+        AND EXISTS (SELECT 1 FROM memory_sources p WHERE p.memory_id = m.id)
+        AND NOT EXISTS (SELECT 1 FROM memory_sources p WHERE p.memory_id = m.id
+          AND NOT EXISTS (SELECT 1 FROM memory_entries e WHERE e.id = p.entry_row))
         AND NOT EXISTS (SELECT 1 FROM memory_changes c WHERE c.memory_id = m.id AND c.author IN ('owner', 'assistant'))`).all() as unknown as MemoryRow[];
       // Set aside as the background's own doing: what the owner himself set aside is not made again (BARRED), these are.
       for (const row of made) this.memories.change(row, { state: "retired" }, "extraction");
@@ -365,7 +369,7 @@ export class AssistantExtraction {
     const { latest } = this.db.prepare("SELECT max(recorded_ms) AS latest FROM sessions WHERE recorded_ms > 0").get() as { latest: number | null };
     if (latest !== null && latest > now - this.timing.quietMs) return undefined;
     const dreamedThrough = Number(this.meta("dreamed_through") ?? 0);
-    const { changed } = this.db.prepare(`SELECT count(DISTINCT m.id) AS changed FROM memory_changes c JOIN selected_memories m ON m.id = c.memory_id
+    const { changed } = this.db.prepare(`SELECT count(DISTINCT m.id) AS changed FROM memory_changes c JOIN memories m ON m.id = c.memory_id
       WHERE c.id > ? AND c.author IN ('extraction', 'assistant') AND m.state = 'active' AND m.author <> 'owner'`).get(dreamedThrough) as { changed: number };
     if (changed === 0) return undefined;
     const dreamed = Number(this.meta("dreamed_ms") ?? 0);
@@ -536,7 +540,7 @@ export class AssistantExtraction {
     if (focus.length === 0) { this.memories.write(finish); return; }
     const focusIds = new Set(focus.map((memory) => memory.row.id));
     const resident = this.residentShown().filter((memory) => !focusIds.has(memory.row.id));
-    const residentTotal = this.db.prepare("SELECT count(*) AS count, coalesce(sum(length(text)), 0) AS chars FROM selected_memories WHERE state = 'active' AND resident = 1").get() as { count: number; chars: number };
+    const residentTotal = this.db.prepare("SELECT count(*) AS count, coalesce(sum(length(text)), 0) AS chars FROM memories WHERE state = 'active' AND resident = 1").get() as { count: number; chars: number };
     const found = new Map<number, MemoryRow>();
     const [persona, notes] = await Promise.all([this.documents.get("persona"), this.documents.get("notes")]);
     if (this.stopped || generation !== this.generation) return;
@@ -684,9 +688,9 @@ export class AssistantExtraction {
     return lines;
   }
 
-  /** Resident memories in scope for this pass. Interactive recall still sees all of them. */
+  /** The same active resident memories the assistant can recall. */
   private residentShown(): ShownMemory[] {
-    return (this.db.prepare("SELECT * FROM selected_memories WHERE state = 'active' AND resident = 1 ORDER BY id").all() as unknown as SelectedMemoryRow[]).map((row) => ({ row }));
+    return (this.db.prepare("SELECT * FROM memories_with_sources WHERE state = 'active' AND resident = 1 ORDER BY id").all() as unknown as MemoryWithSources[]).map((row) => ({ row }));
   }
 
   /** The search the model calls while it reads; every memory it finds goes into `found`, and may then be changed. */
@@ -698,8 +702,8 @@ export class AssistantExtraction {
         if (queries === undefined) return "queries 要给至少一组词。";
         return searchResultText(queries.map((words) => {
           // Those in use, which may then be changed, and those on record as not to be made again.
-          const rows = this.db.prepare(`SELECT * FROM selected_memories WHERE (state = 'active' OR ${BARRED}) ${words.map(() => "AND text LIKE ? ESCAPE '\\'").join(" ")} ORDER BY id DESC LIMIT ?`)
-            .all(...words.map((word) => `%${word.replace(/[\\%_]/gu, (character) => `\\${character}`)}%`), SEARCH_HITS) as unknown as SelectedMemoryRow[];
+          const rows = this.db.prepare(`SELECT * FROM memories_with_sources WHERE (state = 'active' OR ${BARRED}) ${words.map(() => "AND text LIKE ? ESCAPE '\\'").join(" ")} ORDER BY id DESC LIMIT ?`)
+            .all(...words.map((word) => `%${word.replace(/[\\%_]/gu, (character) => `\\${character}`)}%`), SEARCH_HITS) as unknown as MemoryWithSources[];
           for (const row of rows) if (row.state === "active") found.set(row.id, row);
           return { words, rows };
         }));
@@ -711,13 +715,13 @@ export class AssistantExtraction {
    * Memories in use, not last changed by the owner, that extraction or the assistant changed after
    * `after` (up to `through`), oldest change first, with their newest such change.
    */
-  private dreamFocus(after: number, through: number, limit: number): Array<SelectedMemoryRow & { last_change: number }> {
-    return this.db.prepare(`SELECT m.*, max(c.id) AS last_change FROM memory_changes c JOIN selected_memories m ON m.id = c.memory_id
+  private dreamFocus(after: number, through: number, limit: number): Array<MemoryWithSources & { last_change: number }> {
+    return this.db.prepare(`SELECT m.*, max(c.id) AS last_change FROM memory_changes c JOIN memories_with_sources m ON m.id = c.memory_id
       WHERE c.id > ? AND c.id <= ? AND c.author IN ('extraction', 'assistant') AND m.state = 'active' AND m.author <> 'owner'
-      GROUP BY m.id ORDER BY last_change LIMIT ?`).all(after, through, limit) as unknown as Array<SelectedMemoryRow & { last_change: number }>;
+      GROUP BY m.id ORDER BY last_change LIMIT ?`).all(after, through, limit) as unknown as Array<MemoryWithSources & { last_change: number }>;
   }
 
-  /** Every place a memory was said, as the model reads it, in the order said. */
+  /** Only the original words still in scope, in the order said. */
   private sourcesOf(memoryId: number): string[] {
     const rows = this.db.prepare("SELECT e.* FROM memory_sources s JOIN memory_entries e ON e.id = s.entry_row WHERE s.memory_id = ? ORDER BY e.id").all(memoryId) as unknown as MemoryEntryRow[];
     return rows.map((row) => spokenLine(row)).filter((line): line is string => line !== undefined);

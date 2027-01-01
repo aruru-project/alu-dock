@@ -19,7 +19,8 @@ export function assistantSession(
   if (options.file === undefined) {
     const session = SessionManager.create(cwd, sessionDir, { parentSession: options.parentSession });
     if (key !== DEFAULT_ASSISTANT_KEY) {
-      session.appendCustomEntry(ASSISTANT_SOURCE, { sessionId: session.getSessionId(), key });
+      // A tagged Work uses ordinary startup recovery, including before the first reply.
+      session.appendCustomEntry(ASSISTANT_SOURCE, { sessionId: session.getSessionId(), key }, { durable: true });
     }
     return session;
   }

@@ -225,7 +225,7 @@ export function memoryTools({ port, recorder, models, confirm }: MemoryToolsCont
           if (!extractionModel) throw new Error("No model keeps your memories yet. Ask your owner which one to use, set it with set_model, then start over.");
           known(extractionModel);
           // Starting over sets aside what the background made: the owner says yes first, as in the client.
-          const confirmed = await confirm("从头整理记忆？", `助手会用 ${extractionModel.provider}/${extractionModel.id} 重读勾选范围内的对话，不补读未勾选期间的内容。这个范围里，后台整理出、没人改过的记忆会挪进「已作废」（可以逐条恢复），后台写的时间线清掉重写；你写过、改过的，和她按你吩咐记下的都留着。读完之前，她能查到的记忆还不全；花费大致等于当初整理这些对话的总和。`);
+          const confirmed = await confirm("从头整理记忆？", `助手会用 ${extractionModel.provider}/${extractionModel.id} 重读勾选范围内的对话，不补读未勾选期间的内容。只把能从这些对话完整重建、没人改过的自动记忆挪进「已作废」（可以逐条恢复），重写对应的自动时间线。你写过、改过的，和她按你吩咐记下的都留着。读完之前，她能查到的记忆还不全；花费大致等于当初整理这些对话的总和。`);
           if (!confirmed) return { content: [{ type: "text", text: "Your owner did not confirm. Nothing was changed." }], details: { confirmed: false } };
           const result = await port.call({ op: "reorganize", extractionModel });
           return {
@@ -300,8 +300,12 @@ function optional<K extends string>(key: K, value: string | undefined): Partial<
   return value === undefined ? {} : { [key]: value } as Record<K, string>;
 }
 
+function sourceLabel(key?: string): string | undefined {
+  return key && key !== DEFAULT_ASSISTANT_KEY ? `assistant label: ${JSON.stringify(key)}` : undefined;
+}
+
 function where(session: AssistantSessionInfo): string {
-  return [`assistant label: ${JSON.stringify(session.assistantKey ?? DEFAULT_ASSISTANT_KEY)}`, session.name ? `"${session.name}"` : undefined, session.cwd, session.machine].filter((part) => part !== undefined).join(" · ");
+  return [sourceLabel(session.assistantKey), session.name ? `"${session.name}"` : undefined, session.cwd, session.machine].filter((part) => part !== undefined).join(" · ");
 }
 
 const SPEAKERS: Record<AssistantEntry["kind"], string> = {
@@ -374,7 +378,7 @@ function renderMemoryDetail(detail: AssistantMemoryDetail): string {
     `Since ${memory.createdAt}; last changed ${memory.updatedAt} by ${memory.author}.`,
     ...(memory.supersededBy === undefined ? [] : [`Merged into #${memory.supersededBy}.`]),
     memory.sources.length === 0 ? "Where it was said: not recorded." : `Where it was said (${memory.sourceCount}):`,
-    ...memory.sources.map((source) => `- ${source.at} assistant label: ${JSON.stringify(source.assistantKey ?? DEFAULT_ASSISTANT_KEY)} sessionId=${source.sessionId} entryId=${source.entryId}`),
+    ...memory.sources.map((source) => [`- ${source.at}`, sourceLabel(source.assistantKey), `sessionId=${source.sessionId} entryId=${source.entryId}`].filter(Boolean).join(" ")),
     ...(detail.history.length === 0 ? [] : ["Changes, newest first:", ...detail.history.map((change) => `- ${change.at} ${change.author} ${change.action}${change.text === undefined ? "" : `: ${change.text}`}`)]),
   ].join("\n");
 }

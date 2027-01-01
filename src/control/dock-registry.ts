@@ -37,7 +37,7 @@ import { isNativeAbsoluteLocalPath, isPortableAbsoluteLocalPath, MISSING_WORKING
 import type { JsonObject } from "../core/json-value.js";
 import { cloneWorkerConfig } from "../core/worker-config.js";
 import { InstanceBusyError, InstanceNotActiveError, type InstanceLifecycle, type ManagedInstance, type InstanceSnapshot, type StopReceipt } from "../core/managed-instance.js";
-import { AssistantRecovery, checkIndependentWorkspace, existingKeyOwner } from "./assistant-workspaces.js";
+import { checkIndependentWorkspace, existingKeyOwner } from "./assistant-workspaces.js";
 import { helperAddress } from "./machine-route-identity.js";
 import { catalogBranches } from "./catalog-family.js";
 import { CatalogTransactionCoordinator, type CatalogFault, type CatalogHealth } from "./catalog-transactions.js";
@@ -229,7 +229,10 @@ export class DockRegistry implements LocalDockToolsHostPort {
   /** Only Main supplies the default workspace. Extra registrations live in the catalog. */
   private readonly assistantWorkspace: string | undefined;
   private readonly openingAssistantDirectories = new Set<string>();
-  private readonly assistantRecovery = new AssistantRecovery(key => this.ensureAssistant(key));
+  private assistantRecoveryEnabled = false;
+  private assistantRecoveryTimer: ReturnType<typeof setTimeout> | undefined;
+  private assistantRecovery: Promise<void> | undefined;
+  private assistantRecoveryDelay = 1_000;
   private assistantDisplayName = DEFAULT_ASSISTANT_DISPLAY_NAME;
   private assistantNameRevision = 0;
   get supportsAssistantWorkspaces(): boolean { return this.assistantWorkspace !== undefined; }
@@ -389,10 +392,17 @@ export class DockRegistry implements LocalDockToolsHostPort {
     }
   }
 
-  hasAssistant(key: string): boolean {
-    // Main owns the default source even while its first Worker is still starting.
-    return this.supportsAssistantWorkspaces && (key === DEFAULT_ASSISTANT_KEY
-      || this.catalog.current().instances.some(work => catalogAssistantKey(work) === key));
+  /** Public labels address current Works. A choice belongs to the Work, not to the
+   * next registration under the same label. Default also covers pre-registration history. */
+  assistantInputs(): ReadonlyMap<string, string> {
+    const inputs = new Map<string, string>();
+    if (this.supportsAssistantWorkspaces) {
+      inputs.set(DEFAULT_ASSISTANT_KEY, DEFAULT_ASSISTANT_KEY);
+      for (const work of this.catalog.current().instances) {
+        if (work.assistant === "registered") inputs.set(work.key!, work.id);
+      }
+    }
+    return inputs;
   }
 
   private async registerAssistant(input: EnsureRegistryInstanceInput): Promise<ManagedInstance> {
@@ -696,7 +706,7 @@ export class DockRegistry implements LocalDockToolsHostPort {
 
   /** A newly started Worker may already name its file before the first durable turn. */
   private sessionFileReferences(file: string): CatalogInstanceRecord[] {
-    return this.catalog.current().instances.filter(record => (record.lifecycle !== "stopped" || record.assistant)
+    return this.catalog.current().instances.filter(record => (record.lifecycle !== "stopped" || record.assistant === true)
       && (record.sessionFile === file || record.recoverySessionFile === file
         || this.instances.get(record.id)?.snapshot().executor.sessionFile === file));
   }
@@ -925,10 +935,10 @@ export class DockRegistry implements LocalDockToolsHostPort {
     return candidate;
   }
 
-  /** Stop retires ordinary Works; her stopped record remains, so reopening keeps her identity. */
+  /** Only the default assistant restarts in place. All other Works retire on Stop. */
   private bindInstanceCatalog(instance: ManagedInstance): void {
     const port = this.catalog.forInstance(instance.id);
-    instance.bindCatalogPort(instance.assistantKey && this.assistantWorkspace !== undefined
+    instance.bindCatalogPort(instance.assistantKey === DEFAULT_ASSISTANT_KEY && this.assistantWorkspace !== undefined
       ? { ...port, retire: (context) => port.commit(instance.catalogRecord(), context) }
       : port);
   }
@@ -936,8 +946,8 @@ export class DockRegistry implements LocalDockToolsHostPort {
   /** Called by a running Host, not by a client or an Agent. No model is called just to keep her open. */
   startAssistant(): void {
     if (this.assistantWorkspace === undefined) return;
-    this.assistantRecovery.start(this.catalog.current().instances.flatMap(record =>
-      record.assistant === "registered" ? [record.key!] : []));
+    this.assistantRecoveryEnabled = true;
+    this.scheduleAssistantRecovery(0);
   }
 
   /** A ready memory service can update the label independently of starting the chat Worker. */
@@ -956,9 +966,12 @@ export class DockRegistry implements LocalDockToolsHostPort {
 
   /** Shut down each assistant's remote children before the machine listener. A fault interrupts them instead. */
   async stopAssistantRecovery(): Promise<void> {
-    const retiring = this.assistantRecovery.active && this.catalog.health === "healthy" && this.remoteChildren
+    const retiring = this.assistantRecoveryEnabled && this.catalog.health === "healthy" && this.remoteChildren
       ? this.catalog.current().instances.filter(work => work.assistant) : [];
-    await this.assistantRecovery.stop();
+    this.assistantRecoveryEnabled = false;
+    clearTimeout(this.assistantRecoveryTimer);
+    this.assistantRecoveryTimer = undefined;
+    await this.assistantRecovery?.catch(() => {});
     await Promise.all(retiring.map(record => this.remoteChildren!.retire(record.id)));
   }
 
@@ -973,21 +986,45 @@ export class DockRegistry implements LocalDockToolsHostPort {
     return { canonicalCwd, projectTrusted: false };
   }
 
-  private async ensureAssistant(key: string): Promise<void> {
+  private scheduleAssistantRecovery(delayMs: number): void {
+    if (!this.assistantRecoveryEnabled || this.assistantRecoveryTimer !== undefined) return;
+    this.assistantRecoveryTimer = setTimeout(() => {
+      this.assistantRecoveryTimer = undefined;
+      void this.recoverAssistant().catch(() => {});
+    }, delayMs);
+    this.assistantRecoveryTimer.unref();
+  }
+
+  private recoverAssistant(): Promise<void> {
+    if (this.assistantRecovery) return this.assistantRecovery;
+    if (!this.assistantRecoveryEnabled) return Promise.resolve();
+    clearTimeout(this.assistantRecoveryTimer);
+    this.assistantRecoveryTimer = undefined;
+    const task = this.ensureAssistant().then(() => { this.assistantRecoveryDelay = 1_000; }, (error: unknown) => {
+      // A failing Worker must not spin at full speed or keep the rest of Dock from starting.
+      process.stderr.write(`Alu Dock: 常驻助手暂时没能重新打开，稍后会再试；其他 Work 不受影响。${error instanceof Error ? error.message : String(error)}\n`);
+      this.scheduleAssistantRecovery(this.assistantRecoveryDelay);
+      this.assistantRecoveryDelay = Math.min(this.assistantRecoveryDelay * 2, 30_000);
+      throw error;
+    }).finally(() => { if (this.assistantRecovery === task) this.assistantRecovery = undefined; });
+    this.assistantRecovery = task;
+    return task;
+  }
+
+  private async ensureAssistant(): Promise<void> {
     this.assertCatalogReady();
     this.catalog.assertWritable();
     const workspace = this.assistantWorkspace!;
-    if (key === DEFAULT_ASSISTANT_KEY) await mkdir(workspace, { recursive: true });
-    if (!this.assistantRecovery.active) return;
-    const record = this.catalog.current().instances.find(work => catalogAssistantKey(work) === key);
+    await mkdir(workspace, { recursive: true });
+    if (!this.assistantRecoveryEnabled) return;
+    const record = this.catalog.current().instances.find(work => work.assistant === true);
     if (!record) {
-      if (key !== DEFAULT_ASSISTANT_KEY) return;
       await this.startNew({ operationId: randomUUID(), cwd: workspace }, undefined, undefined, () => true, { assistant: true });
       return;
     }
     if (record.lifecycle === "active") return;
     if (record.lifecycle === "stopping" || this.reopenInFlight.has(record.id)) {
-      this.assistantRecovery.schedule(key);
+      this.scheduleAssistantRecovery(1_000);
       return;
     }
     // Do not risk a second owner when the old process tree could not be stopped.
@@ -998,7 +1035,7 @@ export class DockRegistry implements LocalDockToolsHostPort {
       // The owner can reopen and even start a new conversation during cleanup.
       // Reconsider the current Work instead of opening the file from before the wait.
       await retiring;
-      return this.ensureAssistant(key);
+      return this.ensureAssistant();
     }
     const operationId = randomUUID();
     const sessionFile = record.lifecycle === "stopped" ? record.sessionFile : catalogReopenSessionFile(record);
@@ -1009,7 +1046,7 @@ export class DockRegistry implements LocalDockToolsHostPort {
           if (!this.reopenTargetResolver) throw new InstanceNotReopenableError(record.id);
           await this.reopenTargetResolver.resolve(sessionFile);
         }
-        if (!this.assistantRecovery.active) return;
+        if (!this.assistantRecoveryEnabled) return;
         await this.openRecord(operationId, record, await this.assistantDirectory(record.cwd, record.assistant!), sessionFile,
           record.lifecycle === "host_lost" || record.lifecycle === "runtime_error" ? record.lifecycle : undefined);
       });
@@ -1023,7 +1060,8 @@ export class DockRegistry implements LocalDockToolsHostPort {
     this.dockToolsMutationPort ??= port;
   }
 
-  /** Main's catalog grants assistant privileges, never a name, key or remote claim. */
+  /** Checks the live assistant role for delegation and observation, not restart policy.
+   * Main's catalog grants these privileges, never a name, key or remote claim. */
   isResidentAssistant(instanceId: string): boolean {
     if (this.assistantWorkspace === undefined) return false;
     const resident = this.catalog.current().instances.find(record => record.id === instanceId);
@@ -1288,7 +1326,7 @@ export class DockRegistry implements LocalDockToolsHostPort {
       // Children leave with their parent however it stops. The owning Host observes
       // the real runtime lifecycle, never Main's offline projection.
       if (snapshot.lifecycle === "stopping" || snapshot.lifecycle === "runtime_error") void this.retireChildren(instance);
-      if (snapshot.assistantKey && (snapshot.lifecycle === "runtime_error" || snapshot.lifecycle === "stopped")) this.assistantRecovery.schedule(snapshot.assistantKey);
+      if (snapshot.assistantKey === DEFAULT_ASSISTANT_KEY && (snapshot.lifecycle === "runtime_error" || snapshot.lifecycle === "stopped")) this.scheduleAssistantRecovery(1_000);
       if (instance.parentId !== undefined && (snapshot.lifecycle === "stopping" || snapshot.lifecycle === "stopped" || snapshot.lifecycle === "runtime_error")) {
         this.workMessages.childLeaving(instance);
       }
@@ -1345,12 +1383,13 @@ export class DockRegistry implements LocalDockToolsHostPort {
       const snapshot = instance.snapshot();
       // A Work leaves the runtime list only once the Works below it are retired, so a Stop of a Work above
       // it still finds it and waits for them too (card #674).
-      if (!snapshot.assistantKey) this.departed.add(instance);
+      const restart = snapshot.assistantKey === DEFAULT_ASSISTANT_KEY && this.assistantWorkspace !== undefined;
+      if (!restart) this.departed.add(instance);
       await this.childRetirements.get(instance);
-      if (snapshot.assistantKey && this.assistantWorkspace !== undefined) {
+      if (restart) {
         // Return the old Work's truthful stopped receipt. The same ID is already open again when
         // the client refreshes after this operation; Protocol V2 stop keeps its original contract.
-        try { await this.assistantRecovery.recover(snapshot.assistantKey); }
+        try { await this.recoverAssistant(); }
         catch {
           receipt.cleanupErrors = [...(receipt.cleanupErrors ?? []), "回复已停止，助手暂时没能重新打开，Host 会继续重试。请刷新状态查看；对话和记忆都还在。"];
         }
@@ -1504,7 +1543,7 @@ export class DockRegistry implements LocalDockToolsHostPort {
         operationId,
         instanceId,
       }, (record) => {
-        if (record.assistant) throw new ProtocolValidationError("invalid_request", "常驻助手不能从工作列表移除。要打断回复请用中止，要重新打开请用重启。");
+        if (record.assistant === true) throw new ProtocolValidationError("invalid_request", "常驻助手不能从工作列表移除。要打断回复请用中止，要重新打开请用重启。");
         if (record.lifecycle !== "stopped" && record.lifecycle !== "host_lost" && record.lifecycle !== "runtime_error") {
           throw new InstanceForgetRejectedError(instanceId, record.lifecycle);
         }
@@ -1541,7 +1580,7 @@ export class DockRegistry implements LocalDockToolsHostPort {
         // may already be visible after rename.
         effect: "post_effect",
         operationId,
-      }, (record) => record.lifecycle === "stopped" && !record.assistant, limit);
+      }, (record) => record.lifecycle === "stopped" && record.assistant !== true, limit);
       const forgottenIds = result.removed.map((record) => record.id);
       for (const instanceId of forgottenIds) this.instances.delete(instanceId);
       await this.cleanupObservationForForgottenTargets(forgottenIds);

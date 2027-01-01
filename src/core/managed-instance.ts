@@ -615,7 +615,8 @@ export class ManagedInstance {
       id: snapshot.id,
       creationOperationId: snapshot.creationOperationId,
       ...(this.parentId === undefined ? {} : { parentId: this.parentId, ...structuredClone(this.childState) }),
-      ...(this.assistantKey === undefined ? {} : { assistant: this.assistantKey === DEFAULT_ASSISTANT_KEY ? true : "registered" }),
+      ...(this.assistantKey === DEFAULT_ASSISTANT_KEY ? { assistant: true as const }
+        : this.assistantKey && snapshot.key ? { assistant: "registered" as const } : {}),
       ...(snapshot.key === undefined ? {} : { key: snapshot.key }),
       ...(snapshot.name === undefined ? {} : { name: snapshot.name }),
       cwd: snapshot.cwd,
@@ -2581,8 +2582,7 @@ export class ManagedInstance {
         // A committed explicit stop retires this instance from its business
         // entry immediately. Cleanup continues by instance ID and must not
         // block a fresh keyed instance in a corrected or moved workspace.
-        // An assistant restarts in place, including while its Worker is offline.
-        if (!this.assistantKey) this.keyValue = undefined;
+        if (this.assistantKey !== DEFAULT_ASSISTANT_KEY) this.keyValue = undefined;
         // A crashed child is collected by Stop; its recovery facts are valid only
         // while it is unavailable, never on a stopping record.
         this.recoverySessionFile = undefined;

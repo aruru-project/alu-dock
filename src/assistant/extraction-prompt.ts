@@ -5,7 +5,7 @@ import {
   type AssistantMemoryTopic,
 } from "../core/assistant.js";
 import { localDay, localMinute, localSpan } from "../core/local-time.js";
-import type { SelectedMemoryRow } from "./memories.js";
+import type { MemoryWithSources } from "./memories.js";
 import type { MemoryEntryRow } from "./store.js";
 import type { EpisodeRow } from "./timeline.js";
 
@@ -78,7 +78,7 @@ ${RESIDENT_LINE}
 
 const DREAM_SYSTEM = `你替一位个人助手做一次记忆整理，就像人在睡觉时整理白天的经历。她是谁见下面的人设；她的使用者，下面称“主人”。整理的目的和记的时候一样：下次聊天时，她要像一个认识主人很久的人那样，记得主人和他们之间的事。
 
-这次着重看“最近变过的记忆”，每条后面附着它出处的原话。
+这次着重看“最近变过的记忆”。只附上主人勾选范围内的原话，未列出或只列出一部分不代表记忆有误。
 - 对照原话：记错的改正（rewrite）；原话撑不起来的作废（retire）。
 - 说同一件事的几条合成一条（merge）；不再成立的作废。几段对话里反复出现的事，可以合成一条新的认识。
 - 让每次都带上的那部分（常驻）保持精炼：说同一件事的常驻记忆合成一条；常驻记忆里夹带的、已经过去的某一天的细节去掉（经历里有就行）；按下面 resident 的说明不该常驻的，改成不常驻（resident 设为 false）。带上的越精炼，她越容易照着做。
@@ -107,7 +107,7 @@ const ANSWER_REMINDER = "需要的话先查记忆；最后只回复一个 JSON �
 export interface ModelPrompt { system: string; prompt: string }
 
 /** A memory as the model sees it, with the words it came from when it is being checked. */
-export interface ShownMemory { row: SelectedMemoryRow; sources?: string[]; unshownSources?: number }
+export interface ShownMemory { row: MemoryWithSources; sources?: string[]; unshownSources?: number }
 
 export interface ExtractionInput {
   persona: string;
@@ -198,7 +198,7 @@ export function searchQueries(args: Record<string, unknown>): string[][] | undef
 }
 
 /** What one search found, for each group of words. */
-export function searchResultText(found: ReadonlyArray<{ words: string[]; rows: SelectedMemoryRow[] }>): string {
+export function searchResultText(found: ReadonlyArray<{ words: string[]; rows: MemoryWithSources[] }>): string {
   return found.map(({ words, rows }) => [
     `## ${words.join(" ")}`,
     rows.length === 0 ? "（没有。）" : rows.map((row) => memoryLine({ row })).join("\n"),

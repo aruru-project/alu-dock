@@ -41,9 +41,9 @@ export interface CatalogInterruption {
   at: string;
 }
 
-/** Interrupted children and resident assistants keep their file; other top-level Works permit “Open as new”. */
+/** Interrupted children and the default assistant keep their file; other top-level Works permit “Open as new”. */
 export function reservesSessionFile(work: Pick<CatalogInstanceRecord, "lifecycle" | "parentId" | "assistant">): boolean {
-  return !!work.assistant || work.lifecycle === "active" || work.lifecycle === "stopping"
+  return work.assistant === true || work.lifecycle === "active" || work.lifecycle === "stopping"
     || (work.parentId !== undefined && work.lifecycle !== "stopped");
 }
 

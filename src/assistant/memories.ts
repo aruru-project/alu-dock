@@ -54,7 +54,7 @@ export interface MemoryRow {
 }
 
 /** Background view only: source labels as a JSON array, not an owner of the memory. */
-export type SelectedMemoryRow = MemoryRow & { source_keys: string };
+export type MemoryWithSources = MemoryRow & { source_keys: string };
 
 const NOT_FOUND = "没有找到这条记忆。它的编号可能写错了。";
 const CHANGED = "这条记忆刚被改过，这次没有改动。请重新读一遍再改。";

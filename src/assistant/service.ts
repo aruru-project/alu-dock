@@ -1,5 +1,5 @@
 import {
-  ASSISTANT_EDITS,
+  SHARED_MEMORY_EDITS,
   ASSISTANT_MEMORY_TOPICS,
   AssistantError,
   DEFAULT_ASSISTANT_KEY,
@@ -71,9 +71,9 @@ export class AssistantCore {
       if (request.op === "settings_set" && request.memorySource) {
         throw new AssistantError("invalid_request", "只有主人可以选择参与记忆整理的助手，请在助手设置里勾选。");
       }
-      if (key !== DEFAULT_ASSISTANT_KEY && ASSISTANT_EDITS.includes(request.op)) {
-        const input = this.store.memoryInput(key);
-        if (!input) throw new AssistantError("invalid_request", "这个助手目前只能读取共享记忆和设置。请主人在助手设置里勾选它参与记忆整理后再修改。");
+      if (key !== DEFAULT_ASSISTANT_KEY && SHARED_MEMORY_EDITS.includes(request.op)) {
+        const input = this.store.memoryInput(source);
+        if (!input) throw new AssistantError("invalid_request", "这个助手目前只能读取共享记忆和时间线。请主人在助手设置里勾选它参与记忆整理后再修改。");
         if (source.inputMs !== undefined && source.inputMs < input.since_ms) {
           throw new AssistantError("invalid_request", "收到这条消息时助手还是只读的，这次没有修改。请主人在新消息里重新提出。");
         }
@@ -81,7 +81,7 @@ export class AssistantCore {
     }
     switch (request.op) {
       case "info": return { workspacePath: source.workspace ?? this.workspacePath, maxDocumentBytes: MAX_ASSISTANT_DOCUMENT_BYTES, maxMemoryChars: MAX_ASSISTANT_MEMORY_CHARS, maxEpisodeChars: MAX_ASSISTANT_EPISODE_CHARS, extraction: this.extraction.status() };
-      case "load": return this.preview(key, this.documentsFor(source));
+      case "load": return this.preview(source);
       case "recorded": return this.store.recorded(request.sessionId);
       case "forgotten": return this.store.forgotten(request.sessionId, request.fromEntryId);
       case "record": return this.store.record(request.session, request.entries, request.throughEntryId, source);
@@ -142,18 +142,20 @@ export class AssistantCore {
    * Exactly what a new assistant session loads: the persona, the owner's notes, the memories loaded
    * every session, the last week of her timeline, and how to recall more.
    */
-  private async preview(key: string, documents: AssistantDocuments): Promise<AssistantPreview> {
+  private async preview(source: AssistantSource): Promise<AssistantPreview> {
+    const documents = this.documentsFor(source);
+    const key = source.assistantKey ?? DEFAULT_ASSISTANT_KEY;
     const loaded = this.now();
     const [persona, notes] = await Promise.all([documents.get("persona"), documents.get("notes")]);
     const parts = [persona.text.trim()];
     if (notes.text.trim().length > 0) {
       parts.push(`## 主人亲手写的设定\n\n这些是主人亲手写下的事实和规矩，和别的说法冲突时以这里为准。\n\n${notes.text.trim()}`);
     }
-    const readOnly = key !== DEFAULT_ASSISTANT_KEY && !this.store.memoryInput(key);
+    const readOnly = key !== DEFAULT_ASSISTANT_KEY && !this.store.memoryInput(source);
     if (key !== DEFAULT_ASSISTANT_KEY) {
       parts.push(`本次对话的助手标签是 ${JSON.stringify(key)}。不同标签的对话共享记忆，留意偏好适用的场景。`);
     }
-    if (readOnly) parts.push("载入时这个助手未参与记忆整理，只能读取共享记忆、时间线和设定。主人勾选它参与整理后才能修改。");
+    if (readOnly) parts.push("载入时这个助手未参与记忆整理，共享记忆和时间线只读。仍可修改自己工作区的人设和手写设定。");
     const remembered = rememberedSection(this.memories.resident());
     if (remembered) parts.push(remembered);
     // One more than is loaded, to say so when the week holds more.
@@ -167,12 +169,12 @@ export class AssistantCore {
       "- 用 assistant_search 按关键词和时间搜你记得的事和你们过去的对话，搜不到就换个说法再搜。只给时间范围不给关键词，它先列那段时间的时间线，再列原话：被问“那天我们在干嘛”时这样查。",
       "- 用 assistant_read 看某一条前后的原话，包括当时调用的工具和查到的结果。",
       ...(readOnly ? [
-        "- 用 assistant_memory 查询记忆，用 assistant_document 查看人设和主人的手写设定。",
+        "- 用 assistant_memory 查询记忆。",
       ] : [
         "- 用 assistant_memory 记下、改写、作废、忘掉或恢复一条记忆。主人让你记住或忘掉什么时用它；你自己觉得以后一定用得着的事，也可以记。",
         "- 用 assistant_timeline 改写、忘掉或恢复时间线上的一行。时间线是后台按对话写的，主人说某一行写错了或不想留时用它。",
-        "- 用 assistant_document 读和改你的人设（persona）和主人的手写设定（notes）。",
       ]),
+      "- 用 assistant_document 读和改你的人设（persona）和主人的手写设定（notes）。",
     ].join("\n"));
     const text = parts.filter((part) => part.length > 0).join("\n\n");
     // A very long list of memories loaded every session still leaves room for the persona and notes.

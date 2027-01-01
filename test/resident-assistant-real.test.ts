@@ -131,7 +131,6 @@ test("a running assistant keeps to its own workspace across a directory change a
   await writeFile(module, extension("own_story"));
   await writeFile(join(team.root, "assistant", "story.ts"), extension("foreign_story"));
   const { instance } = await client.ensureAssistant("故事", cwd);
-  await client.setAssistantSettings({ memorySource: { key: "故事", enabled: true } });
   const original = await client.assistantDocument("persona");
   await rename(cwd, moved);
   await symlink(join(team.root, "assistant"), cwd, "junction");
@@ -153,16 +152,31 @@ test("a running assistant keeps to its own workspace across a directory change a
   const again = await chat.request(2);
   assert.ok(again.toolNames.includes("own_story"));
   assert.match(JSON.stringify(again.body.messages), /给我讲童话/u);
-  again.text("从前……");
+  // Its own profile is editable even while shared memory is read-only.
+  again.tools(
+    { id: "persona", name: "assistant_document", arguments: { action: "edit", document: "persona", oldText: "童话", newText: "寓言" } },
+    { id: "notes", name: "assistant_document", arguments: { action: "write", document: "notes", text: "只讲短故事。" } },
+  );
+  (await chat.request(3)).text("从前……");
+  await waitFor(async () => (await client.status(instance.id)).execution === "idle", "The reply did not finish");
+  assert.equal(await readFile(join(cwd, "persona.md"), "utf8"), "给我讲寓言。");
+  assert.equal(await readFile(join(cwd, "notes.md"), "utf8"), "只讲短故事。");
+  assert.equal((await client.assistantDocument("persona")).revision, original.revision);
+  assert.equal((await client.assistantDocument("notes")).text, "");
+  assert.deepEqual((await client.assistantSettings()).memorySources, ["default"]);
 });
 
 // #705: a plugin registers an assistant on Main. A key cannot change a Work's role, grant
 // access to personal memory, or silently direct a different workspace to a private conversation.
 test("two clients reconnect to the same tagged assistant and can start fresh without disturbing the default", { timeout: 60_000 }, async context => {
   const team = await startNativeTeam(context, ["usual", "short"], {
-    prefix: "alu-tagged-", assistant: true, mainDockTools: true, modelService: true,
+    prefix: "alu-tagged-", assistant: true, mainDockTools: true, modelService: true, thinkingLevel: "off",
   });
   const { usual, short } = team.providers;
+  const modelPath = join(team.agentDir, "models.json");
+  const models = JSON.parse(await readFile(modelPath, "utf8"));
+  models.providers.short.models[0].compat = { thinkingTokenBudgetField: "thinking_token_budget" };
+  await writeFile(modelPath, JSON.stringify(models));
   const cwd = join(team.root, "extra");
   await mkdir(cwd);
   await writeFile(join(cwd, "persona.md"), "用短句讲故事。");
@@ -215,10 +229,18 @@ test("two clients reconnect to the same tagged assistant and can start fresh wit
   assert.deepEqual(settings.memorySources, ["default", "故事"]);
   const fresh = (await client.newSession(story.id)).instance;
   assert.notEqual(fresh.executor.piSessionId, story.executor.piSessionId);
-  assert.equal((await other.stop(story.id)).instance.key, "故事");
-  assert.equal((await other.status(story.id)).executor.piSessionId, fresh.executor.piSessionId);
+  await team.host!.stop();
+  client.closeActiveConnections();
+  client = await team.startHost();
+  await team.host!.recoverInstancesOnce();
+  assert.equal((await client.status(story.id)).executor.piSessionId, fresh.executor.piSessionId);
+  await client.setThinking(story.id, "high");
   await client.prompt(story.id, "另讲一个故事。");
   const second = await short.request(2);
+  // The previous reply cap cut the total to 300 after Pi had reserved more for thinking.
+  const thinking = Reflect.get(second.body, "thinking_token_budget");
+  const total = Reflect.get(second.body, "max_completion_tokens");
+  assert.ok(thinking > 0 && total >= thinking + 300 && total <= 2_000, `thinking ${thinking}, total ${total}`);
   assert.doesNotMatch(JSON.stringify(second.body.messages), /木偶小熊/u);
   second.tools({ id: "keep", name: "assistant_memory", arguments: { action: "add", text: "喜欢短故事。", topic: "preferences", resident: true } });
   (await short.request(3)).text("一个新的故事。");
@@ -230,7 +252,7 @@ test("two clients reconnect to the same tagged assistant and can start fresh wit
   await team.host!.stop();
   client.closeActiveConnections();
   client = await team.startHost();
-  await waitFor(async () => (await client.status(story.id)).lifecycle === "active", "Tagged assistant did not reopen");
+  await team.host!.recoverInstancesOnce();
   const reopened = (await client.ensureAssistant("故事", cwd)).instance;
   assert.equal(reopened.id, story.id);
   assert.equal(reopened.displayName, "小满 · 故事");
@@ -249,4 +271,46 @@ test("two clients reconnect to the same tagged assistant and can start fresh wit
   assert.doesNotMatch(given, /木偶小熊|用短句讲故事/u);
   again.text("骑自行车。");
   await settled(main.id);
+});
+
+test("stopping or removing a tagged assistant releases its place, not its history or the default chat", { timeout: 60_000 }, async context => {
+  const team = await startNativeTeam(context, ["chat"], { prefix: "alu-registered-stop-", assistant: true, mainDockTools: true });
+  let client = await team.startHost();
+  const main = await team.assistantWork();
+  const cwd = join(team.root, "stories");
+  await mkdir(cwd);
+  const { instance: first } = await client.ensureAssistant("故事", cwd);
+  await client.setAssistantSettings({ memorySource: { key: "故事", enabled: true } });
+  await client.prompt(first.id, "第一本故事书");
+  (await team.providers.chat.request(0)).text("从前……");
+  await waitFor(async () => (await client.status(first.id)).execution === "idle", "The reply did not finish");
+  await client.stop(first.id);
+  assert.equal((await client.getByKey("故事"))?.id, undefined);
+  assert.ok(!(await client.list()).some(work => work.id === first.id));
+  assert.deepEqual((await client.assistantSettings()).memorySources, ["default"]);
+  const { instance: second } = await client.ensureAssistant("故事", cwd);
+  assert.notEqual(second.id, first.id);
+  assert.deepEqual((await client.assistantSettings()).memorySources, ["default"]);
+  await team.host!.stop();
+  client.closeActiveConnections();
+  client = await team.startHost();
+  await team.host!.recoverInstancesOnce();
+  const restored = (await client.ensureAssistant("故事", cwd)).instance;
+  assert.equal(restored.id, second.id);
+  assert.equal(restored.lifecycle, "active");
+  assert.equal(restored.executor.piSessionId, second.executor.piSessionId);
+  await client.prompt(restored.id, "喜欢看什么？");
+  (await team.providers.chat.request(1)).tools({ id: "add", name: "assistant_memory", arguments: { action: "add", topic: "preferences", text: "喜欢童话。" } });
+  (await team.providers.chat.request(2)).text("童话。");
+  await waitFor(async () => (await client.status(second.id)).execution === "idle", "The new assistant did not finish");
+  assert.equal((await client.assistantMemories()).memories.length, 0);
+  process.kill(team.workerPids.at(-1)!, "SIGKILL");
+  await waitFor(async () => (await client.status(second.id)).lifecycle === "runtime_error", "The tagged assistant did not go offline");
+  assert.equal((await client.ensureAssistant("故事", cwd)).instance.id, second.id);
+  await client.forget(second.id);
+  const replacement = await client.ensureAssistant("别的故事", cwd);
+  assert.ok(replacement.created);
+  assert.equal((await client.getByKey("故事"))?.id, undefined);
+  assert.equal((await client.assistantSearch("第一本故事书")).hits[0]?.session.assistantKey, "故事");
+  assert.equal((await team.assistantWork()).id, main.id);
 });
