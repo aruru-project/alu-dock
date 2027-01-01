@@ -5,7 +5,10 @@
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use crate::{DockClient, ModelRef, ModelSpeedTier, Result, capabilities::ASSISTANT};
+use crate::{
+    DockClient, ModelRef, ModelSpeedTier, Result,
+    capabilities::{ASSISTANT, ASSISTANT_WORKSPACES_V1},
+};
 
 /// Her workspace on Main, the most one document and one memory may hold, and how her memories
 /// are being made.
@@ -62,6 +65,9 @@ pub struct AssistantExtractionStatus {
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AssistantSettings {
+    /// Enabled sources: "default" or a registered Work ID. Empty opts every workspace out.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory_sources: Option<Vec<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub display_name: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -81,10 +87,19 @@ pub struct AssistantHandoffSettings {
     pub prompt: String,
 }
 
+/// One workspace's contribution to the shared memory.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct AssistantMemorySourceEdit {
+    pub id: String,
+    pub enabled: bool,
+}
+
 /// Omitted fields keep their setting; an explicit null model stops making memories.
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AssistantSettingsEdit {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory_source: Option<AssistantMemorySourceEdit>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub display_name: Option<String>,
     #[serde(
@@ -106,7 +121,7 @@ fn present_model<'de, D: serde::Deserializer<'de>>(
 }
 
 /// Starting over with a model: how many memories the background made were set aside among the
-/// retired, and how many of its timeline lines were removed. Every conversation is read again.
+/// retired, and how many of its timeline lines were removed. Only opted-in history is read again.
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AssistantReorganizeResult {
@@ -185,6 +200,8 @@ pub struct AssistantEntryRef {
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AssistantMemorySource {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub assistant_key: Option<String>,
     pub session_id: String,
     pub entry_id: String,
     pub at: String,
@@ -378,6 +395,8 @@ pub enum AssistantEntryKind {
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AssistantSessionInfo {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub assistant_key: Option<String>,
     pub session_id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cwd: Option<String>,
@@ -805,19 +824,23 @@ impl DockClient {
     ) -> Result<AssistantSettings> {
         let generated = Uuid::new_v4().to_string();
         let operation_id = operation_id.unwrap_or(&generated);
+        let mut required = ASSISTANT.to_vec();
+        if settings.memory_source.is_some() {
+            required.push(ASSISTANT_WORKSPACES_V1);
+        }
         self.request(
             "assistant.settings.set",
             &SettingsSetParams {
                 operation_id,
                 settings,
             },
-            ASSISTANT,
+            &required,
             Some(operation_id),
         )
         .await
     }
 
-    /// Sets aside what the background made of her conversations and reads them all again with
+    /// Sets aside what the background made and reads opted-in history again with
     /// `extraction_model`, which becomes the model that makes her memories.
     pub async fn reorganize_assistant(
         &self,
@@ -851,6 +874,7 @@ mod tests {
             "hits": [{
                 "session": {
                     "sessionId": "s1",
+                    "assistantKey": "studio",
                     "sessionFile": "/home/alu/.pi/agent/sessions/s1.jsonl",
                     "cwd": "/home/alu/.aludock/assistant",
                     "name": "早上聊天",
@@ -875,6 +899,7 @@ mod tests {
         let shown = serde_json::to_value(&result).unwrap();
         assert!(!shown.to_string().contains("s1.jsonl"));
         assert_eq!(shown["hits"][0]["session"]["machine"], "工作站");
+        assert_eq!(shown["hits"][0]["session"]["assistantKey"], "studio");
     }
 
     /// `self` is a Rust keyword, so the topic about herself is named apart from its wire value;
@@ -904,10 +929,15 @@ mod tests {
                 "id": "7", "topic": "places", "text": "主人住在海边。", "resident": true,
                 "state": "active", "author": "someone-new", "createdAt": "2026-11-07T10:00:00.000Z",
                 "updatedAt": "2026-11-07T10:00:00.000Z", "saidAt": "2026-11-06T21:00:00.000Z",
-                "revision": 1, "sources": [], "sourceCount": 0, "confidence": 0.9
+                "revision": 1, "sources": [
+                    { "sessionId": "s1", "entryId": "e1", "at": "2026-11-06T21:00:00.000Z" },
+                    { "sessionId": "s2", "entryId": "e2", "at": "2026-11-07T09:00:00.000Z", "assistantKey": "studio" }
+                ], "sourceCount": 2, "confidence": 0.9
             }]
         }))
         .unwrap();
+        let sources = serde_json::to_value(&list.memories[0].sources).unwrap();
+        assert_eq!(sources[1]["assistantKey"], "studio");
         assert_eq!(list.memories[0].topic, AssistantMemoryTopic::Unrecognized);
         assert_eq!(list.memories[0].author, AssistantMemoryAuthor::Unrecognized);
         let timeline: AssistantTimelineList = serde_json::from_value(serde_json::json!({

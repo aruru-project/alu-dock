@@ -68,9 +68,16 @@ test("the assistant hands work to a child Work, answers her owner while it works
   afterStop.text("那个 Work 找到了 README，还在核对。");
   await settled(client, alu.id);
 
-  // The child Work's result wakes her, marked as that Work's words.
+  // #705: New drops the old progress quotes, but the same child still owes her a result.
+  await client.newSession(alu.id);
+  await client.prompt(alu.id, "还在等谁？", "auto", "alu-outstanding");
+  const outstanding = await coordinator.request(4);
+  assert.match(latestStatus(outstanding), /子 Work「读 README」.*还欠你结果/u);
+  assert.doesNotMatch(given(outstanding), /README 正在核对|子 Work 刚才说了什么/u);
+  outstanding.text("还在等子 Work。");
+  await settled(client, alu.id);
   reporting.tools({ id: "report", name: "dock_send", arguments: { message: "README 说这是一个测试目录。", done: true } });
-  const woken = await coordinator.request(4);
+  const woken = await coordinator.request(5);
   assert.ok(given(woken).includes("[来自子 Work「读 README」· 最终回复]\\nREADME 说这是一个测试目录。"), "The result reaches her as the child Work's message");
   assert.ok(given(woken).includes("叫醒你的：子 Work「读 README」交来的结果"));
   woken.text("README 说这是一个测试目录。");
@@ -81,13 +88,13 @@ test("the assistant hands work to a child Work, answers her owner while it works
 
   // A reminder she sets wakes her when it comes due, with nobody talking to her.
   await client.prompt(alu.id, "两秒后提醒我喝水。", "auto", "alu-remind");
-  (await coordinator.request(5)).tools({ id: "remind", name: "assistant_remind", arguments: { action: "set", at: new Date(Date.now() + 2_000).toISOString(), text: "提醒主人喝水" } });
-  (await coordinator.request(6)).text("两秒后叫你。");
+  (await coordinator.request(6)).tools({ id: "remind", name: "assistant_remind", arguments: { action: "set", at: new Date(Date.now() + 2_000).toISOString(), text: "提醒主人喝水" } });
+  (await coordinator.request(7)).text("两秒后叫你。");
   await settled(client, alu.id);
-  const due = await coordinator.request(7);
+  const due = await coordinator.request(8);
   assert.ok(given(due).includes("提醒主人喝水") && given(due).includes("叫醒你的：你定的提醒"), "The reminder starts a reply of hers");
   due.tools({ id: "reminded", name: "assistant_memory", arguments: { action: "add", topic: "self", text: "我已提醒喝水。" } });
-  (await coordinator.request(8)).text("喝水啦。");
+  (await coordinator.request(9)).text("喝水啦。");
   await settled(client, alu.id);
   assert.deepEqual((await client.assistantMemories()).memories[0]?.sources, [], "The reminder is a separate wake, not another owner request");
 
@@ -500,6 +507,35 @@ test("the assistant reads the last of 21 reports and answers without a second pr
   assert.ok((await client.history(alu.id)).entries.some(entry => entry.source === "assistant" && entry.visibility === "conversation" && JSON.stringify(entry.content).includes("最后一份报告确认阀门已检查。")));
 });
 
+// #705 review: a late automatic recovery used to replace a manually reopened
+// assistant with the old conversation, even after New had already succeeded.
+test("New after a manual restart survives the last child of the failed Worker leaving", { timeout: 60_000 }, async context => {
+  const team = await startNativeTeam(context, ["coordinator"], { prefix: "alu-new-recovery-", assistant: true });
+  const client = await team.startHost();
+  const alu = await team.assistantWork();
+  await client.prompt(alu.id, "故障前的旧对话");
+  (await team.providers.coordinator.request(0)).text("收到。");
+  await settled(client, alu.id);
+
+  let release: (() => void) | undefined;
+  team.holdNextChild = () => new Promise<void>(done => { release = done; });
+  team.onCleanup = () => release?.();
+  const starting = client.create(team.cwd, "还在启动", "late-child", undefined, undefined, undefined, { parentId: alu.id });
+  void starting.catch(() => {});
+  await waitFor(() => !!release, "The child did not start");
+  process.kill(team.workerPids[0]!, "SIGKILL");
+  await waitFor(async () => (await client.status(alu.id)).lifecycle === "runtime_error", "The failure was not observed");
+  // Allow the first automatic restart (one second after the failure) to reach child cleanup.
+  await new Promise(resolve => setTimeout(resolve, 1_300));
+  await client.reopen(alu.id);
+  const { instance: fresh } = await client.newSession(alu.id);
+  release!();
+  await assert.rejects(starting);
+  const current = (await client.read(alu.id)).instance;
+  assert.equal(current.executor.piSessionId, fresh.executor.piSessionId);
+  assert.equal(current.metrics?.messages.total, 0);
+});
+
 // Card #667: a child Work never outlives its parent's Worker, so after her Work is opened again she
 // is told which ones are gone instead of waiting for results that will not come.
 test("after her Work is opened again she knows which child Works are gone", { timeout: 60_000 }, async (context) => {
@@ -515,6 +551,10 @@ test("after her Work is opened again she knows which child Works are gone", { ti
 
   process.kill(team.workerPids[0]!, "SIGKILL");
   await waitFor(async () => (await client.status(alu.id)).lifecycle === "runtime_error", "The crash was not observed");
+  await team.assistantWork();
+  // #705: New and a second restart before she speaks must not erase that outstanding notice.
+  await client.newSession(alu.id);
+  await client.stop(alu.id);
   await team.assistantWork();
   await client.prompt(alu.id, "测试跑完了吗？", "auto", "alu-back");
   const back = await coordinator.request(2);

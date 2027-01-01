@@ -53,6 +53,9 @@ export interface MemoryRow {
   said_ms: number;
 }
 
+/** Background view only: source labels as a JSON array, not an owner of the memory. */
+export type MemoryWithSources = MemoryRow & { source_keys: string };
+
 const NOT_FOUND = "没有找到这条记忆。它的编号可能写错了。";
 const CHANGED = "这条记忆刚被改过，这次没有改动。请重新读一遍再改。";
 
@@ -244,8 +247,9 @@ export class AssistantMemories {
   }
 
   memoryOf(row: MemoryRow): AssistantMemory {
-    const sources = this.db.prepare(`SELECT e.session_id, e.entry_id, e.at FROM memory_sources s JOIN entries e ON e.id = s.entry_row
-      WHERE s.memory_id = ? ORDER BY e.id LIMIT ?`).all(row.id, MAX_ASSISTANT_MEMORY_SOURCES) as Array<{ session_id: string; entry_id: string; at: string }>;
+    const sources = this.db.prepare(`SELECT e.session_id, e.entry_id, e.at, c.assistant_key
+      FROM memory_sources s JOIN entries e ON e.id = s.entry_row JOIN sessions c ON c.session_id = e.session_id
+      WHERE s.memory_id = ? ORDER BY e.id LIMIT ?`).all(row.id, MAX_ASSISTANT_MEMORY_SOURCES) as Array<{ session_id: string; entry_id: string; at: string; assistant_key: string }>;
     const { count } = this.db.prepare("SELECT count(*) AS count FROM memory_sources WHERE memory_id = ?").get(row.id) as { count: number };
     return {
       id: String(row.id),
@@ -258,7 +262,7 @@ export class AssistantMemories {
       updatedAt: row.updated_at,
       saidAt: row.said_at,
       revision: row.revision,
-      sources: sources.map((source) => ({ sessionId: source.session_id, entryId: source.entry_id, at: source.at })),
+      sources: sources.map((source) => ({ sessionId: source.session_id, entryId: source.entry_id, at: source.at, assistantKey: source.assistant_key })),
       sourceCount: count,
       ...(row.superseded_by === null ? {} : { supersededBy: String(row.superseded_by) }),
     };

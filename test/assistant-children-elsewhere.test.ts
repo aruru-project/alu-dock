@@ -58,3 +58,19 @@ test("only the assistant's own remote child can send a result to her conversatio
   await assert.rejects(elsewhere.deliver("sub", own, "alu", note));
   assert.deepEqual(stopped, ["reviewer"]);
 });
+
+// #705: removing the parent while the SubHost was offline left this child under
+// a fresh address on reconnect. Works with a parent on the same SubHost stay.
+test("a reconnect retires a removed assistant's child but leaves a SubHost's own family running", () => {
+  const stopped: string[] = [];
+  const elsewhere = new AssistantChildrenElsewhere({
+    local: () => undefined, snapshots: () => [], isResidentAssistant: () => false,
+    retire: async () => {}, deliver: async () => {}, stop: async id => { stopped.push(id); },
+    speedOf: () => "standard", sendSpeed: async () => {},
+  });
+  const route = (id: string, parentId?: string) => ({
+    mainInstanceId: id, nativeInstanceId: "native-" + id, snapshot: work({ id, parentId, lifecycle: "host_lost" }),
+  });
+  elsewhere.reconciled("sub", [route("reviewer", "retired"), route("helper", "lead"), route("lead")], true);
+  assert.deepEqual(stopped, ["reviewer"]);
+});

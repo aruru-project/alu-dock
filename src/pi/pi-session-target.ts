@@ -4,6 +4,7 @@ import { isAbsolute, relative, resolve } from "node:path";
 
 import { ASSISTANT_DOCK_NOTE, ASSISTANT_STATUS_NOTE, type FileEntry, SessionManager } from "@earendil-works/pi-coding-agent";
 
+import { PENDING_RECORDINGS, REMINDERS_STATE_TYPE, WORKS_STATE_TYPE } from "../assistant-agent/session-records.js";
 import { isNativeAbsoluteLocalPath } from "../core/local-path.js";
 
 const MAX_SESSION_HEADER_BYTES = 64 * 1024;
@@ -51,7 +52,8 @@ export function checkDelegatedConversation(entries: readonly FileEntry[]): void 
   for (const entry of entries) {
     const message = entry.type === "message" ? entry.message : undefined;
     const type = entry.type === "custom_message" ? entry.customType : message?.role === "custom" ? message.customType : undefined;
-    if (type === ASSISTANT_STATUS_NOTE || type === ASSISTANT_DOCK_NOTE) {
+    if (type === ASSISTANT_STATUS_NOTE || type === ASSISTANT_DOCK_NOTE
+      || (entry.type === "custom" && [WORKS_STATE_TYPE, REMINDERS_STATE_TYPE, PENDING_RECORDINGS].includes(entry.customType))) {
       throw new Error("The assistant's private conversation cannot be copied to a child Work. Put what it needs into its task.");
     }
   }

@@ -6,7 +6,7 @@ import {
 import { currentConnectionCall, requireConnectionContext } from '../lib/hostResult'
 import { subhostMachineName } from '../lib/machines'
 import { replyLost } from '../lib/operationBinding'
-import { isResidentAssistant, stopCanStart, stopConfirmationText, stoppedResultIsCorrelated } from '../lib/uiBoundaries'
+import { canForgetWork, isAssistantWork, isDefaultAssistant, stopCanStart, stopConfirmationText, stoppedResultIsCorrelated } from '../lib/uiBoundaries'
 import { userErrorMessage as errorMessage } from '../lib/userError'
 import type { MachineDto, Work } from '../lib/types'
 import { useAppStore } from './app'
@@ -30,8 +30,8 @@ export const useWorkActionsStore = defineStore('work-actions', () => {
     && operation.state === 'pending' && operation.connectionId === app.activeConnectionId && operation.instanceId === selected.value?.id
     && operation.hostEpoch === app.payload?.host.hostEpoch && operation.runtimeGeneration === selected.value?.runtimeGeneration))
   const reopenIdentity = computed(() => JSON.stringify([feedbackIdentity.value, 'reopen', selected.value?.runtimeGeneration]))
-  const workMutating = computed(() => pendingWorkActions.value.has(feedbackIdentity.value)
-    || (selected.value?.lifecycle !== 'active' && (pendingWorkActions.value.has(reopenIdentity.value) || reopening.value)))
+  const continuing = computed(() => selected.value?.lifecycle !== 'active' && (pendingWorkActions.value.has(reopenIdentity.value) || reopening.value))
+  const workMutating = computed(() => pendingWorkActions.value.has(feedbackIdentity.value) || continuing.value)
   const pendingAborts = ref(new Set<string>())
   const aborting = computed(() => pendingAborts.value.has(feedbackIdentity.value))
   const feedbackIdentity = computed(() => JSON.stringify([app.activeConnectionId, app.connectionContext?.selectionGeneration,
@@ -167,15 +167,16 @@ export const useWorkActionsStore = defineStore('work-actions', () => {
     const capturedHost = app.connectionContext
     if (!isTauri || !capturedHost || !stopCanStart(work, workMutating.value) || !work) return false
     const feedbackScope = captureFeedback(false)
-    if (!await page.askConfirm(isResidentAssistant(work) ? `重启${work.displayName || '助手'}？` : '停止当前工作？', stopConfirmationText(work))) return false
+    const restart = isDefaultAssistant(work)
+    if (!await page.askConfirm(restart ? `重启${work.displayName || '助手'}？` : '停止当前工作？', stopConfirmationText(work))) return false
     if (!feedbackMatches(feedbackScope) || !app.contextMatches(capturedHost) || selected.value?.id !== work.id || !stopCanStart(selected.value, false)) return false
     pendingWorkActions.value.add(feedbackScope.identity)
-    reportAction(isResidentAssistant(work) ? captureFeedback() : feedbackScope, isResidentAssistant(work) ? `正在重启${work.displayName || '助手'}，对话和记忆保留。` : null, 'notice')
+    reportAction(restart ? captureFeedback() : feedbackScope, restart ? `正在重启${work.displayName || '助手'}，对话和记忆保留。` : null, 'notice')
     try {
       const result = await stopWork(work.id, app.captureOperationTarget(capturedHost, work.id))
       if (!app.contextMatches(capturedHost)) return false
       if (!stoppedResultIsCorrelated(result, work.id)) throw new Error('停止结果和这个 Work 对不上，请看一下它现在的状态。')
-      if (isResidentAssistant(work)) {
+      if (restart) {
         // Stop retires her old process, not her Work. Main restarts her with the same conversation.
         observation.acceptWork(result.instance, capturedHost)
         void observation.refreshCurrent()
@@ -220,9 +221,7 @@ export const useWorkActionsStore = defineStore('work-actions', () => {
         try {
           const continued = await reopenWork(work.id, target, continuation)
           if (!app.contextMatches(capturedHost)) return
-          // This Work was not followed while it was lost; the Host's answer opens it now.
           observation.acceptWork(continued, capturedHost)
-          if (feedbackMatches(feedbackScope)) void observation.load(work.id, true)
           return
         } catch (cause) {
           if (!feedbackMatches(feedbackScope)) return
@@ -256,17 +255,18 @@ export const useWorkActionsStore = defineStore('work-actions', () => {
     const context = requireConnectionContext(app)
     if (!await app.refreshWorksQuietly() || !app.contextMatches(context)) return false
     const current = app.works.find((work) => work.id === workId)
-    if (!current || current.lifecycle !== 'active') return false
-    if (selected.value?.id === workId) void observation.load(workId, true)
-    return true
+    return current?.lifecycle === 'active'
   }
 
   async function forgetSelectedWork() {
     const work = selected.value
-    if (!isTauri || !work || isResidentAssistant(work) || !['stopped', 'host_lost', 'runtime_error'].includes(work.lifecycle) || workMutating.value) return
+    if (!isTauri || !work || !canForgetWork(work) || workMutating.value) return
     const capturedHost = requireConnectionContext(app)
     const feedbackScope = captureFeedback(false)
-    if (!await page.askConfirm('从列表移除这条历史记录？')) return
+    const confirmed = isAssistantWork(work)
+      ? await page.askConfirm(`从列表移除“${work.displayName}”？`, '她的子 Work 也会移除。原对话仍可搜索，已有记忆保留。再用同一标签注册会新建 Work，需要重新勾选记忆来源。')
+      : await page.askConfirm('从列表移除这条历史记录？')
+    if (!confirmed) return
     if (!feedbackMatches(feedbackScope)) return
     pendingWorkActions.value.add(feedbackScope.identity)
     reportAction(feedbackScope, null)
@@ -366,25 +366,28 @@ export const useWorkActionsStore = defineStore('work-actions', () => {
 
   function workGroup(work: Work) {
     // A lifecycle only a newer Host knows is not history: it stays visible, without a 移除 that cannot act (#356).
-    if (isResidentAssistant(work) || work.lifecycle === 'active' || work.lifecycle === 'stopping' || work.lifecycle === 'unrecognized') return 'current'
+    if (work.lifecycle === 'active' || work.lifecycle === 'stopping' || work.lifecycle === 'unrecognized') return 'current'
     if (work.reopenable) return 'continue'
     return 'history'
   }
 
   const groupedWorks = computed(() => {
-    const groups: Record<'assistant' | 'current' | 'continue' | 'history', Work[]> = { assistant: [], current: [], continue: [], history: [] }
-    // A child Work the assistant handed work to may have child Works of its own (card #674); each sits under its parent.
-    const withChildren = (parent: Work): Work[] => [parent, ...app.works.filter(work => work.parentId === parent.id).flatMap(withChildren)]
-    const parents = app.works.filter(work => !work.parentId)
-    for (const parent of parents) {
-      const group = groups[isResidentAssistant(parent) ? 'assistant' : workGroup(parent)]
-      const tree = withChildren(parent)
-      group.push(...(isResidentAssistant(parent) ? tree.slice(1) : tree))
+    const groups: Record<'current' | 'continue' | 'history', Work[]> = { current: [], continue: [], history: [] }
+    // Each assistant has a separate child tree; a child may have children of its own.
+    const children = (parent: Work): Work[] => app.works.filter(work => work.parentId === parent.id).flatMap(withChildren)
+    function withChildren(parent: Work): Work[] { return [parent, ...children(parent)] }
+    for (const work of app.works) {
+      if (!work.parentId && !isAssistantWork(work)) groups[workGroup(work)].push(...withChildren(work))
     }
     // A failed cleanup must stay visible even after its parent retired.
     const listedIds = new Set(app.works.map(work => work.id))
     for (const child of app.works.filter(work => work.parentId && !listedIds.has(work.parentId))) groups.current.push(...withChildren(child))
-    return groups
+    return [
+      ...app.assistantWorks.map(parent => ({ id: `assistant:${parent.id}`, title: `${parent.displayName || '助手'}的子工作`, works: children(parent) })),
+      { id: 'current', title: '当前工作', works: groups.current },
+      { id: 'continue', title: '可以继续', works: groups.continue },
+      { id: 'history', title: '历史工作', works: groups.history },
+    ].filter(group => group.works.length)
   })
 
   /** A child Work whose parent is itself a listed child Work sits one step further in. */
@@ -466,33 +469,27 @@ export const useWorkActionsStore = defineStore('work-actions', () => {
     page.openAssistant()
   }
 
-  const handoffRetryError = ref('')
-  const handoffRetryPending = ref(false)
-  watch(() => app.connectionContext?.selectionGeneration, () => { handoffRetryError.value = ''; handoffRetryPending.value = false })
-
-  async function retryAssistantHandoff(): Promise<boolean> {
-    if (handoffRetryPending.value) return false
-    handoffRetryError.value = ''
-    const assistant = app.works.find(isResidentAssistant)
-    if (!assistant) {
-      handoffRetryError.value = '助手暂未出现在工作列表中，请稍后重试。'
-      return false
-    }
+  // The settings page targets the default assistant; a status panel targets its own Work.
+  const handoffRetries = ref(new Map<string, { pending: boolean; error?: string }>())
+  watch([() => app.activeConnectionId, () => app.connectionContext?.selectionGeneration], () => handoffRetries.value.clear())
+  async function retryAssistantHandoff(assistant: Work) {
+    const id = assistant.id
+    if (handoffRetries.value.get(id)?.pending) return false
     if (assistant.lifecycle !== 'active') {
-      handoffRetryError.value = '助手目前没有运行。请打开她的对话查看状态，恢复后再重试。'
+      handoffRetries.value.set(id, { pending: false, error: '助手目前没有运行。请打开她的对话查看状态，恢复后再重试。' })
       return false
     }
     const context = requireConnectionContext(app)
-    handoffRetryPending.value = true
+    handoffRetries.value.set(id, { pending: true })
     try {
-      const target = app.captureOperationTarget(context, assistant.id)
-      await runCatalogCommand(assistant.id, 'retry-handoff', '', crypto.randomUUID(), target)
-      return app.contextMatches(context)
+      const target = app.captureOperationTarget(context, id)
+      await runCatalogCommand(id, 'retry-handoff', '', crypto.randomUUID(), target)
+      if (!app.contextMatches(context)) return false
+      handoffRetries.value.delete(id)
+      return true
     } catch (cause) {
-      if (app.contextMatches(context)) handoffRetryError.value = errorMessage(cause)
+      if (app.contextMatches(context)) handoffRetries.value.set(id, { pending: false, error: errorMessage(cause) })
       return false
-    } finally {
-      if (app.contextMatches(context)) handoffRetryPending.value = false
     }
   }
 
@@ -509,9 +506,9 @@ export const useWorkActionsStore = defineStore('work-actions', () => {
   }
 
   return {
-    aborting, workMutating, actionError, actionNotice, selectedCompactionPending, currentCompactionError,
+    aborting, workMutating, continuing, actionError, actionNotice, selectedCompactionPending, currentCompactionError,
     abortCurrentRun, stopSelectedWork, reopenSelectedWork, checkContinuedWork, forgetSelectedWork, setCompactionError, startCompaction,
     shellStarting, shellAborting, shellError, runShell, abortShell,
-    hostMachines, machineListError, refreshHostMachinesQuietly, newWorkMachinesLoading, newWorkCompact, groupedWorks, isGrandchild, workMachineTag, selectWork, reopenFromList, forgetFromList, refreshWorkDrawer, openDirectory, openMachineSettings, openAssistant, retryAssistantHandoff, handoffRetryError, handoffRetryPending, acceptCreatedWork,
+    hostMachines, machineListError, refreshHostMachinesQuietly, newWorkMachinesLoading, newWorkCompact, groupedWorks, isGrandchild, workMachineTag, selectWork, reopenFromList, forgetFromList, refreshWorkDrawer, openDirectory, openMachineSettings, openAssistant, retryAssistantHandoff, handoffRetries, acceptCreatedWork,
   }
 })

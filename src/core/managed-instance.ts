@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from "node:crypto";
 
-import { ASSISTANT_EXECUTOR_KIND } from "./assistant.js";
+import { ASSISTANT_EXECUTOR_KIND, assistantWorkName, DEFAULT_ASSISTANT_KEY } from "./assistant.js";
 import { truncateWithEllipsis as truncate } from "./bounded-text.js";
 import { InstanceEventJournal } from "./instance-event-journal.js";
 import { InstanceCommandScheduler, type InstanceCommandDecision, type InstanceCommandLease, type InstanceProjectionReadReservation } from "./instance-command-scheduler.js";
@@ -9,6 +9,7 @@ import { cloneWorkerConfig } from "./worker-config.js";
 import type { ModelSpeedSelection, ModelSpeedTier } from "./model-speed.js";
 import { isPortableAbsoluteLocalPath } from "./local-path.js";
 import {
+  catalogAssistantKey,
   CatalogEffectUnknownError,
   CatalogWriteError,
   MutationFaultedError,
@@ -237,7 +238,7 @@ export interface ManagedInstanceOptions {
   workerConfig?: JsonObject;
   modelSpeed?: ModelSpeedSelection;
   /** Opened as the personal assistant (card #295); fixed at creation. */
-  assistant?: true;
+  assistant?: CatalogInstanceRecord["assistant"];
 }
 
 interface AssistantOutcome {
@@ -411,6 +412,8 @@ export class ManagedInstance {
   get modelSpeed(): ModelSpeedSelection | undefined { return this.modelSpeedValue && { ...this.modelSpeedValue }; }
   readonly parentId: string | undefined;
   readonly assistant: boolean;
+  /** A legacy marker on a coding runtime does not register an assistant. */
+  readonly assistantKey: string | undefined;
   // Retained only for this Work and its canonical cwd, never written to Pi's directory trust store.
   private projectTrustedValue: boolean | undefined;
   private readonly deliverables = new InstanceDeliverables();
@@ -483,7 +486,8 @@ export class ManagedInstance {
     this.dockToolsEnabledValue = options.dockToolsEnabled ?? true;
     this.parentId = options.parentId;
     this.modelSpeedValue = options.modelSpeed && { ...options.modelSpeed };
-    this.assistant = options.assistant === true;
+    this.assistant = !!options.assistant;
+    this.assistantKey = options.executor?.kind === ASSISTANT_EXECUTOR_KIND ? catalogAssistantKey(options) : undefined;
     this.projectTrustedValue = options.projectTrusted;
     this.workerConfigValue = options.workerConfig === undefined
       ? undefined
@@ -611,7 +615,8 @@ export class ManagedInstance {
       id: snapshot.id,
       creationOperationId: snapshot.creationOperationId,
       ...(this.parentId === undefined ? {} : { parentId: this.parentId, ...structuredClone(this.childState) }),
-      ...(this.assistant ? { assistant: true as const } : {}),
+      ...(this.assistantKey === DEFAULT_ASSISTANT_KEY ? { assistant: true as const }
+        : this.assistantKey && snapshot.key ? { assistant: "registered" as const } : {}),
       ...(snapshot.key === undefined ? {} : { key: snapshot.key }),
       ...(snapshot.name === undefined ? {} : { name: snapshot.name }),
       cwd: snapshot.cwd,
@@ -883,8 +888,10 @@ export class ManagedInstance {
     await this.disposeRuntimeOnce();
   }
 
-  setAssistantDisplayName(name: string): void {
-    if (!this.assistant || this.executorIdentity.kind !== ASSISTANT_EXECUTOR_KIND || this.assistantDisplayName === name) return;
+  setAssistantDisplayName(identity: string): void {
+    if (this.assistantKey === undefined) return;
+    const name = assistantWorkName(identity, this.assistantKey);
+    if (this.assistantDisplayName === name) return;
     this.assistantDisplayName = name;
     if (this.committedSnapshotValue) this.committedSnapshotValue = { ...this.committedSnapshotValue, displayName: name };
     this.appendEvent("session.info_changed", { name: this.name, displayName: name });
@@ -904,7 +911,7 @@ export class ManagedInstance {
       id: this.id,
       creationOperationId: this.creationOperationId,
       ...(this.parentId === undefined ? {} : { parentId: this.parentId }),
-      ...(this.assistant ? { assistant: true as const } : {}),
+      ...(this.assistant ? { assistant: true as const, assistantKey: this.assistantKey } : {}),
       key: this.key,
       name: this.name,
       displayName: this.projectedDisplayName(),
@@ -2088,7 +2095,7 @@ export class ManagedInstance {
           ...(item.attachments === undefined ? {} : { attachments: item.attachments.map((attachment) => attachment.fileId) }),
           delivery: item.delivery,
         }, {
-          context: { type: "force_queue", ...(item.attachments === undefined ? {} : { attachments: cloneInputAttachments(item.attachments) }) },
+          context: { type: "force_queue", acceptedAtMs: Date.parse(item.acceptedAt), ...(item.attachments === undefined ? {} : { attachments: cloneInputAttachments(item.attachments) }) },
           // The Agent may let an input hook take queued input over instead of queueing it.
           preflightResult: (result) => {
             handled = result.success && result.inputKind === "prompt" && result.custody === "runtime" && result.handled === true;
@@ -2164,7 +2171,7 @@ export class ManagedInstance {
         ...(item.attachments === undefined ? {} : { attachments: item.attachments.map((attachment) => attachment.fileId) }),
         delivery: item.delivery,
       }, {
-        context: { type: "host_queue", ...(item.attachments === undefined ? {} : { attachments: cloneInputAttachments(item.attachments) }) },
+        context: { type: "host_queue", acceptedAtMs: Date.parse(item.acceptedAt), ...(item.attachments === undefined ? {} : { attachments: cloneInputAttachments(item.attachments) }) },
         preflightResult: onPreflight,
       });
     } catch (error) {
@@ -2575,7 +2582,7 @@ export class ManagedInstance {
         // A committed explicit stop retires this instance from its business
         // entry immediately. Cleanup continues by instance ID and must not
         // block a fresh keyed instance in a corrected or moved workspace.
-        this.keyValue = undefined;
+        if (this.assistantKey !== DEFAULT_ASSISTANT_KEY) this.keyValue = undefined;
         // A crashed child is collected by Stop; its recovery facts are valid only
         // while it is unavailable, never on a stopping record.
         this.recoverySessionFile = undefined;

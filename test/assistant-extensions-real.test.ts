@@ -306,6 +306,7 @@ test("one enabled Pi tool runs in both modes; the assistant follows its model sw
     await waitFor(async () => (await client.status(work.id)).execution === "idle","tool run did not settle");
   }
   const hasTool = async () => (await client.tools(assistant.id)).tools.some(t => t.name === "same_tool" && t.active);
+  await client.newSession(assistant.id);
   await client.setModel(assistant.id,"other","fixture");
   assert.equal(await hasTool(),false);
   await client.setModel(assistant.id,"coordinator","fixture");

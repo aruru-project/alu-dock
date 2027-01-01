@@ -3,7 +3,7 @@ import { computed } from 'vue'
 import { storeToRefs } from 'pinia'
 import { FileDown, Infinity as InfinityIcon, Settings, Sparkles, Wrench } from '@lucide/vue'
 import { dockToolsState } from '../lib/dockTools'
-import { formatCacheHitRate, formatContextUsage, formatTokenCount, isResidentAssistant, persistentTime, thinkingLabel } from '../lib/uiBoundaries'
+import { formatCacheHitRate, formatContextUsage, formatTokenCount, isAssistantWork, persistentTime, thinkingLabel } from '../lib/uiBoundaries'
 import dockIconUrl from '../../../../assets/icon.svg'
 import ConnectionStatus from './ConnectionStatus.vue'
 import { useAppStore } from '../stores/app'
@@ -18,7 +18,7 @@ import { useSurfacesStore } from '../stores/surfaces'
 const app = useAppStore()
 const panel = useControlPanelStore()
 const selected = computed(() => app.selectedWork)
-const resident = computed(() => isResidentAssistant(selected.value))
+const resident = computed(() => isAssistantWork(selected.value))
 const observation = useObservationStore()
 const { status: observationStatus, label: connectionLabel, refreshing } = storeToRefs(observation)
 const { refreshCurrent } = observation

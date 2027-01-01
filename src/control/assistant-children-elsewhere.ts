@@ -75,12 +75,15 @@ export class AssistantChildrenElsewhere implements MainRemoteChildren, RemoteChi
 
   reconciled(machineId: string, routes: readonly MachineRouteRecord[], connected: boolean): void {
     const parents = new Set<string>();
+    // A full inventory includes both members of a SubHost-local family. An
+    // absent Main parent may be an assistant retired while this machine was away.
+    const onMachine = new Set(routes.map(route => route.mainInstanceId));
     const remaining = new Set(routes.filter(route => route.assistantParentCreation).map(route => route.mainInstanceId));
     for (const [id, receipt] of this.answered) if (receipt.machineId === machineId && !remaining.has(id)) this.answered.delete(id);
     for (const route of routes) {
       const { parentId, lifecycle, creationOperationId } = route.snapshot;
       if (parentId === undefined || (lifecycle !== "active" && lifecycle !== "runtime_error" && lifecycle !== "host_lost")) continue;
-      if (!route.assistantParentCreation && !this.port.local(parentId)) continue; // Both on the SubHost.
+      if (!route.assistantParentCreation && onMachine.has(parentId)) continue;
       // Its inventory can arrive before Main has reopened her Worker or before the create response.
       if (this.owns(machineId, route, parentId, true)) parents.add(parentId);
       else if (!this.pendingParent(machineId, creationOperationId, parentId)) this.stopOnce(route.mainInstanceId);

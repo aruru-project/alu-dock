@@ -19,8 +19,8 @@ Worker → 私有 Dock tools → 来源 Host / Main 核对关系和目标
 
 - 一个存活的 Instance 同一时刻最多有一个有效 Worker generation；一个 Worker generation 只属于一个 Instance。
 - Worker 是 Instance 当前的执行载体，不是 Instance identity。Worker 意外丢失不代表用户结束 Work；可恢复的 Instance 可以安装新的 Worker generation。
-- 普通 Work 显式 Stop 后退役。顶层 Work 在 Host 中断或 Worker 故障后可沿保存的会话继续；子 Work 要区分[整个 Host 中断和单个 Worker 故障](#子-work-的中断与恢复)。Main 唯一[常驻助手](control.md#个人助手assistantv1)的 Stop 是重启，保留同一身份和对话。
-- 编码和常驻助手是同一引擎的两种模式。引擎和当前会话属于各自的 Worker；Pi session 不构成 Instance identity。切换 Pi session 不创建新的 Instance，从保存的 Pi session 创建 Work 也不恢复一个已经 Stop 的 Instance。
+- 普通 Work 和带标签的助手显式 Stop 后退役，释放 key 和注册目录，保留会话文件。顶层 Work 在 Host 中断或 Worker 故障后可沿保存的会话继续；子 Work 要区分[整个 Host 中断和单个 Worker 故障](#子-work-的中断与恢复)。只有 Main 的[默认助手](control.md#个人助手assistantv1)把 Stop 当作重启，保留同一身份和对话。
+- 编码和助手是同一引擎的两种模式。引擎和当前会话属于各自的 Worker；Pi session 不构成 Instance identity。切换 Pi session 不创建新的 Instance，从保存的 Pi session 创建 Work 也不恢复一个已经 Stop 的 Instance。
 - 客户端只能使用 Main-authoritative `instanceId`。name、cwd、key、Agent session ID、native instance ID、Machine location 和文件路径都不能代替它。
 
 | 要判断的事 | 事实源 |
@@ -47,7 +47,7 @@ Worker → 私有 Dock tools → 来源 Host / Main 核对关系和目标
 `src/control/instance-manager.ts` 是客户端请求的唯一位置决策入口。`DockHost` 不自行判断本机还是 SubHost，机器连接也不另按请求名实现一套转发判断。
 
 - 对已有 Work，`locate` 按 `instanceId` 查已发布的远端绑定，未命中就走本机 Registry。只有 Main 注入 `RemoteInstanceDirectory`，由 `MainMachineController` 维护持久路由、退役记录和机器连接。SubHost 只登记本机原生 Work。
-- 创建、列表和 key 查找走目录入口。`instance.ensure` 先找全局 key 归属，未命中时才按 `hostId` 决定创建位置。绑定退役后 key 可复用，旧消息不会因此指向新 Work。目录发布和冲突处理见 [Main 与 SubHost](control.md#main-与-subhost)。
+- 创建、列表和 key 查找走目录入口。`instance.ensure` 先找全局 key 归属，未命中时普通 Work 才按 `hostId` 决定创建位置。带 `assistant: true` 只在 Main 注册，命中时还要核对角色和实际目录，见[助手接入](../client-integration.md#按标签接入助手)。绑定退役后 key 可复用，旧消息不会因此指向新 Work。目录发布和冲突处理见 [Main 与 SubHost](control.md#main-与-subhost)。
 - `deliverWork` 为平级消息与首派选择收件 Host；父子后续消息由子 Work 所在 Host 处理。私有投递不是新增的客户端方法。
 
 ## 协作寻址
@@ -71,9 +71,9 @@ Worker → 私有 Dock tools → 来源 Host / Main 核对关系和目标
 
 `AssistantChildrenElsewhere.starting` 暂记目标机器、子 Work 创建操作、助手 ID 和助手的创建操作。Main 只对这次请求放行跨机 `parentId`；`assignRouteFromResponse` 核对连接、请求、Host epoch、父 ID 和子 Work 创建操作后，才把**助手的创建操作**写入路由的 `assistantParentCreation`。SubHost 以 `childGrant.mainParent` 标明父级在 Main。清单、名字、消息和 `assistant` 标记都不能补发授权。
 
-`reportedRoute` 仅为同一绑定、同一子 Work 创建操作和同一父级保留授权。控制或接收报告时，`owns` 还要核对机器和 Main 当前的常驻助手。助手 Reload 改变运行代次，不改变这份关系；Host 崩溃后助手尚在恢复时可保留路由，向她送信仍须等她可接收。
+`reportedRoute` 仅为同一绑定、同一子 Work 创建操作和同一父级保留授权。控制或接收报告时，`owns` 还要核对机器和 Main 上创建它的那一个助手 Work。助手 Reload 改变运行代次，不改变这份关系；Host 崩溃后助手尚在恢复时可保留路由，向她送信仍须等她可接收。
 
-助手 Stop、单独的 Worker 故障或 Main 正常关闭时，先取消在途授权、持久撤销已有授权（含离线机器），再发 Stop。机器重新上报时，`reconciled` 收走已撤销或缺少授权的跨机子 Work。整个 Host 意外退出走[中断恢复](#子-work-的中断与恢复)。
+助手 Stop、单独的 Worker 故障或 Main 正常关闭时，先取消在途授权、持久撤销已有授权（含离线机器），再发 Stop。移除尚未恢复的助手也按原父 ID 收回远端子 Work，不占着本机目录等待远端回执。机器重新上报完整清单时，`reconciled` 收走已撤销或缺少授权的跨机子 Work，保留清单里同机的父子树。整个 Host 意外退出走[中断恢复](#子-work-的中断与恢复)。
 
 ## Protocol request 内部分类
 
@@ -182,7 +182,7 @@ Worker 内的命令、收件和唤醒见 [runtime](runtime.md)。
 
 ## Stop
 
-下述 Stop 路径针对普通 Work；常驻助手在监管下接续同一身份。普通 Work 的 Stop 是正常、完整地结束 identity，不等于 Abort，也不等于 supervisor hard kill。拥有物理控制能力的 Local/online endpoint 同时负责结束 Worker；离线 RemoteInstance 使用前述不可达条件下的 identity retirement 语义。
+下述 Stop 路径适用于普通 Work 和带标签的助手；默认助手在 Main 监管下接续同一身份。这里的 Stop 是正常、完整地结束 identity，不等于 Abort，也不等于 supervisor hard kill。拥有物理控制能力的 Local/online endpoint 同时负责结束 Worker；离线 RemoteInstance 使用前述不可达条件下的 identity retirement 语义。
 
 Local/online 正常路径：
 
@@ -213,7 +213,7 @@ scheduler terminal admission
 | 本机 Host 崩溃或被强制终止 | `catalog-reconcile.ts` 沿原父链保留当时仍在的分支，包括上次中断未重开的子 Work。SubHost 以 `childGrant.mainParent` 的记录作为本机分支根。已结束的父级不留下孤儿。 |
 | SubHost 重连，`mainHostEpoch` 改变 | 新 Main 首批清单暂按中断展示助手分支。仍在运行的 SubHost 在 `mainRestarted` 里先封住整个分支，处理在途启动和重开，以 `host_crash` 收尾并再报清单；本机其他 Work 不受影响。同一 Main 普通重连不做这一步。 |
 
-`catalogReopenSessionFile` 只让 `host_lost + host_crash`、有原授权和已保存会话的子 Work 继续。`ownerReleaseUnconfirmed` 会阻止重开。没有保存点时保留原因，不凭一个预定路径提供 Continue。未退役的子 Work 保留会话文件占用；原地继续不能换文件。复制对话另建 Work 是新身份和新授权。
+`catalogReopenSessionFile` 只让 `host_lost + host_crash`、有原授权和已保存会话的子 Work 继续。`ownerReleaseUnconfirmed` 会阻止重开。没有保存点时保留原因，不凭一个预定路径提供 Continue。未退役的子 Work 保留会话文件占用；原地继续不能换文件。助手仍在列表里时也保留当前恢复文件，避免把普通 Work 的新发言写进助手的会话。New 换下的旧文件、助手退役后留下的文件可由主人用普通 Work 恢复。复制对话另建 Work 是新身份和新授权。
 
 启动不重跑子任务。父级发新消息时，`childForMessage` 复用或发起 `reopen`，再投递这条新消息；也可显式 `instance.reopen`。本机父级须仍在运行，跨机父级由 Main 核对原授权。`openRecord` 核对原身份、会话文件和新代次，按原 `childGrant` 恢复角色与工具上限。列出、停止中断的子 Work 不启动 Worker。
 

@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed } from 'vue'
 import { storeToRefs } from 'pinia'
-import { assistantTime, MEMORY_DELETED_EFFECT, memoryAuthorLabel, memoryChangeLabel, memoryLength, memoryResidentLabel, memoryStateLabel, memoryTopics } from '../lib/assistant'
+import { assistantSourceTag, assistantTime, MEMORY_DELETED_EFFECT, memoryAuthorLabel, memoryChangeLabel, memoryLength, memoryResidentLabel, memoryStateLabel, memoryTopics } from '../lib/assistant'
 import type { AssistantMemoryTopic } from '../lib/types'
 import { useAssistantMemoryStore } from '../stores/assistant-memory'
 import AssistantConversation from './AssistantConversation.vue'
@@ -103,7 +103,7 @@ function input(event: Event) {
         <p v-if="!shown.sourceCount" class="memory-hint">没有记下出处（比如是你自己写的）。</p>
         <ul v-else class="memory-sources">
           <li v-for="item in shown.sources" :key="`${item.sessionId}:${item.entryId}`">
-            <button type="button" class="memory-source" @click="memory.openSource(item)"><time>{{ assistantTime(item.at) }}</time><span>看原话</span></button>
+            <button type="button" class="memory-source" @click="memory.openSource(item)"><span v-if="assistantSourceTag(item.assistantKey)">{{ assistantSourceTag(item.assistantKey) }}</span><time>{{ assistantTime(item.at) }}</time><span>看原话</span></button>
           </li>
         </ul>
         <p v-if="shown.sourceCount > shown.sources.length" class="memory-hint">一共 {{ shown.sourceCount }} 处，这里列出最早的 {{ shown.sources.length }} 处。</p>
@@ -149,7 +149,7 @@ function input(event: Event) {
 .memory-section { display: grid; gap: 8px; padding-top: 12px; border-top: 1px solid var(--alu-border); }
 .memory-section h4 { margin: 0; color: var(--alu-text-dim); font-size: var(--alu-meta-size); font-weight: 650; }
 .memory-sources { display: flex; flex-wrap: wrap; gap: 6px; margin: 0; padding: 0; list-style: none; }
-.memory-source { display: inline-flex; min-height: 32px; align-items: center; gap: 8px; padding: 0 11px; cursor: pointer; border: 1px solid var(--alu-border-light); border-radius: 8px; color: var(--alu-text-dim); font-size: var(--alu-meta-size); }
+.memory-source { display: inline-flex; flex-wrap: wrap; overflow-wrap: anywhere; min-height: 32px; align-items: center; gap: 8px; padding: 0 11px; cursor: pointer; border: 1px solid var(--alu-border-light); border-radius: 8px; color: var(--alu-text-dim); font-size: var(--alu-meta-size); }
 .memory-source span { color: var(--alu-accent); }
 .memory-source:hover { background: var(--alu-hover); color: var(--alu-text); }
 .memory-history { display: grid; gap: 8px; margin: 0; padding: 0; list-style: none; }

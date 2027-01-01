@@ -23,7 +23,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         "assistant-protocol-gate".into(),
     )?);
 
-    // #670: Main keeps one resident assistant; no directory or creation page can open another.
+    // The workspace does not turn ordinary Work creation into assistant registration.
+    assert!(client.host_info().await?.supports_assistant_workspaces);
     let info = client.assistant_info().await?;
     let main = client
         .list_machines()
@@ -481,6 +482,26 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             .await?
             .extraction_model
             .is_none()
+    );
+    // Only the default assistant is registered here. The owner can opt her out
+    // without replacing any other setting or turning empty into "use defaults".
+    let settings = client.assistant_settings().await?;
+    assert_eq!(settings.memory_sources, Some(vec!["default".to_owned()]));
+    client
+        .set_assistant_settings(
+            &aludock_client_core::AssistantSettingsEdit {
+                memory_source: Some(aludock_client_core::AssistantMemorySourceEdit {
+                    id: "default".into(),
+                    enabled: false,
+                }),
+                ..Default::default()
+            },
+            None,
+        )
+        .await?;
+    assert_eq!(
+        client.assistant_settings().await?.memory_sources,
+        Some(vec![])
     );
     println!(
         "assistant gate: workspace={} hits={} context={} day={} history={} waiting={} lines={}",

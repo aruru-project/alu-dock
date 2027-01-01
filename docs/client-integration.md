@@ -215,6 +215,37 @@ Read result 包含 `instance`、`page`、`recentHistory`、`historyRevision`、`
 
 Follow result 只包含 `page`。Read 和 follow 之间发生的事件会出现在 follow 的初始 event page 中；处理完这页以后，再消费后续 live event。同一 Host/Work/runtimeGeneration 内的 sequence 要递增，但不要求相邻：controller-only 事件从公共 Follow 过滤后保留原 journal 序号，合法跳号不是丢失会话。
 
+## 按标签接入助手
+
+Main 自己维护默认助手。第三方客户端要用独立上下文、模型、人设或工具时，在 Main 上准备一个[专用目录](local-install.md#带标签的助手)，用全局 instance key 注册。插件处理自己的业务；聊天仍走同一套 Work 请求。此入口使用已受信任的客户端连接，标签只是地址，不是登录凭证或权限隔离。
+
+### 创建或找回
+
+注册时在 hello 中要求 `instance.keys.v1` 和 `assistant.workspaces.v1`。下面是完整的业务请求示例；工作目录必须已经存在，实际使用时替换路径和请求、操作编号。
+
+```json
+{"kind":"request","version":2,"requestId":"register-1","type":"instance.ensure","params":{"operationId":"open-story-1","key":"故事","cwd":"/srv/alu/story","assistant":true}}
+```
+
+按插件这次要做的事选接口：
+
+| 目的 | Protocol V2 | DockClient |
+| --- | --- | --- |
+| 打开助手，没有就创建 | 上面的 `instance.ensure` | `client.ensureAssistant("故事", cwd)` 返回 `{created,instance}` |
+| 断线后只找回原 Work | `instance.get_by_key {"key":"故事"}` 返回 `{instance?}` | `client.getByKey("故事")` 返回实例或 `undefined` |
+
+同一标签还在使用时，带原目录再次注册会得到同一个 Work，`created: false`。**只想重连时，用 `get_by_key` 查询。** 主人停止后，再发起 `instance.ensure` 会创建新 Work。若查到的 `instance.id` 和断线前不同，说明标签已被复用，不要把旧会话的待发消息发给新 Work。
+
+- 注册只接受示例里的四个参数，不传 `hostId`、`workerConfig` 或目录默认。标签区分大小写，长度 1–128 个 UTF-16 单位，不含首尾空白、控制字符或未配对的代理项。`default` 留给 Main 的默认助手。标签已被普通 Work 使用、同一标签换目录、不同标签共用助手目录都会被拒绝，不会替换已有 Work。
+- 展示用 `instance.displayName`，聊天、换模型等操作使用 `instance.id`。识别助手看 `executor.kind === "dock-assistant"`，区分场景看 `assistantKey`。从 `instance.list` 里找 `assistantKey: "default"` 的助手；旧 Host 上没有这个字段的助手运行实例是默认助手。不要从普通 `key`、显示名或会话文件推断身份。
+- 找到 Work 不等于它正在运行。故障时，若列表显示 `reopenable: true`，用 `instance.reopen`（`client.reopen(instance.id)`）继续原 Work。断开客户端不停止 Work。主动 Stop 或移除带标签的助手后，原绑定解除，再注册得到新 ID；默认助手的 Stop 则是原地重启。普通 Work 创建方式不变，`instance.create` 和 `dock_create` 不负责注册助手。
+
+### 从头聊天与共享记忆
+
+- 在支持 `assistant.workspaces.v1` 的 Main 上，用 `session.commands.v1` 的 `session.new {operationId,instanceId}`（`client.newSession(instance.id)`）为当前助手开空白会话。按普通会话替换处理回执和重新跟随。New 不带入旧原话或交接摘要，保留手选模型、长期记忆、未到期提醒和未完成委托。历史仍能通过 `assistant.search` 检索，搜索命中的 `session.assistantKey` 和记忆出处的 `assistantKey` 标明当时的场景。故障助手的当前恢复文件仍由它使用；New 换下或移除后，主人可用普通 Work 恢复旧文件，只获得普通上下文。
+- 助手设置仍用 `assistant.v1`。支持 `assistant.workspaces.v1` 时，`assistant.settings.get` 的 `memorySources` 列出主人勾选的来源。默认助手用固定值 `"default"`，其他助手用 **Work ID**，不是标签。主人在设置里切换一项时，发送 `assistant.settings.set {operationId,memorySource:{id,enabled}}`。处理保存中的状态和迟到回执也用该 ID，不能把旧选择转给同名新 Work。注册本身不代替主人勾选。
+- 文档读写、预览和滚动整理设置面向默认助手。带标签助手使用自己目录里的文件。哪些原话可以提炼、哪些记忆保留，见[记忆和备份](local-install.md#记忆和备份)。
+
 ## 断线与重建
 
 如果客户端仍保有完整的本地 conversation，就用最后接受的 cursor 和 `replay: "event_log"` 再做一次 `instance.read`，然后从新的 `page.latest` 继续 follow。这条连续重连路径只补事件，不能重新应用 history。

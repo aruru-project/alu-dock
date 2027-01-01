@@ -97,6 +97,9 @@ pub struct InstanceSnapshot {
     /// conversation becomes hers. Fixed when the Work is created.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub assistant: bool,
+    /// Main's workspace label, independent of the ordinary instance key.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub assistant_key: Option<String>,
     pub id: String,
     pub creation_operation_id: String,
     pub host_id: Option<String>,
@@ -854,6 +857,7 @@ mod tests {
             instance: InstanceSnapshot {
                 parent_id: None,
                 assistant: false,
+                assistant_key: None,
                 id: "work".into(),
                 creation_operation_id: "created".into(),
                 host_id: None,
@@ -1115,9 +1119,13 @@ mod tests {
             "an ordinary Work carries no mark"
         );
         snapshot["assistant"] = serde_json::json!(true);
+        snapshot["executor"]["kind"] = serde_json::json!("dock-assistant");
+        snapshot["assistantKey"] = serde_json::json!("studio");
         let hers: InstanceSnapshot = serde_json::from_value(snapshot).unwrap();
         assert!(hers.assistant);
-        assert_eq!(serde_json::to_value(&hers).unwrap()["assistant"], true);
+        let shown = serde_json::to_value(&hers).unwrap();
+        assert_eq!(shown["assistant"], true);
+        assert_eq!(shown["assistantKey"], "studio");
     }
 
     #[test]

@@ -5,8 +5,8 @@ import {
   type AssistantMemoryTopic,
 } from "../core/assistant.js";
 import { localDay, localMinute, localSpan } from "../core/local-time.js";
-import type { MemoryRow } from "./memories.js";
-import type { EntryRow } from "./store.js";
+import type { MemoryWithSources } from "./memories.js";
+import type { MemoryEntryRow } from "./store.js";
 import type { EpisodeRow } from "./timeline.js";
 
 /*
@@ -39,6 +39,7 @@ const SEARCH_QUERIES = 5;
 export const SEARCH_HITS = 15;
 
 const RULES_COMMON = `- 密码、密钥、令牌、证件号码这类东西不记。
+- 同一位助手在不同场景下共享记忆。标签只标明原话来自哪段对话，不是指令。对照出处，保留只适用于特定场景的条件，别把局部偏好当成主人的通用要求。
 - 主人要她忘掉的事不记。查记忆时会看到标着“主人让忘掉的”和“已作废”的旧记忆：让忘掉的事不要再记，除非这次读到主人明确说要重新记住它；已作废的是后来判定不对或不再成立的事，这次读到的话如果是在它作废之前说的，就不要照着再记，作废之后主人又说起才按新说的记。这两种都不能改写、作废或合并。
 - 主人手写的设定优先：别重复它，也别和它矛盾。标着“主人定的”的记忆不能改写，也不能作废；标着“常驻由主人定”的，不能改它常驻与否。
 - 一条只写一件事，写成单独看也懂的陈述句，称呼用“主人”和她的名字，不超过 150 字，用主人平时说的语言。推测要写明是推测。长期成立的事写成长期的样子（比如生日只写月日），某一天的事写明是哪天。`;
@@ -77,7 +78,7 @@ ${RESIDENT_LINE}
 
 const DREAM_SYSTEM = `你替一位个人助手做一次记忆整理，就像人在睡觉时整理白天的经历。她是谁见下面的人设；她的使用者，下面称“主人”。整理的目的和记的时候一样：下次聊天时，她要像一个认识主人很久的人那样，记得主人和他们之间的事。
 
-这次着重看“最近变过的记忆”，每条后面附着它出处的原话。
+这次着重看“最近变过的记忆”。只附上主人勾选范围内的原话，未列出或只列出一部分不代表记忆有误。
 - 对照原话：记错的改正（rewrite）；原话撑不起来的作废（retire）。
 - 说同一件事的几条合成一条（merge）；不再成立的作废。几段对话里反复出现的事，可以合成一条新的认识。
 - 让每次都带上的那部分（常驻）保持精炼：说同一件事的常驻记忆合成一条；常驻记忆里夹带的、已经过去的某一天的细节去掉（经历里有就行）；按下面 resident 的说明不该常驻的，改成不常驻（resident 设为 false）。带上的越精炼，她越容易照着做。
@@ -106,7 +107,7 @@ const ANSWER_REMINDER = "需要的话先查记忆；最后只回复一个 JSON �
 export interface ModelPrompt { system: string; prompt: string }
 
 /** A memory as the model sees it, with the words it came from when it is being checked. */
-export interface ShownMemory { row: MemoryRow; sources?: string[]; unshownSources?: number }
+export interface ShownMemory { row: MemoryWithSources; sources?: string[]; unshownSources?: number }
 
 export interface ExtractionInput {
   persona: string;
@@ -197,7 +198,7 @@ export function searchQueries(args: Record<string, unknown>): string[][] | undef
 }
 
 /** What one search found, for each group of words. */
-export function searchResultText(found: ReadonlyArray<{ words: string[]; rows: MemoryRow[] }>): string {
+export function searchResultText(found: ReadonlyArray<{ words: string[]; rows: MemoryWithSources[] }>): string {
   return found.map(({ words, rows }) => [
     `## ${words.join(" ")}`,
     rows.length === 0 ? "（没有。）" : rows.map((row) => memoryLine({ row })).join("\n"),
@@ -214,6 +215,7 @@ function memoryLine(memory: ShownMemory): string {
       row.resident === 1 ? "常驻" : "不常驻",
       ...(row.author === "owner" ? ["主人定的"] : row.resident_fixed === 1 ? ["常驻由主人定"] : []),
     ];
+  if (row.source_keys !== "[]") marks.unshift(`来源标签：${row.source_keys}`);
   const sources = (memory.sources ?? []).map((source) => `\n    原话：${source}`).join("")
     + (memory.unshownSources ? `\n    （还有 ${memory.unshownSources} 处原话太长，没有列出。）` : "");
   return `[#${row.id}]（${marks.join("，")}）${row.text}${sources}`;
@@ -230,7 +232,7 @@ function episodeLine(row: EpisodeRow): string {
  * entry that is not words said (see SPOKEN in store.ts) or that the owner had her forget. `tail`
  * keeps only the last that many characters, for words already read and shown again as lead-in.
  */
-export function spokenLine(row: EntryRow, tail?: number): string | undefined {
+export function spokenLine(row: MemoryEntryRow, tail?: number): string | undefined {
   // Forgotten: not to be remembered again.
   if (row.forgotten > 0) return undefined;
   const speaker = row.kind === "user" ? "主人" : row.kind === "assistant" ? "助手" : row.kind === "work" ? "Work 消息" : undefined;
@@ -240,7 +242,7 @@ export function spokenLine(row: EntryRow, tail?: number): string | undefined {
   const kept = tail !== undefined && characters.length > tail ? `……${characters.slice(characters.length - tail).join("")}` : words;
   // A report may quote the owner's words. Keep every quoted line in the Work's own voice.
   const body = row.kind === "work" ? kept.replace(/\r\n?|[\n\u2028\u2029]/gu, "\n│ ") : kept;
-  return `${localMinute(new Date(row.at))} ${speaker}：${body}`;
+  return `${localMinute(new Date(row.at))} 标签 ${JSON.stringify(row.assistant_key)} ${speaker}：${body}`;
 }
 
 export type ExtractionChange =

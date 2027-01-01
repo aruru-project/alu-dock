@@ -54,7 +54,7 @@ let assistantNative = (command, args) => {
   throw new Error(`Unexpected assistant call: ${command}`)
 }
 // The fake Host's Work list: extra records it lists, and Works it has retired.
-let extraListed = [], holdWorkCatalog, reopenNative
+let extraListed = [], holdWorkCatalog, reopenNative, newSessionNative
 const retiredWorks = new Set()
 const hostWorks = () => structuredClone([work, otherWork, ...extraListed].filter(item => !retiredWorks.has(item.id)).map(atHost))
 const hostCatalog = () => ({ revision: hostCatalogRevision, selectionGeneration: context.selectionGeneration, activeTarget: { kind: 'host', hostId: context.connectionId },
@@ -120,6 +120,7 @@ const invoke = async (command, args = {}) => {
   if (command === 'workspace_entries') return { instanceId: args.instanceId, path: args.path, revision: '1', entries: [], total: 0, truncated: false, hostEpoch: 'epoch' }
   if (command === 'clear_workspace_file_state') return
   if (command === 'run_shell_command') return { receipt: { operationId: args.operationId, instanceId: args.instanceId, startedAt: '2026-11-13T10:00:00Z' }, instance: atHost(work) }
+  if (command === 'new_session' && newSessionNative) return newSessionNative(args)
   if (command === 'new_session') throw { code: 'busy', message: '这次没有新建 Session，请稍后重试。' }
   if (command === 'host_system_default' || command === 'set_host_system_default') return hostSystemNative(command, args)
   if (workSystemNative && ['system_catalog', 'system_content', 'set_work_system', 'get_resources'].includes(command)) return workSystemNative(command, args)
@@ -130,6 +131,7 @@ const invoke = async (command, args = {}) => {
   if (command === 'abort_run') return abortNative(args)
   if (command === 'compact_session') return compactNative(args)
   if (command === 'stop_work') return stopNative(args)
+  if (command === 'forget_work') { extraListed = extraListed.filter(work => work.id !== args.instanceId); return }
   if (command === 'dequeue_messages') return dequeueNative(args)
   if (command === 'submit_message') return submitNative(args)
   if (command === 'start_pairing') return startPairingNative(args)
@@ -1580,7 +1582,7 @@ try {
     const editor = () => find(page(), item => item.type === 'textarea')
     const type = async value => { const input = editor(); input.value = value; input.props.onInput({ target: input }); await settle() }
     const typeInto = async (input, value) => { input.value = value; (input.props.onInput ?? input['event:input'])({ target: input }); await settle() }
-    const session = { sessionId: 's1', name: '早上的闲聊', cwd: '/home/alu/.aludock/assistant', workId: 'other', machine: '工作站', startedAt: '2026-11-06T08:00:00.000Z', lastAt: '2026-11-06T08:30:00.000Z' }
+    const session = { sessionId: 's1', assistantKey: 'studio', name: '早上的闲聊', cwd: '/home/alu/.aludock/assistant', workId: 'other', machine: '工作站', startedAt: '2026-11-06T08:00:00.000Z', lastAt: '2026-11-06T08:30:00.000Z' }
     // Her timeline: one line saying what that morning was about; later parts add a second.
     const lineOf = (id, text) => ({ id, session, entryId: 'e2', fromAt: '2026-11-06T08:00:00.000Z', toAt: '2026-11-06T08:30:00.000Z', text, state: 'active', author: 'extraction', createdAt: '2026-11-06T08:40:00.000Z', updatedAt: '2026-11-06T08:40:00.000Z', revision: 1 })
     const timelineLines = [lineOf('7', '早上聊天气和今天的日程。')]
@@ -1742,7 +1744,7 @@ try {
     await find(page(), item => item.type === 'form').props.onSubmit({ preventDefault() {} }); await nextTick()
     const results = () => find(page(), item => item.props['aria-label'] === '搜索结果')
     await until(() => !!results() && text(results()).includes('今天上午有雨'), 'no search result arrived after the busy reader recovered')
-    assert.ok(text(results()).includes('今天上午有雨') && text(results()).includes('早上的闲聊') && text(results()).includes('工作站'), 'a hit shows where it happened and the text around it')
+    assert.ok(text(results()).includes('今天上午有雨') && text(results()).includes('studio') && text(results()).includes('早上的闲聊') && text(results()).includes('工作站'), 'a hit shows where it happened and the text around it')
     await click(page(), '更多结果')
     assert.equal(calls.filter(call => call.command === 'assistant_search').at(-1).args.cursor, 'c2')
     assert.ok(text(results()).includes('上周的天气'))
@@ -2030,7 +2032,7 @@ try {
     const at = '2026-11-07T10:00:00.000Z'
     const memoryOf = (id, topic, text, extra = {}) => ({ id, topic, text, resident: false, state: 'active', author: 'extraction', createdAt: at, updatedAt: at, saidAt: at, revision: 1, sources: [], sourceCount: 0, ...extra })
     const memories = [
-      memoryOf('3', 'preferences', '主人不吃香菜。', { resident: true, sources: [{ sessionId: 's1', entryId: 'e2', at }], sourceCount: 1 }),
+      memoryOf('3', 'preferences', '主人不吃香菜。', { resident: true, sources: [{ sessionId: 's1', entryId: 'e2', at, assistantKey: 'studio' }], sourceCount: 1 }),
       memoryOf('2', 'events', '主人下周三要去体检。', { author: 'assistant' }),
       memoryOf('1', 'owner', '主人养了一只猫。', { state: 'forgotten', author: 'owner', revision: 2 }),
       memoryOf('4', 'events', '主人周三体检。', { state: 'retired', author: 'dreaming', revision: 2, supersededBy: '2' }),
@@ -2148,6 +2150,7 @@ try {
 
     // Where it was said, read in the conversation; Android Back returns to the memory.
     await click(labelled('记忆列表'), '主人不吃香菜')
+    assert.ok(text(find(page(), item => item.props.class === 'memory-source')).includes('studio'))
     await click(page(), '看原话')
     assert.deepEqual([sent('assistant_context').sessionId, sent('assistant_context').entryId], ['s1', 'e2'])
     assert.ok(text(labelled('对话前后文')).includes('我不吃香菜哦') && text(page()).includes('这条记忆：主人不吃香菜。'))
@@ -3198,7 +3201,8 @@ try {
     stopApp.selectWork('work'); await settle(); contentSnapshot(); await settle()
     const modelReply = { operationId: 'model-before-stop', kind: 'set_model', connectionId: 'host', instanceId: 'work', hostEpoch: 'epoch', runtimeGeneration: 1,
       sessionId: '', editor: null, state: 'succeeded', result: atHost(work) }
-    let finishStop
+    let finishStop, releaseList
+    holdWorkCatalog = new Promise(resolve => { releaseList = resolve })
     stopNative = args => new Promise(resolve => { const result = hostStop(args); finishStop = () => resolve(result) })
     find(stopView, item => item.type === 'button' && String(item.props.title).startsWith('打开命令中心')).props.onClick(); await settle()
     find(stopView, item => item.type === 'button' && text(item).includes('Stop Work')).props.onClick(); await settle()
@@ -3206,7 +3210,7 @@ try {
     emit('aludock://operation', { ...modelReply }); await settle()
     assert.equal(stopApp.works.find(item => item.id === 'work')?.lifecycle, 'stopped', 'a reply written before Stop does not make the stopped Work active again')
     assertSameReference(find(stopView, item => item.props['aria-label'] === '消息编辑器'), undefined, 'the stopped Work offers no editor')
-    finishStop(); await settle()
+    finishStop(); releaseList(); holdWorkCatalog = undefined; await settle()
     assert.equal(stopApp.works.some(item => item.id === 'work'), false, 'the stopped Work leaves with the list the Host returns')
     emit('aludock://operation', { ...modelReply, operationId: 'model-before-stop-replayed' }); await settle()
     assert.equal(stopApp.works.some(item => item.id === 'work'), false, 'a late reply cannot put a Work the Host no longer lists back into the list')
@@ -3566,8 +3570,8 @@ try {
     console.log('PASS: speed drafts, current selection and model support update separately; read failures retry locally; slow saves stay with their Work')
   }
 
-  // #670: the owner chose one permanent assistant: open her existing conversation, keep her
-  // first with her children, and offer restart rather than the Pi-only conversation controls.
+  const visibleText = item => item.type === '#comment' ? '' : item.text + item.children.map(visibleText).join('')
+  // #670: an older Main has one permanent assistant and does not offer New for her.
   {
     mounted?.unmount(); await settle()
     storage.clear(); nativeResults.clear(); consumeFailures.clear(); nativeJobs.clear()
@@ -3601,7 +3605,6 @@ try {
     const pinia = createPinia(), assistantApp = useAppStore(pinia), assistantView = element('resident-assistant-app')
     mounted = renderer.createApp({ render: () => h(App) }).use(pinia)
     mounted.mount(assistantView); await settle()
-    const visibleText = item => item.type === '#comment' ? '' : item.text + item.children.map(visibleText).join('')
     const button = (root, label) => find(root, item => item.type === 'button' && (item.props['aria-label'] === label || visibleText(item) === label))
     const click = async (root, label) => {
       const target = button(root, label); assert.ok(!!target, `button exists: ${label}`)
@@ -3865,6 +3868,146 @@ try {
     console.log('PASS: resident identity opens her conversation; global rename keeps Session and later drafts across connections; restart, custom quick buttons and legacy Pi controls remain')
   }
 
+  // #705: registered assistants have their own chat controls, and the owner
+  // chooses which of their conversations contribute to shared memory.
+  {
+    mounted?.unmount(); await settle()
+    storage.clear(); nativeResults.clear(); consumeFailures.clear(); nativeJobs.clear()
+    const main = { ...otherWork, id: 'default-assistant', key: 'historic-instance-key', displayName: '小满', assistant: true, executor: { ...otherWork.executor, kind: 'dock-assistant', piSessionId: 'chat' }, extensionStatus: { 滚动整理: '日常对话整理失败' } }
+    const studio = { ...main, id: 'studio-work', key: 'studio', assistantKey: 'studio', displayName: '小满 · studio', cwd: '/studio', executor: { ...main.executor, piSessionId: 'project' }, extensionStatus: { 滚动整理: '录音整理失败' } }
+    extraListed = [main]
+    const originalAssistant = assistantNative, originalSubmit = submitNative, originalRun = runCatalogNative
+    bootstrapNative = cut => ({ ...cut, host: { ...cut.host, supportsAssistantWorkspaces: true } })
+    let saveStudio
+    assistantNative = (command, args) => {
+      if (command === 'assistant_settings') return { displayName: '小满', memorySources: ['default'] }
+      if (command === 'assistant_preview') return { text: '日常对话', loadedAt: '2026-11-13T10:00:00Z' }
+      if (command === 'set_assistant_settings') return args.settings.memorySource.id === 'studio-work'
+        ? new Promise(resolve => { saveStudio = () => resolve({ memorySources: ['default', 'studio-work'] }) })
+        : { memorySources: ['studio-work'] }
+      return originalAssistant(command, args)
+    }
+    const pinia = createPinia(), app = useAppStore(pinia), view = element('assistant-workspaces')
+    mounted = renderer.createApp({ render: () => h(App) }).use(pinia)
+    mounted.mount(view); await settle()
+    const click = async label => {
+      const target = find(view, item => item.type === 'button' && (item.props['aria-label'] === label || text(item).startsWith(label)))
+      assert.ok(!!target, `button exists: ${label}`)
+      target.props.onClick(); await settle()
+    }
+    const sent = name => calls.findLast(call => call.command === name)?.args
+    const sources = () => all(find(view, item => item.props['aria-labelledby'] === 'assistant-memory-sources'), item => item.type === 'input' && item.props.type === 'checkbox')
+    const checked = () => sources().map(item => [item.props['aria-label'], item.props.checked])
+    await click('助手'); await click('设置')
+    assert.ok(!!find(view, item => item.props.id === 'assistant-memory-sources'))
+    assert.deepEqual(checked(), [['小满', true]])
+    extraListed = [studio, { ...otherWork, id: 'review', displayName: '审听', parentId: 'studio-work' }, main,
+      { ...otherWork, id: 'same-key', displayName: '普通工作', key: 'studio' },
+      { ...otherWork, id: 'editor', displayName: '写作', parentId: 'default-assistant' }]
+    await app.refreshWorksQuietly(); await settle()
+    assert.deepEqual(checked(), [['小满', true], ['小满 · studio', false]])
+    sources()[1].props.onChange({ target: { checked: true } }); await settle()
+    assert.deepEqual(sent('set_assistant_settings').settings, { memorySource: { id: 'studio-work', enabled: true } })
+    sources()[0].props.onChange({ target: { checked: false } }); await settle()
+    assert.deepEqual(sent('set_assistant_settings').settings, { memorySource: { id: 'default', enabled: false } })
+    extraListed[0] = { ...studio, id: 'replacement' }
+    await app.refreshWorksQuietly(); await settle()
+    assert.deepEqual(checked(), [['小满', false], ['小满 · studio', false]], 'a new Work with the same label starts unchecked')
+    saveStudio(); await settle()
+    assert.deepEqual(checked(), [['小满', false], ['小满 · studio', false]], 'the previous Work’s late reply stays with it')
+    extraListed[0] = { ...studio, lifecycle: 'host_lost' }
+    await app.refreshWorksQuietly(); await settle()
+    assert.deepEqual(checked(), [['小满', false], ['小满 · studio', true]], 'an earlier reply and an offline assistant keep the later choice')
+    extraListed[0] = studio
+    app.applyWorkSnapshot(atHost(studio)); await settle()
+    runCatalogNative = () => ({ receipt: { queued: false }, instance: atHost(main) })
+    await click('立即重试')
+    assert.equal(sent('run_catalog_command').instanceId, 'default-assistant')
+    await click('关闭')
+    const drawer = find(view, item => item.type === 'aside' && item.props['aria-label'] === '工作列表')
+    assert.deepEqual(all(drawer, item => item.props.class === 'alu-assistant-name').map(visibleText), ['小满', '小满 · studio'])
+    const group = label => find(drawer, item => item.props['aria-label'] === label)
+    assert.ok(text(group('小满的子工作')).includes('写作') && text(group('小满 · studio的子工作')).includes('审听'))
+    const type = async value => { find(view, item => item.type === 'textarea' && item.props.placeholder === '输入消息…').props['onUpdate:modelValue'](value); await settle() }
+    const send = async () => { find(view, item => item.props.class === 'alu-input-wrap').props.onSubmit({ preventDefault() {} }); await settle() }
+    await click('打开小满的对话'); await type('未发的草稿')
+    await click('打开工作列表'); await click('打开小满 · studio的对话')
+    assert.equal(app.currentDraft, '')
+    await click('查看助手状态')
+    runCatalogNative = () => ({ receipt: { queued: false }, instance: atHost(studio) })
+    await click('立即重试')
+    assert.equal(sent('run_catalog_command').instanceId, 'studio-work')
+    await click('关闭')
+    submitNative = () => ({ receipt: { queued: false }, instance: atHost(studio) })
+    await type('试听'); await send()
+    assert.deepEqual([sent('submit_message').instanceId, sent('submit_message').message], ['studio-work', '试听'])
+    modelNative = () => atHost(studio)
+    find(view, item => String(item.props.class).includes('alu-nav-selector-model')).props.onClick(); await settle()
+    find(view, item => item.type === 'button' && text(item).includes('fixture/model')).props.onClick(); await settle()
+    assert.equal(sent('set_model').instanceId, 'studio-work')
+    const fresh = { ...studio, runtimeGeneration: 2, executor: { ...studio.executor, piSessionId: 'fresh' } }
+    newSessionNative = () => ({ instance: atHost(fresh), cancelled: false })
+    await click('打开命令中心'); await click('New Session')
+    assert.deepEqual([sent('new_session').instanceId, sent('new_session').operationEditor.sessionId], ['studio-work', 'project'])
+    await click('打开工作列表'); await click('打开小满的对话')
+    assert.equal(app.currentDraft, '未发的草稿')
+    newSessionNative = () => ({ instance: atHost({ ...main, runtimeGeneration: 2, executor: { ...main.executor, piSessionId: 'next' } }), cancelled: false })
+    await type('/new'); await send()
+    assert.deepEqual([sent('new_session').instanceId, sent('new_session').operationEditor.sessionId], ['default-assistant', 'chat'])
+
+    // #705 review: selecting the assistant before startup recovery, then pressing
+    // Refresh, showed an empty chat without following the restored conversation.
+    extraListed[0] = { ...fresh, lifecycle: 'host_lost', execution: 'unavailable', reopenable: true, ownerHostEpoch: undefined }
+    await app.refreshWorksQuietly(); await settle()
+    await click('打开工作列表'); await click('打开小满 · studio的对话')
+    const beforeRecovery = calls.length
+    extraListed[0] = { ...fresh, runtimeGeneration: 3 }
+    await click('刷新状态')
+    assert.equal(app.selectedWork?.lifecycle, 'active')
+    assert.deepEqual(calls.slice(beforeRecovery).filter(call => call.command === 'start_conversation_follow').map(call => call.args.instanceId), ['studio-work'])
+    // Only Main's default assistant restarts in place. Stop retires a tagged Work,
+    // and an unavailable one can also be removed without having to start it first.
+    stopNative = args => {
+      extraListed = [main]
+      return { receipt: { operationId: args.operationId, alreadyStopped: false }, instance: atHost({ ...fresh, lifecycle: 'stopped', execution: 'unavailable', ownerHostEpoch: undefined }) }
+    }
+    await click('打开命令中心'); await click('Stop Work'); await click('确认')
+    assert.equal(sent('stop_work').instanceId, 'studio-work')
+    assert.deepEqual(all(drawer, item => item.props.class === 'alu-assistant-name').map(visibleText), ['小满'])
+    const again = { ...studio, id: 'studio-again', reopenable: false }
+    const observeStudio = async target => {
+      extraListed = [main, target]
+      await app.refreshWorksQuietly(); await settle()
+      await click('打开小满 · studio的对话')
+      observation({ kind: 'snapshot', bootstrap: { ...bootstrap, instance: atHost(target), cursor: atHost(target).eventCursor, records: [], activeEvents: [], queue: [] }, state: 'connected' })
+      await settle()
+    }
+    const publishState = async (target, eventType, data) => {
+      observation({ kind: 'event', event: { ...nextCursor(target.id, target.runtimeGeneration), occurredAt: 'now', eventType, data } })
+      await settle()
+    }
+    // Another client stops the selected Work. Keep following past 'stopping' to get the final event.
+    const retiring = { ...studio, id: 'external-stop' }
+    await observeStudio(retiring)
+    extraListed[1] = { ...retiring, lifecycle: 'stopping' }
+    await publishState(retiring, 'instance.state_changed', { lifecycle: 'stopping' })
+    extraListed = [main]
+    await publishState(retiring, 'instance.stopped', { cleanupErrors: [] })
+    assert.ok(!app.works.some(item => item.id === retiring.id), 'external Stop releases the assistant without manual refresh')
+    await click('打开工作列表')
+    // The runtime_error event has no recovery decision. Main's list offers both actions.
+    await observeStudio(again)
+    extraListed[1] = { ...again, lifecycle: 'runtime_error', execution: 'unavailable', reopenable: true, ownerHostEpoch: undefined }
+    await publishState(again, 'instance.runtime_error', { error: 'offline' })
+    assert.equal(app.selectedWork?.reopenable, true, 'a watched assistant can be continued without a manual refresh')
+    await click('移除'); await click('确认')
+    assert.equal(sent('forget_work').instanceId, 'studio-again')
+    assert.deepEqual(all(drawer, item => item.props.class === 'alu-assistant-name').map(visibleText), ['小满'])
+    assistantNative = originalAssistant; submitNative = originalSubmit; runCatalogNative = originalRun
+    stopNative = undefined; newSessionNative = undefined; bootstrapNative = undefined; modelNative = undefined; extraListed = []
+    console.log('PASS: registered assistants have separate chats, models, children and memory choices, and can be stopped and removed')
+  }
+
   // #671: registered assistant commands use the existing runner and shortcuts;
   // idle chat can still cancel a command, and requested details open in her visible command center.
   {
@@ -4124,7 +4267,8 @@ try {
     button('打开工作列表').props.onClick(); await nextTick()
     button('助手').props.onClick(); await nextTick()
     const lists = () => calls.filter(call => call.command === 'work_catalog').length
-    const retries = () => calls.filter(call => call.command === 'run_catalog_command' && call.args.name === 'retry-handoff')
+    const beforeHandoff = calls.length
+    const retries = () => calls.slice(beforeHandoff).filter(call => call.command === 'run_catalog_command' && call.args.name === 'retry-handoff')
     const warning = '10:00 失败，最早 10:05 后有对话时重试'
     const initialLists = lists()
     her.extensionStatus = { '滚动整理': warning }

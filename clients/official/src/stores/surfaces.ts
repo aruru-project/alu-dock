@@ -1,7 +1,7 @@
 import { defineStore } from 'pinia'
 import { computed, nextTick, onScopeDispose, ref, shallowReactive, watch } from 'vue'
 import { controlSectionAvailable, type ControlSection } from '../lib/localCommands'
-import { isResidentAssistant } from '../lib/uiBoundaries'
+import { isAssistantWork, isDefaultAssistant } from '../lib/uiBoundaries'
 import type { DeliverableDto } from '../lib/types'
 import { useAppStore } from './app'
 import { useExtensionUiStore } from './extension-ui'
@@ -27,6 +27,9 @@ export const useSurfacesStore = defineStore('surfaces', () => {
   const questionHidden = computed(() => currentQuestionView.value === 'hidden')
   const extensionActive = () => !!extensionUi.activeRequest && !questionHidden.value
   const selected = computed(() => app.selectedWork)
+  const assistantControls = computed(() => selected.value && isAssistantWork(selected.value)
+    ? { displayName: selected.value.displayName, workspaces: app.supportsAssistantWorkspaces, restart: isDefaultAssistant(selected.value) }
+    : undefined)
   watch(() => extensionUi.controller?.handle, (handle) => {
     if (!handle) restoreDocumentTitle()
   })
@@ -371,7 +374,7 @@ export const useSurfacesStore = defineStore('surfaces', () => {
   function controlDialogTitle(section: ControlSection) {
     if (section === 'speed' && app.selectedWork?.executor.persistent) return '模型选项'
     if (section === 'thinking' && app.selectedWork?.executor.persistent) return '思考档位'
-    if (isResidentAssistant(app.selectedWork)) {
+    if (assistantControls.value) {
       if (section === 'compact-session') return '立即整理对话'
       if (section === 'reload-session') return '刷新助手（Reload）'
       if (section === 'tools') return '她能用的工具'
@@ -390,9 +393,9 @@ export const useSurfacesStore = defineStore('surfaces', () => {
       const model = app.selectedWork?.executor.model
       return `当前：${model ? `${model.provider}/${model.id}` : '—'}`
     }
-    if (isResidentAssistant(app.selectedWork)) {
+    if (assistantControls.value) {
       if (section === 'reload-session') return '重新读入人设、手写设定和记忆，对话接着原来的。'
-      if (section === 'tools') return '她可以读文件和附件、管理记忆和提醒；Dock 工具由顶栏的总开关控制。'
+      if (section === 'tools') return '她可以读文件、附件和记忆，管理提醒；Dock 工具由顶栏的总开关控制。'
       if (section === 'resources') return '她的模型、对话用量和已提供的工具'
     }
     if (section === 'dock-tools') return '当前 Work 可以交给 Agent 使用的 Dock 能力'
@@ -417,7 +420,7 @@ export const useSurfacesStore = defineStore('surfaces', () => {
   }
 
   function openControlCenter(section: ControlSection) {
-    if (!app.selectedWork || !controlSectionAvailable(section, isResidentAssistant(app.selectedWork))) return
+    if (!app.selectedWork || !controlSectionAvailable(section, assistantControls.value)) return
     rememberModalTrigger()
     controlTitleOverride.value = ''
     controlBodyOverride.value = ''
@@ -525,5 +528,5 @@ export const useSurfacesStore = defineStore('surfaces', () => {
   }
 
   function returnFocusTo(element: HTMLElement | null) { modalTrigger = element }
-  return { questionHidden, answeringOverCommands, showQuestion, hideQuestion, composerExpanded, composerComposing, directoryBusy, directoryOpen, commandOpen, controlSection, controlTitleOverride, controlBodyOverride, controlSizeOverride, confirmDialog, projectTrustDialog, askProjectTrust, settleProjectTrust, appSettingsOpen, hostSettingsOpen, machineSettingsOpen, machineSettingsSection, machineSettingsTarget, machineSettingsDirty, assistantOpen, assistantSection, imagePreview, messageTextView, imageSaving, imageSaveStatus, deliveryOpen, deliveryPreview, workspaceBrowserOpen, dockToolsTrigger, dockToolsPopoverStyle, modalOpen, dockToolsOpen, askConfirm, settleConfirm, rememberModalTrigger, closeModal, handleModalKeydown, handleModalWheel, controlDialogTitle, controlDialogBody, setControlDialogTitle, controlDialogClasses, openControlCenter, openDockTools, pulseCommandPalette, openMessageText, showImagePreview, returnFocusTo, listenWindow, openWorkspaceBrowser, bindSurface, closeControl, closeDirectory, openDirectory, openHostSettings, openAppSettings, openMachineSettings, openAssistant, onAssistantBack, openDeliveryTray, closeWorkPanels, retirePreview, moveAttachmentPreview }
+  return { assistantControls, questionHidden, answeringOverCommands, showQuestion, hideQuestion, composerExpanded, composerComposing, directoryBusy, directoryOpen, commandOpen, controlSection, controlTitleOverride, controlBodyOverride, controlSizeOverride, confirmDialog, projectTrustDialog, askProjectTrust, settleProjectTrust, appSettingsOpen, hostSettingsOpen, machineSettingsOpen, machineSettingsSection, machineSettingsTarget, machineSettingsDirty, assistantOpen, assistantSection, imagePreview, messageTextView, imageSaving, imageSaveStatus, deliveryOpen, deliveryPreview, workspaceBrowserOpen, dockToolsTrigger, dockToolsPopoverStyle, modalOpen, dockToolsOpen, askConfirm, settleConfirm, rememberModalTrigger, closeModal, handleModalKeydown, handleModalWheel, controlDialogTitle, controlDialogBody, setControlDialogTitle, controlDialogClasses, openControlCenter, openDockTools, pulseCommandPalette, openMessageText, showImagePreview, returnFocusTo, listenWindow, openWorkspaceBrowser, bindSurface, closeControl, closeDirectory, openDirectory, openHostSettings, openAppSettings, openMachineSettings, openAssistant, onAssistantBack, openDeliveryTray, closeWorkPanels, retirePreview, moveAttachmentPreview }
 })

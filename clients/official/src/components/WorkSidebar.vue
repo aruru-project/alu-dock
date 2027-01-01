@@ -3,7 +3,7 @@ import { computed } from 'vue'
 import { storeToRefs } from 'pinia'
 import { Server, Settings, Sparkles, X } from '@lucide/vue'
 import { isTauri } from '../lib/bridge'
-import { childNeedsStop, isResidentAssistant, persistentTime, workPresence } from '../lib/uiBoundaries'
+import { childNeedsStop, persistentTime, workPresence } from '../lib/uiBoundaries'
 import type { Work } from '../lib/types'
 import OperationResults from './OperationResults.vue'
 import dockIconUrl from '../../../../assets/icon.svg'
@@ -26,20 +26,12 @@ const { workMachineTag, isGrandchild, selectWork, stopSelectedWork, reopenFromLi
 const assistant = useAssistantStore()
 const assistantMemory = useAssistantMemoryStore()
 const assistantSearch = useAssistantSearchStore()
-const resident = computed(() => app.works.find(isResidentAssistant))
-const listedWorkCount = computed(() => Object.values(groupedWorks.value).reduce((total, works) => total + works.length, 0))
+const assistantRows = computed(() => app.assistantWorks.length ? app.assistantWorks
+  : app.connectionContext && assistant.available ? [undefined] : [])
 function modeTag(work: Work) {
   const mode = work.executor.persistent
   if (work.lifecycle !== 'active' || !mode?.enabled) return ''
   return mode.waitingUntil ? `持续 · 等待至 ${persistentTime(mode.waitingUntil, true)}` : '持续'
-}
-function groupTitle(group: keyof typeof groupedWorks.value) {
-  return group === 'assistant' ? `${resident.value?.displayName || '助手'}的子工作`
-    : group === 'current' ? '当前工作' : group === 'continue' ? '可以继续' : '历史工作'
-}
-function openResident() {
-  if (resident.value) selectWork(resident.value.id)
-  else openAssistant()
 }
 const { directoryOpen } = storeToRefs(useSurfacesStore())
 const host = useHostStore()
@@ -64,11 +56,13 @@ const { label: connectionLabel } = storeToRefs(useObservationStore())
       <button class="alu-sidebar-refresh" :class="{ spinning: app.loading }" :title="app.loading ? '正在刷新工作列表' : '刷新工作列表'" :aria-label="app.loading ? '正在刷新工作列表' : '刷新工作列表'" :disabled="app.loading" @click="refreshWorkDrawer">↻</button>
       <button class="alu-sidebar-close" aria-label="关闭工作列表" @click="app.workDrawerOpen = false"><X :size="18" /></button>
     </div>
-    <button v-if="resident || (app.connectionContext && assistant.available)" type="button" class="alu-assistant-identity" :class="{ 'is-selected': resident && resident.id === selected?.id }" :aria-label="resident ? `打开${resident.displayName}的对话` : '助手'" :aria-current="resident && resident.id === selected?.id ? 'page' : undefined" @click="openResident">
-      <span class="alu-assistant-icon" :class="resident ? `is-${workPresence(resident).tone}` : undefined" aria-hidden="true"><Sparkles :size="22" /></span>
-      <span class="alu-assistant-name"><span v-if="resident && modeTag(resident)" class="alu-instance-tag">{{ modeTag(resident) }}</span>{{ resident?.displayName || assistant.identity.current || 'alu' }}</span>
-      <span class="alu-assistant-model"><template v-if="resident?.executor.model">{{ resident.executor.model.provider }}/<wbr><span>{{ resident.executor.model.id }}</span></template><template v-else>{{ resident ? '未选择模型' : '正在读取…' }}</template></span>
-    </button>
+    <div v-if="assistantRows.length" class="alu-assistant-list">
+      <button v-for="resident in assistantRows" :key="resident?.id" type="button" class="alu-assistant-identity" :class="{ 'is-selected': resident && resident.id === selected?.id }" :aria-label="resident ? `打开${resident.displayName}的对话` : '助手'" :aria-current="resident && resident.id === selected?.id ? 'page' : undefined" @click="resident ? selectWork(resident.id) : openAssistant()">
+        <span class="alu-assistant-icon" :class="resident ? `is-${workPresence(resident).tone}` : undefined" aria-hidden="true"><Sparkles :size="22" /></span>
+        <span class="alu-assistant-name"><span v-if="resident && modeTag(resident)" class="alu-instance-tag">{{ modeTag(resident) }}</span>{{ resident?.displayName || assistant.identity.current || 'alu' }}</span>
+        <span class="alu-assistant-model"><template v-if="resident?.executor.model">{{ resident.executor.model.provider }}/<wbr><span>{{ resident.executor.model.id }}</span></template><template v-else>{{ resident ? '未选择模型' : '正在读取…' }}</template></span>
+      </button>
+    </div>
     <div class="alu-sidebar-actions"><button class="alu-new-work-btn" :disabled="pairingInProgress" @click="openDirectory">＋ 新建工作</button></div>
     <div class="alu-instance-list">
       <div v-if="app.error && app.works.length" class="alu-sidebar-refresh-error" role="alert">
@@ -77,19 +71,19 @@ const { label: connectionLabel } = storeToRefs(useObservationStore())
       </div>
       <OperationResults v-if="listResults.length && !directoryOpen" :operations="listResults" :acknowledge="consumeNativeOperation" />
       <div v-if="machineListError" class="alu-sidebar-error">{{ machineListError }}</div>
-      <section v-for="group in (['assistant', 'current', 'continue', 'history'] as const)" :key="group" v-show="groupedWorks[group].length" class="alu-instance-group" :aria-label="groupTitle(group)">
-        <div class="alu-instance-group-title">{{ groupTitle(group) }}<span>{{ groupedWorks[group].length }}</span></div>
-        <div v-for="work in groupedWorks[group]" :key="work.id" class="alu-instance-row" :class="{ 'is-selected': work.id === selected?.id, 'is-child': !!work.parentId, 'is-grandchild': isGrandchild(work) }">
+      <section v-for="group in groupedWorks" :key="group.id" class="alu-instance-group" :aria-label="group.title">
+        <div class="alu-instance-group-title">{{ group.title }}<span>{{ group.works.length }}</span></div>
+        <div v-for="work in group.works" :key="work.id" class="alu-instance-row" :class="{ 'is-selected': work.id === selected?.id, 'is-child': !!work.parentId, 'is-grandchild': isGrandchild(work) }">
           <button class="alu-instance-link" :aria-label="[work.displayName, workPresence(work).label, modeTag(work)].filter(Boolean).join('，')" @click="selectWork(work.id)">
             <span class="alu-instance-state" :class="`is-${workPresence(work).tone}`" />
             <span class="alu-instance-copy"><span class="alu-instance-name"><span v-if="work.assistant" class="alu-instance-assistant-tag">助手</span><span v-if="modeTag(work)" class="alu-instance-tag">{{ modeTag(work) }}</span>{{ work.displayName }}</span><span v-if="work.parentId && !app.works.some(parent => parent.id === work.parentId)" class="alu-instance-note">父 Work 已不在列表中，仍可查看或停止这个子 Work</span><span v-if="workMachineTag(work)" class="alu-instance-machine-tag">{{ workMachineTag(work) }}</span><span class="alu-instance-cwd">{{ work.cwd.split('/').filter(Boolean).slice(-2).join('/') }}</span><span class="alu-instance-model"><template v-if="work.executor.model">{{ work.executor.model.provider }}/<wbr><span class="alu-instance-model-id">{{ work.executor.model.id }}</span></template><template v-else>未选择模型</template></span></span>
           </button>
           <button v-if="childNeedsStop(work)" class="alu-instance-action" :disabled="!isTauri || workMutating" @click="selectWork(work.id); stopSelectedWork()">停止</button>
           <button v-else-if="work.reopenable && work.lifecycle !== 'active'" class="alu-instance-action" :disabled="!isTauri || (work.id === selected?.id && workMutating)" @click="reopenFromList(work)">{{ workMutating && selected?.id === work.id ? '正在继续…' : '继续' }}</button>
-          <button v-else-if="group === 'history'" class="alu-instance-action is-muted" :disabled="!isTauri" @click="forgetFromList(work)">移除</button>
+          <button v-else-if="group.id === 'history'" class="alu-instance-action is-muted" :disabled="!isTauri" @click="forgetFromList(work)">移除</button>
         </div>
       </section>
-      <template v-if="!listedWorkCount">
+      <template v-if="!groupedWorks.length">
         <div v-if="app.loading" class="alu-sidebar-empty" role="status">正在读取工作列表…</div>
         <div v-else-if="app.error" class="alu-sidebar-offline" role="alert">
           <strong>无法读取工作列表</strong>
@@ -124,6 +118,7 @@ const { label: connectionLabel } = storeToRefs(useObservationStore())
 </template>
 
 <style scoped>
+.alu-assistant-list { flex: none; max-height: 30%; overflow-y: auto; }
 .alu-assistant-identity { position: relative; display: grid; flex: none; grid-template-columns: 40px minmax(0, 1fr); column-gap: 12px; width: 100%; padding: 10px 16px 12px; border: 0; background: transparent; text-align: left; cursor: pointer; }
 .alu-assistant-identity:hover { background: var(--alu-hover); }
 .alu-assistant-identity.is-selected { background: var(--alu-nav-bg); }
@@ -138,7 +133,7 @@ const { label: connectionLabel } = storeToRefs(useObservationStore())
 .alu-assistant-icon.is-error { color: var(--alu-danger); }
 .alu-assistant-icon.is-lost { color: var(--alu-accent-dim); }
 .alu-assistant-icon.is-stopped { color: var(--alu-text-faint); }
-.alu-assistant-name { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; min-width: 0; padding: 2px 0; color: var(--alu-text); font-size: 14px; font-weight: 650; line-height: 1.5; text-align: left; overflow-wrap: anywhere; }
+.alu-assistant-name { min-width: 0; padding: 2px 0; color: var(--alu-text); font-size: 14px; font-weight: 650; line-height: 1.5; text-align: left; overflow-wrap: anywhere; }
 .alu-assistant-model { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; grid-column: 2; min-width: 0; padding: 0; color: var(--alu-text-muted); font-size: var(--alu-meta-size); line-height: 1.5; text-align: left; overflow-wrap: anywhere; }
 .alu-assistant-model span { color: var(--alu-model-name); }
 .alu-sidebar-actions {
@@ -306,6 +301,7 @@ const { label: connectionLabel } = storeToRefs(useObservationStore())
 /* In a short window, scroll settings with the Works instead of squeezing the list to zero. */
 @media (max-height: 640px) {
   .alu-sidebar { overflow-y: auto; }
+  .alu-assistant-list { max-height: none; }
   .alu-instance-list { flex: none; overflow: visible; }
   .alu-sidebar-head { position: sticky; top: 0; z-index: 1; background: var(--alu-bg); }
 }

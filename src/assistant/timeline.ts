@@ -96,7 +96,9 @@ export class AssistantTimeline {
    * as it reads on from there. A part read again later sees the lines of its time, not those after it.
    */
   latestOf(sessionId: string, limit: number, upToMs: number): EpisodeRow[] {
-    return (this.db.prepare("SELECT * FROM episodes WHERE session_id = ? AND state = 'active' AND from_ms <= ? ORDER BY to_ms DESC, id DESC LIMIT ?").all(sessionId, upToMs, limit) as unknown as EpisodeRow[]).reverse();
+    return (this.db.prepare(`SELECT * FROM episodes WHERE session_id = ? AND state = 'active' AND from_ms <= ?
+      AND EXISTS (SELECT 1 FROM memory_entries e WHERE e.id = episodes.from_row)
+      ORDER BY to_ms DESC, id DESC LIMIT ?`).all(sessionId, upToMs, limit) as unknown as EpisodeRow[]).reverse();
   }
 
   /**

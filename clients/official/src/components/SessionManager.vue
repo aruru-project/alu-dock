@@ -19,13 +19,13 @@ import { useSavedSessionPages } from '../lib/savedSessions'
 import MarkdownDocumentSurface from './MarkdownDocumentSurface.vue'
 import SavedSessionList from './SavedSessionList.vue'
 import type { CompactionPromptTemplatesResult, SessionReloadResult, SavedSession, SessionTree, Work } from '../lib/types'
-import { isResidentAssistant } from '../lib/uiBoundaries'
+import { isAssistantWork } from '../lib/uiBoundaries'
 import { useAppStore } from '../stores/app'
 
 type SessionMode = 'sessions' | 'tree' | 'new-session' | 'rename-session' | 'compact-session' | 'reload-session'
 const props = defineProps<{ work: Work; mode: SessionMode; compactionPending: boolean }>()
 const app = useAppStore()
-const residentAssistant = computed(() => isResidentAssistant(props.work))
+const residentAssistant = computed(() => isAssistantWork(props.work))
 const emit = defineEmits<{
   finished: []
   compact: [customInstructions?: string]
@@ -155,12 +155,15 @@ watch([
   if (props.mode !== 'sessions') sessionPages.reset()
   if (props.mode === 'sessions') void loadSessionList()
   else if (props.mode === 'tree') void loadTree()
-  else if (props.mode === 'new-session') void createNew()
-  else if (props.mode !== 'compact-session') {
+  else if (props.mode !== 'compact-session' && props.mode !== 'new-session') {
     renameDraft.value = props.work.name ?? ''
     reloadSummary.value = null
   }
 }, { immediate: true })
+
+// Only opening New starts a session. A replacement snapshot or Work change
+// can arrive while its panel is still mounted; it must not request another.
+watch(() => props.mode, mode => { if (mode === 'new-session') void createNew() }, { immediate: true })
 
 async function loadSessionList(): Promise<boolean> {
   const epoch = ++loadEpoch; const scope = { ...context.value }

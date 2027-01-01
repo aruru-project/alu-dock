@@ -16,7 +16,7 @@ import {
   type AttachmentUploadResult,
 } from "../core/instance-attachments.js";
 import { MAX_CATALOG_LAST_ERROR_CHARS } from "../core/catalog.js";
-import { MAX_INSTANCE_DISPLAY_NAME_CHARS } from "../core/instance-display-name.js";
+import { MAX_INSTANCE_DISPLAY_NAME_CHARS, MAX_INSTANCE_KEY_CHARS } from "../core/instance-display-name.js";
 import { MACHINE_PLATFORMS, type MachineDto, type MachinePlatform, type MachinesResult } from "../core/machine-dto.js";
 import { isPortableAbsoluteLocalPath, isPortableLocalRootPath } from "../core/local-path.js";
 import { MAX_JSON_ARRAY_ITEMS, MAX_JSON_OBJECT_KEYS, MAX_JSON_OMITTED_FIELDS, MAX_JSON_STRING_CHARS, MAX_JSON_VALUE_DEPTH, type JsonObject, type JsonValue } from "../core/json-value.js";
@@ -26,6 +26,8 @@ import type { DockChildSelection } from "../core/dock-tools.js";
 import { workMessageInfo } from "../core/work-message.js";
 import {
   AssistantError,
+  DEFAULT_ASSISTANT_KEY,
+  parseAssistantKey,
   MAX_ASSISTANT_REVISION_CHARS,
   parseAssistantContextParams,
   parseAssistantDocumentName,
@@ -199,7 +201,7 @@ export const CONTROL_PROTOCOL_VERSION = 2 as const;
 export const MAX_CONTROL_LINE_BYTES = 1024 * 1024;
 export const MAX_CONTROL_REQUEST_ID_CHARS = 128;
 export { MAX_INSTANCE_ID_CHARS };
-export const MAX_INSTANCE_KEY_CHARS = 128;
+export { MAX_INSTANCE_KEY_CHARS };
 export const MAX_INSTANCE_NAME_CHARS = 256;
 export const MAX_CONTROL_CWD_CHARS = 16_384;
 export const MAX_PROMPT_CHARS = 256_000;
@@ -288,16 +290,15 @@ export const CHILD_MODELS_CAPABILITY = "model.children.v1" as const;
 export const MODEL_CAPABILITIES_CAPABILITY = "model.capabilities.v1" as const;
 /** The user's child Work model list; `dock_models` describes each entry, so it stays short. */
 export const MAX_CHILD_MODELS = 50;
-/**
- * A new Work may be opened as the personal assistant (card #295): `instance.create` and
- * `system.default.set` accept `assistant`, and the snapshot marks such a Work. Every Host offers it.
- */
+/** Retired directory-default and creation choice. New Hosts never advertise this. */
 export const INSTANCE_ASSISTANT_CAPABILITY = "instance.assistant.v1" as const;
 /**
  * Read and edit the assistant's persona, notes and memories, see what she loads, search her
  * conversations, and choose the model that keeps her memories. Only Main offers it.
  */
 export const ASSISTANT_CAPABILITY = "assistant.v1" as const;
+/** Main: register through instance.ensure, choose memory sources, and start fresh with session.new. */
+export const ASSISTANT_WORKSPACES_CAPABILITY = "assistant.workspaces.v1" as const;
 export { MACHINE_PLATFORMS, type MachineDto, type MachinePlatform, type MachinesResult } from "../core/machine-dto.js";
 
 export const IMPLEMENTED_CAPABILITIES = [
@@ -369,6 +370,7 @@ export const IMPLEMENTED_CAPABILITIES = [
   MODEL_CAPABILITIES_CAPABILITY,
   INSTANCE_ASSISTANT_CAPABILITY,
   ASSISTANT_CAPABILITY,
+  ASSISTANT_WORKSPACES_CAPABILITY,
 ] as const;
 export type Capability = typeof IMPLEMENTED_CAPABILITIES[number];
 
@@ -417,7 +419,7 @@ export type ControlRequest =
   | Request<"machine.remove", { operationId: string; hostId: string }>
   | Request<"attachment.upload", { operationId: string; instanceId?: string; name: string; sizeBytes: number; mediaType?: string; sha256: string }>
   | Request<"instance.create", { operationId: string; cwd: string; createDirectory?: boolean; name?: string; hostId?: string; trustChallengeId?: string; projectTrustDecision?: ProjectTrustChoice; workerConfig?: JsonObject & { persistent?: boolean }; child?: DockChildSelection; assistant?: boolean }>
-  | Request<"instance.ensure", { operationId: string; key: string; cwd: string; name?: string; hostId?: string; trustChallengeId?: string; projectTrustDecision?: ProjectTrustChoice }>
+  | Request<"instance.ensure", { operationId: string; key: string; cwd: string; assistant?: true; name?: string; hostId?: string; trustChallengeId?: string; projectTrustDecision?: ProjectTrustChoice }>
   | Request<"instance.adopt", { operationId: string; sessionFile: string; name?: string; hostId?: string; trustChallengeId?: string; projectTrustDecision?: ProjectTrustChoice }>
   | Request<"instance.list", { selector: "actionable" | "all"; cursor?: InstanceListCursor; limit: number }>
   | Request<"instance.get_by_key", { key: string }>
@@ -987,6 +989,8 @@ export function requestOptionCapabilities(request: ControlRequest): string[] {
   if ((request.type === "interaction.respond" || request.type === "extension.widget_viewport.set") && request.params.leaseToken === undefined) return [SHARED_INTERACTIONS_CAPABILITY];
   if (request.type === "session.inventory" && request.params.cursor !== undefined) return [SESSION_INVENTORY_PAGES_CAPABILITY];
   if (request.type === "instance.create") return createOptionCapabilities(request.params);
+  if ((request.type === "instance.ensure" && request.params.assistant)
+    || (request.type === "assistant.settings.set" && request.params.memorySource)) return [ASSISTANT_WORKSPACES_CAPABILITY];
   if (request.type === "system.default.set" && request.params.assistant === true) return [INSTANCE_ASSISTANT_CAPABILITY];
   if (request.type === "conversation.content.stream") return [CONVERSATION_CONTENT_CAPABILITY, CONVERSATION_REFERENCES_CAPABILITY, FILE_TRANSFER_CAPABILITY];
   return (request.type === "conversation.history" || request.type === "conversation.content") && request.params.view === "references"
@@ -1264,6 +1268,14 @@ export function parseControlRequest(input: unknown): ControlRequest {
       return { ...base, type, params: { operationId: operationId(), cwd: string(params.cwd, "params.cwd", MAX_CONTROL_CWD_CHARS, "invalid_request"), name: optionalString(params.name, "params.name", MAX_INSTANCE_NAME_CHARS, "invalid_request"), ...(selectedHost === undefined ? {} : { hostId: selectedHost }), trustChallengeId, projectTrustDecision, ...(createDirectory ? { createDirectory } : {}), ...(workerConfig === undefined ? {} : { workerConfig }), ...(child === undefined ? {} : { child }), ...(assistant === undefined ? {} : { assistant }) } };
     }
     case "instance.ensure": {
+      if (params.assistant === true) {
+        exact(params, ["operationId", "key", "cwd", "assistant"], "invalid_request");
+        const key = assistantParams(() => parseAssistantKey(params.key, "params.key"));
+        if (key === DEFAULT_ASSISTANT_KEY) throw validation("invalid_request", "默认助手由 Main 自动打开。请从工作列表打开它，或换一个标签注册。");
+        const cwd = string(params.cwd, "params.cwd", MAX_CONTROL_CWD_CHARS, "invalid_request");
+        if (!isPortableAbsoluteLocalPath(cwd)) throw validation("invalid_request", "助手目录需要绝对路径。请填写 Main 上的完整路径。");
+        return { ...base, type, params: { operationId: operationId(), key, cwd, assistant: true } };
+      }
       exact(params, ["operationId", "key", "cwd", "name", "hostId", "trustChallengeId", "projectTrustDecision"], "invalid_request");
       const trustChallengeId = optionalString(params.trustChallengeId, "params.trustChallengeId", MAX_CONTROL_REQUEST_ID_CHARS, "invalid_request");
       const projectTrustDecision = params.projectTrustDecision === undefined ? undefined : enumeration(params.projectTrustDecision, "params.projectTrustDecision", ["trust_once", "trust_and_remember", "deny_once", "deny_and_remember"], "invalid_request");
@@ -1490,7 +1502,7 @@ export function parseControlRequest(input: unknown): ControlRequest {
       return { ...base, type, params: { operationId: operationId(), ...assistantParams(() => parseAssistantMemoryUpdateParams(rest, "params")) } };
     }
     case "assistant.settings.set":
-      exact(params, ["operationId", "displayName", "extractionModel", "extractionSpeed", "handoff"], "invalid_request");
+      exact(params, ["operationId", "displayName", "extractionModel", "extractionSpeed", "handoff", "memorySource"], "invalid_request");
       return { ...base, type, params: { operationId: operationId(), ...assistantParams(() => parseAssistantSettingsSetParams(params, "params")) } };
     case "assistant.reorganize":
       exact(params, ["operationId", "extractionModel"], "invalid_request");
@@ -2998,8 +3010,9 @@ function parseMetrics(input: unknown, field: string): NonNullable<InstanceSnapsh
   return result;
 }
 export function parseInstanceSnapshot(input: unknown, field = "instance"): InstanceSnapshot {
-  const value = object(input, field); exact(value, ["id", "creationOperationId", "parentId", "assistant", "hostId", "key", "name", "displayName", "cwd", "gitBranch", "lifecycle", "execution", "compacting", "lastRun", "reopenable", "runtimeGeneration", "supportsSessionTarget", "ownerHostEpoch", "interruption", "pending", "executor", "metrics", "extensionStatus", "toolsExpanded", "activeInteraction", "activeCommandId", "lastError", "createdAt", "updatedAt", "executionChangedAt", "runStartedAt", "eventCursor"]);
+  const value = object(input, field); exact(value, ["id", "creationOperationId", "parentId", "assistant", "assistantKey", "hostId", "key", "name", "displayName", "cwd", "gitBranch", "lifecycle", "execution", "compacting", "lastRun", "reopenable", "runtimeGeneration", "supportsSessionTarget", "ownerHostEpoch", "interruption", "pending", "executor", "metrics", "extensionStatus", "toolsExpanded", "activeInteraction", "activeCommandId", "lastError", "createdAt", "updatedAt", "executionChangedAt", "runStartedAt", "eventCursor"]);
   const snapshot: InstanceSnapshot = {
+    ...(value.assistantKey === undefined ? {} : { assistantKey: string(value.assistantKey, `${field}.assistantKey`, MAX_INSTANCE_KEY_CHARS) }),
     ...(value.supportsSessionTarget === undefined ? {} : { supportsSessionTarget: literalTrue(value.supportsSessionTarget, `${field}.supportsSessionTarget`) }),
     id: id(value.id, `${field}.id`), ...(value.parentId === undefined ? {} : { parentId: id(value.parentId, `${field}.parentId`) }), ...(value.assistant === undefined ? {} : { assistant: literalTrue(value.assistant, `${field}.assistant`) }), creationOperationId: id(value.creationOperationId, `${field}.creationOperationId`), hostId: optionalString(value.hostId, `${field}.hostId`, 128), key: optionalString(value.key, `${field}.key`, MAX_INSTANCE_KEY_CHARS), name: optionalString(value.name, `${field}.name`, MAX_INSTANCE_NAME_CHARS), displayName: instanceDisplayName(value.displayName, `${field}.displayName`), cwd: string(value.cwd, `${field}.cwd`, MAX_CONTROL_CWD_CHARS), gitBranch: value.gitBranch === undefined ? undefined : gitBranch(value.gitBranch, `${field}.gitBranch`),
     lifecycle: enumeration(value.lifecycle, `${field}.lifecycle`, ["active", "stopping", "stopped", "host_lost", "runtime_error"]), execution: enumeration(value.execution, `${field}.execution`, ["idle", "running", "failed", "unavailable"]), compacting: boolean(value.compacting, `${field}.compacting`), lastRun: enumeration(value.lastRun, `${field}.lastRun`, ["never", "succeeded", "failed", "aborted", "interrupted"]), reopenable: boolean(value.reopenable, `${field}.reopenable`), runtimeGeneration: positive(value.runtimeGeneration, `${field}.runtimeGeneration`), ownerHostEpoch: optionalString(value.ownerHostEpoch, `${field}.ownerHostEpoch`, 128), pending: parsePending(value.pending, `${field}.pending`), executor: parseExecutor(value.executor, `${field}.executor`), metrics: value.metrics === undefined ? undefined : parseMetrics(value.metrics, `${field}.metrics`), extensionStatus: {}, toolsExpanded: boolean(value.toolsExpanded, `${field}.toolsExpanded`), activeCommandId: optionalString(value.activeCommandId, `${field}.activeCommandId`, 128), lastError: optionalString(value.lastError, `${field}.lastError`, MAX_CATALOG_LAST_ERROR_CHARS), createdAt: timestamp(value.createdAt, `${field}.createdAt`), updatedAt: timestamp(value.updatedAt, `${field}.updatedAt`), executionChangedAt: timestamp(value.executionChangedAt, `${field}.executionChangedAt`), ...(value.runStartedAt === undefined ? {} : { runStartedAt: timestamp(value.runStartedAt, `${field}.runStartedAt`) }), eventCursor: parseCursor(value.eventCursor, `${field}.eventCursor`),

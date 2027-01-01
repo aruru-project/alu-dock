@@ -207,7 +207,7 @@ export class SystemService {
   /** Resolve only when creating a new ordinary Work; an explicit choice bypasses both settings. */
   async resolveCreation(cwd: string, provided?: JsonObject, assistant?: boolean): Promise<{ workerConfig?: JsonObject; assistant: boolean }> {
     const given = provided === undefined ? {} : { workerConfig: provided };
-    if (assistant === true) throw new ProtocolValidationError("invalid_request", "常驻助手由 Main 自动打开，不再随工作目录创建。请从工作列表打开助手，或去掉助手选择。");
+    if (assistant === true) throw new ProtocolValidationError("invalid_request", "普通 Work 不能指定为助手。请从工作列表打开助手，或去掉助手选择。");
     if (this.provider.hasExplicitSelection(provided)) return { ...given, assistant: false };
     cwd = await this.directory(cwd);
     const { defaultSelection, error } = await this.effectiveDefault(cwd, match => this.findSelected(cwd, match));
@@ -288,7 +288,7 @@ export class SystemService {
 
   /** Save the selected system. A previous assistant default is removed only by this explicit save. */
   async setDefault(cwd: string, id: string | undefined, assistant?: boolean): Promise<SystemDefaultSetResult> {
-    if (assistant === true) throw new ProtocolValidationError("invalid_request", "常驻助手只有一个，不能保存成目录默认。请选一份普通 Work 使用的 system。");
+    if (assistant === true) throw new ProtocolValidationError("invalid_request", "常驻助手不能保存成目录默认。请选一份普通 Work 使用的 system。");
     if (id === undefined) throw new ProtocolValidationError("invalid_request", "保存目录默认时需要选一份 system。请先选择再保存。");
     cwd = await this.directory(cwd);
     const selection = await this.selected(cwd, id);

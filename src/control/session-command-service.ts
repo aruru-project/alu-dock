@@ -81,7 +81,7 @@ export async function executeSessionCommand(
           const selected = await registry.systemService.resolveSelection(instance.cwd, request.params.id, current);
           if (selected.kind === "project-system" && instance.projectTrust()?.projectTrusted === false) throw new ResourceContentError("这个 Work 未信任当前项目。请选择全局 SYSTEM.md、Dock 模板或不指定。");
           return selected.workerConfig;
-        }), request.type === "system.set");
+        }), request.type === "system.set" || instance.assistantKey !== undefined);
       return { instance: instance.snapshot(), ...projection };
     });
     case "session.navigate": return operationLedger.run(request.params.operationId, request.type, request.params, async () => {
@@ -123,11 +123,11 @@ export async function executeSessionCommand(
   }
 }
 
-async function runtimeMutation<T>(operationId: string, mutate: () => Promise<T>, systemSet = false): Promise<T> {
+async function runtimeMutation<T>(operationId: string, mutate: () => Promise<T>, selectingResources = false): Promise<T> {
   try { return await mutate(); }
   catch (error) {
     if (
-      (systemSet && (error instanceof ResourceContentError || error instanceof ProtocolValidationError))
+      (selectingResources && (error instanceof ResourceContentError || error instanceof ProtocolValidationError))
       || error instanceof CatalogEffectUnknownError
       || error instanceof CatalogWriteError
       || error instanceof MutationFaultedError

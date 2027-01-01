@@ -81,7 +81,7 @@ test("private Worker admission reports the delivery actually chosen by the Agent
   }));
   const hostQueued = parseWorkerEnvelope(agentCall("command.submit", {
     operationId: "op", instanceId: "instance-test", message: "queued", delivery: "steer",
-  }, { context: { type: "host_queue" } }));
+  }, { context: { type: "host_queue", acceptedAtMs: 1_790_000_000_000 } }));
   assert.equal(hostQueued.kind === "agent_request" ? hostQueued.context?.type : undefined, "host_queue");
   assert.throws(() => parseWorkerEnvelope(agentCall("command.submit", {
     operationId: "op", instanceId: "instance-test", message: "unadmitted", delivery: "auto",

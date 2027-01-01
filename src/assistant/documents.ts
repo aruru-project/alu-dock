@@ -3,6 +3,7 @@ import { link, mkdir, open, readFile, rename, rm } from "node:fs/promises";
 import { dirname, join } from "node:path";
 
 import { AssistantError, MAX_ASSISTANT_DOCUMENT_BYTES, type AssistantDocument, type AssistantDocumentName } from "../core/assistant.js";
+import { readWorkspaceText, registeredWorkspaceMatches, WORKSPACE_CHANGED } from "./workspace.js";
 import { DEFAULT_PERSONA } from "./default-persona.js";
 
 /**
@@ -17,7 +18,7 @@ import { DEFAULT_PERSONA } from "./default-persona.js";
 export class AssistantDocuments {
   private tail: Promise<unknown> = Promise.resolve();
 
-  constructor(private readonly directory: string) {}
+  constructor(private readonly directory: string, private readonly registered = false) {}
 
   /** Writes the shipped persona when there is none, and an empty notes file; existing files stay as they are. */
   async initialize(): Promise<void> {
@@ -27,10 +28,14 @@ export class AssistantDocuments {
   }
 
   async get(document: AssistantDocumentName): Promise<AssistantDocument> {
-    const text = await readFile(this.path(document), "utf8").catch((error: NodeJS.ErrnoException) => {
-      if (error.code === "ENOENT") return "";
-      throw error;
-    });
+    if (this.registered) await this.checkWorkspace();
+    const path = this.path(document);
+    // Plugins prepare their own files. No registration or model request writes into their directory.
+    const text = this.registered ? await readWorkspaceText(path) ?? (document === "persona" ? DEFAULT_PERSONA : "")
+      : await readFile(path, "utf8").catch((error: NodeJS.ErrnoException) => {
+        if (error.code === "ENOENT") return "";
+        throw error;
+      });
     return { document, text, revision: revisionOf(text) };
   }
 
@@ -38,7 +43,9 @@ export class AssistantDocuments {
   set(document: AssistantDocumentName, text: string, baseRevision?: string): Promise<AssistantDocument> {
     return this.serialize(async () => {
       const unchanged = async () => {
-        if (baseRevision !== undefined && (await this.get(document)).revision !== baseRevision) {
+        if (baseRevision === undefined) {
+          if (this.registered) await this.checkWorkspace();
+        } else if ((await this.get(document)).revision !== baseRevision) {
           throw new AssistantError("assistant_document_changed", CHANGED_MESSAGE);
         }
       };
@@ -62,6 +69,10 @@ export class AssistantDocuments {
       });
       return { document, text, revision: revisionOf(text) };
     });
+  }
+
+  private async checkWorkspace(): Promise<void> {
+    if (!await registeredWorkspaceMatches(this.directory)) throw new AssistantError("assistant_unavailable", WORKSPACE_CHANGED);
   }
 
   private path(document: AssistantDocumentName): string { return join(this.directory, documentFileName(document)); }

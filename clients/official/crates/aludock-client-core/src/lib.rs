@@ -155,10 +155,10 @@ pub use assistant::{
     AssistantEpisodeState, AssistantExtractionState, AssistantExtractionStatus,
     AssistantHandoffSettings, AssistantInfo, AssistantMemory, AssistantMemoryAction,
     AssistantMemoryAuthor, AssistantMemoryChange, AssistantMemoryDetail, AssistantMemoryEdit,
-    AssistantMemoryFilter, AssistantMemoryList, AssistantMemorySource, AssistantMemoryState,
-    AssistantMemoryTopic, AssistantPreview, AssistantReorganizeResult, AssistantSearchHit,
-    AssistantSearchResult, AssistantSessionInfo, AssistantSettings, AssistantSettingsEdit,
-    AssistantTimelineFilter, AssistantTimelineList, AssistantToolCall,
+    AssistantMemoryFilter, AssistantMemoryList, AssistantMemorySource, AssistantMemorySourceEdit,
+    AssistantMemoryState, AssistantMemoryTopic, AssistantPreview, AssistantReorganizeResult,
+    AssistantSearchHit, AssistantSearchResult, AssistantSessionInfo, AssistantSettings,
+    AssistantSettingsEdit, AssistantTimelineFilter, AssistantTimelineList, AssistantToolCall,
 };
 pub use child_models::{ChildModelsResult, ChildModelsSetResult};
 pub use model_capabilities::{

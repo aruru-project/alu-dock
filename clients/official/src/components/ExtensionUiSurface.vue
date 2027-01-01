@@ -13,7 +13,7 @@ import {
 } from '../lib/bridge'
 import type { ExtensionControllerEmission, ExtensionControllerStatus, InteractionResponse, Work } from '../lib/types'
 import { genericExtensionStatus } from '../lib/dockTools'
-import { isResidentAssistant } from '../lib/uiBoundaries'
+import { isAssistantWork } from '../lib/uiBoundaries'
 import { userErrorMessage as errorMessage } from '../lib/userError'
 import { requireConnectionContext } from '../lib/hostResult'
 import { useExtensionUiStore, type ExtensionWidget } from '../stores/extension-ui'
@@ -25,7 +25,7 @@ const emit = defineEmits<{ editorText: [text: string]; title: [title: string] }>
 const extension = useExtensionUiStore()
 const app = useAppStore()
 const surfaces = useSurfacesStore()
-const resident = computed(() => isResidentAssistant(props.work))
+const resident = computed(() => isAssistantWork(props.work))
 const root = ref<HTMLElement | null>(null)
 const dialog = ref<HTMLElement | null>(null)
 const resumeButton = ref<HTMLButtonElement | null>(null)

@@ -1,3 +1,4 @@
+import { MAX_INSTANCE_KEY_CHARS } from "../core/instance-display-name.js";
 import { parseWorkProgress } from "../core/work-progress.js";
 import { randomUUID } from "node:crypto";
 import {
@@ -200,7 +201,7 @@ function parseCatalogRecord(input: unknown, field: string): CatalogInstanceRecor
   const record: CatalogInstanceRecord = {
     id: text(value.id, `${field}.id`, 128),
     creationOperationId: text(value.creationOperationId, `${field}.creationOperationId`, 128),
-    ...(value.key === undefined ? {} : { key: text(value.key, `${field}.key`, 128) }),
+    ...(value.key === undefined ? {} : { key: text(value.key, `${field}.key`, MAX_INSTANCE_KEY_CHARS) }),
     ...(value.name === undefined ? {} : { name: text(value.name, `${field}.name`, 256) }),
     cwd: text(value.cwd, `${field}.cwd`, 16_384),
     ...(value.projectTrusted === undefined ? {} : { projectTrusted: boolean(value.projectTrusted, `${field}.projectTrusted`) }),
@@ -216,7 +217,7 @@ function parseCatalogRecord(input: unknown, field: string): CatalogInstanceRecor
       ...(childGrant.mainParent === undefined ? {} : { mainParent: literalTrue(childGrant.mainParent, `${field}.childGrant.mainParent`) }),
     } }),
     ...(value.workProgress === undefined ? {} : { workProgress: parseWorkProgress(value.workProgress) }),
-    ...(value.assistant === undefined ? {} : { assistant: literalTrue(value.assistant, `${field}.assistant`) }),
+    ...(value.assistant === undefined ? {} : { assistant: value.assistant === "registered" ? "registered" : literalTrue(value.assistant, `${field}.assistant`) }),
     ...(value.workerConfig === undefined ? {} : { workerConfig: cloneWorkerConfig(value.workerConfig, `${field}.workerConfig`) }),
     ...(mainIdentity === undefined ? {} : { mainIdentity: {
       child: text(mainIdentity.child, `${field}.mainIdentity.child`, 128),

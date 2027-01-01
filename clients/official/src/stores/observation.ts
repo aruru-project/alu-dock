@@ -170,6 +170,8 @@ export const useObservationStore = defineStore('observation', () => {
     if (update.state !== undefined) {
       status.value = update.state; connected.value = update.state === 'connected'; error.value = update.message ?? null
       if (update.state !== 'connecting') loading.value = false
+      // The Work can leave the list before Follow delivers its last event.
+      if (update.state === 'unavailable') void app.refreshWorksQuietly()
     }
   }
   function conversationBootstrap(connectionId: string, next: ConversationBootstrap): ConversationBootstrap {
@@ -264,8 +266,13 @@ export const useObservationStore = defineStore('observation', () => {
     }
     await Promise.allSettled(releases)
   }
+  const pendingRefreshes = ref(new Set<string>())
+  const refreshTarget = computed(() => conversationBoundaryKey(app.activeConnectionId, app.connectionContext?.selectionGeneration, app.selectedWork?.id))
+  const refreshing = computed(() => pendingRefreshes.value.has(refreshTarget.value))
   let selection = ''
-  watch(() => conversationBoundaryKey(app.activeConnectionId, app.connectionContext?.selectionGeneration, app.selectedWork?.id), () => {
+  // The selected Work may come back without a change of ID. This holds for an
+  // automatic restart, Continue's immediate or late result, and a catalog refresh.
+  watch([refreshTarget, () => app.selectedWork?.lifecycle], ([target], [previous]) => {
     const identity = JSON.stringify([app.activeConnectionId, app.selectedWork?.id])
     if (identity !== selection) {
       refreshOnEntry = Boolean(selection && JSON.parse(selection)[1] && app.selectedWork?.id)
@@ -275,11 +282,18 @@ export const useObservationStore = defineStore('observation', () => {
     selection = identity
     const work = app.selectedWork
     if (work?.lifecycle === 'active') {
-      if (isTauri && windowFocused.value) void load(work.id)
+      // An explicit refresh is already about to start its own follow below.
+      if (isTauri && windowFocused.value && !refreshing.value) void load(work.id, target === previous)
       return
     }
-    // Nothing on this page can be observed: let go of the Work we left.
-    // Its Worker keeps running; only this client stops following it.
+    if (target === previous && active.value && work) {
+      // Stop is still in progress. Keep the subscription through the final event,
+      // including when another client initiated it.
+      if (work.lifecycle === 'stopping') return
+      // A terminal event does not say whether the Work was retired or can be
+      // continued. Read those facts from the list, not from the old live snapshot.
+      void app.refreshWorksQuietly()
+    }
     stopFollowing()
     void extensionUi.clear()
   })
@@ -298,9 +312,6 @@ export const useObservationStore = defineStore('observation', () => {
     return app.payload ? 'Dock 已连接' : '等待连接'
   })
 
-  const pendingRefreshes = ref(new Set<string>())
-  const refreshTarget = computed(() => conversationBoundaryKey(app.activeConnectionId, app.connectionContext?.selectionGeneration, app.selectedWork?.id))
-  const refreshing = computed(() => pendingRefreshes.value.has(refreshTarget.value))
   async function refreshCurrent() {
     const target = refreshTarget.value
     if (pendingRefreshes.value.has(target)) return

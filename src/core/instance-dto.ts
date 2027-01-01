@@ -377,6 +377,8 @@ export interface InstanceSnapshot {
   parentId?: string;
   /** Opened as the personal assistant: it loads her persona and memory, and its conversation becomes hers. */
   assistant?: true;
+  /** Main's memory source. An old default assistant may have an unrelated instance key. */
+  assistantKey?: string;
   id: string;
   creationOperationId: string;
   /** Stable Machine identity from machine.list; supplied by the Main Host boundary. */

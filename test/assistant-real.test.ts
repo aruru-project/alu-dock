@@ -82,10 +82,6 @@ test("a Work opened as the assistant is her: it loads her persona and notes, ans
   recalled.text("团子。");
   await settled(client, alu.id);
 
-  // Card #667: her conversation is one line. Asking for a new session changes nothing, and she goes on.
-  assert.equal((await client.newSession(alu.id, undefined, "alu-new")).cancelled, true);
-  assert.equal((await client.status(alu.id)).runtimeGeneration, alu.runtimeGeneration);
-
   // Continued after a crash, the Work is still her, with her conversation and the notes as they are now.
   const current = await client.assistantDocument("notes");
   await client.setAssistantDocument("notes", "主人的猫叫团子，狗叫豆包。", current.revision);
@@ -101,6 +97,70 @@ test("a Work opened as the assistant is her: it loads her persona and notes, ans
   await settled(client, alu.id);
 });
 
+// #705: New starts a different conversation in this Work. Only shared memory and pending work carry over.
+test("New leaves the assistant's previous words searchable and keeps the new conversation even if Main restarts before a reply", { timeout: 60_000 }, async context => {
+  const team = await startNativeTeam(context, ["default", "selected"], { prefix: "alu-new-", assistant: true });
+  let client = await team.startHost();
+  const alu = await team.assistantWork(), chat = team.providers.selected;
+  await client.setModel(alu.id, "selected", "fixture");
+  await client.setThinking(alu.id, "low");
+  await client.prompt(alu.id, "等会儿提醒我看邮件。", "auto", "remind");
+  (await chat.request(0)).tools({ id: "later", name: "assistant_remind", arguments: { action: "set", inMinutes: 60, text: "去收邮件" } });
+  (await chat.request(1)).text("一个小时后提醒你。");
+  await settled(client, alu.id);
+  await client.prompt(alu.id, "旧话题是橙色风筝。", "auto", "old-chat");
+  (await chat.request(2)).text("记得了。");
+  await settled(client, alu.id);
+  await client.addAssistantMemory({ topic: "owner", text: "主人喜欢晴天。", resident: true });
+  await client.setAssistantSettings({ handoff: { startTokens: 10, keepRecentTokens: 1, prompt: "记录早先的话题。" } });
+  await client.prompt(alu.id, "/retry-handoff");
+  const writing = await chat.request(3);
+  assert.match(systemPrompt(writing.body), /记录早先的话题/u);
+
+  const previousFile = (await client.status(alu.id)).executor.sessionFile!;
+  const { instance: fresh, cancelled } = await client.newSession(alu.id);
+  assert.equal(cancelled, false);
+  assert.equal(fresh.id, alu.id);
+  assert.equal(fresh.cwd, alu.cwd);
+  assert.equal(fresh.runtimeGeneration, alu.runtimeGeneration + 1);
+  assert.notEqual(fresh.executor.piSessionId, alu.executor.piSessionId);
+  assert.equal(fresh.metrics?.messages.total, 0);
+  await waitFor(() => writing.closed, "New did not cancel the old handover");
+  // The owner can still Resume the old conversation as ordinary context, not as an assistant.
+  const { instance: resumed } = await trustOnce(trust => client.adopt(previousFile, "Earlier chat", "resume-earlier", trust));
+  assert.ok(JSON.stringify(await client.history(resumed.id)).includes("橙色风筝"));
+  assert.equal(resumed.assistant, undefined);
+  assert.equal(resumed.executor.kind, "pi-sdk");
+  await client.prompt(alu.id, "现在呢？");
+  const next = await chat.request(4);
+  assert.ok(next.toolNames.includes("web_search"));
+  assert.match(systemPrompt(next.body), /主人喜欢晴天/u);
+  assert.match(JSON.stringify(next.body.messages), /去收邮件/u);
+  assert.doesNotMatch(JSON.stringify(next.body.messages), /橙色风筝|一个小时后提醒你/u);
+  await team.stopAssistantService();
+  next.text("离线期间说过的蓝色风铃。");
+  await settled(client, alu.id);
+
+  const empty = (await client.newSession(alu.id)).instance;
+  assert.notEqual(empty.executor.piSessionId, fresh.executor.piSessionId);
+  client.closeActiveConnections();
+  await team.host!.stop();
+  client = await team.startHost();
+  const reopened = await team.assistantWork();
+  assert.equal(reopened.executor.piSessionId, empty.executor.piSessionId);
+  assert.deepEqual((await client.history(alu.id)).entries.filter(entry => entry.visibility === "conversation"), []);
+  await waitFor(async () => (await client.assistantSearch("蓝色风铃")).hits.length === 1, "Missing reply from before the restart");
+  assert.equal((await client.assistantSearch("蓝色风铃")).hits[0]!.session.sessionId, fresh.executor.piSessionId);
+  assert.equal((await client.assistantSearch("橙色风筝")).hits[0]!.session.sessionId, alu.executor.piSessionId);
+  await client.prompt(alu.id, "还有什么提醒？");
+  const after = await chat.request(5);
+  assert.equal(Reflect.get(after.body, "reasoning_effort"), "low");
+  assert.match(JSON.stringify(after.body.messages), /去收邮件/u);
+  assert.doesNotMatch(JSON.stringify(after.body.messages), /蓝色风铃|橙色风筝/u);
+  after.text("要收邮件。");
+  await settled(client, alu.id);
+});
+
 // Review: Reload kept a model that had lost access, then the same model's disappearance
 // stopped Main from opening the assistant. A different account must not get the conversation by default.
 test("when her model goes away, the assistant keeps the conversation open and waits for the owner's choice", { timeout: 60_000 }, async context => {
@@ -110,6 +170,13 @@ test("when her model goes away, the assistant keeps the conversation open and wa
   const alu = await team.assistantWork();
   assert.equal(alu.executor.model?.provider, "spare");
   await client.setModel(alu.id, "chosen", "fixture");
+  await client.setThinking(alu.id, "low");
+  // #705: the owner's choice survives a restart even before the first message.
+  await client.stop(alu.id);
+  const restarted = await team.assistantWork();
+  assert.equal(restarted.executor.piSessionId, alu.executor.piSessionId);
+  assert.equal(restarted.executor.model?.provider, "chosen");
+  assert.equal(restarted.executor.thinkingLevel, "low");
   await client.addAssistantMemory({ topic: "owner", text: "主人养了一只三花猫。", resident: true });
   await client.prompt(alu.id, "它叫桂圆。");
   (await chosen.request(0)).text("记住桂圆了。");

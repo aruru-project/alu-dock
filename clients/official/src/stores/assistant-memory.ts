@@ -1,5 +1,6 @@
 import { defineStore } from 'pinia'
 import { computed, reactive, watch } from 'vue'
+import { DEFAULT_ASSISTANT_KEY, isDefaultAssistant } from '../lib/uiBoundaries'
 import { excerpt, memoryResidentLabel, memoryTopicLabel } from '../lib/assistant'
 import { useConversationReading } from '../lib/assistantReading'
 import {
@@ -338,6 +339,57 @@ export const useAssistantMemoryStore = defineStore('assistant-memory', () => {
   function memorySettings(value: AssistantSettings) {
     return { extractionModel: value.extractionModel, extractionSpeed: value.extractionSpeed }
   }
+  // An assistant label can be reused after Stop. Keep selection and pending saves
+  // with the Work the owner selected, and apply only its part of each reply.
+  interface Sources {
+    enabled: Set<string> | null
+    changes: Map<string, { pending: true; enabled: boolean } | { pending: false; error: string }>
+    writeRevision: number
+  }
+  const sources = reactive(new Map<string, Sources>())
+  function sourcesFor(connectionId: string) {
+    if (!sources.has(connectionId)) sources.set(connectionId, { enabled: null, changes: new Map(), writeRevision: 0 })
+    return sources.get(connectionId)!
+  }
+  const sourceOptions = computed(() => {
+    const entry = sources.get(app.activeConnectionId ?? '')
+    const enabled = entry?.enabled
+    if (!enabled) return []
+    return app.assistantWorks.map(work => {
+      const id = isDefaultAssistant(work) ? DEFAULT_ASSISTANT_KEY : work.id
+      const change = entry.changes.get(id)
+      return {
+        id, name: work.displayName, checked: change?.pending ? change.enabled : enabled.has(id),
+        pending: change?.pending, error: change?.pending ? undefined : change?.error,
+      }
+    })
+  })
+
+  async function chooseSource(id: string, enabled: boolean) {
+    const context = app.connectionContext
+    if (!context || !app.supportsAssistantWorkspaces) return
+    const entry = sourcesFor(context.connectionId)
+    if (!entry.enabled || entry.changes.get(id)?.pending) return
+    entry.changes.set(id, { pending: true, enabled })
+    try {
+      const saved = await once([context.connectionId, 'memory source', id], enabled,
+        operationId => setAssistantSettings({ memorySource: { id, enabled } }, operationId, context))
+      if (!saved.memorySources) {
+        entry.changes.set(id, { pending: false, error: '没有读到保存结果。请重新打开助手设置核对。' })
+        return
+      }
+      if (saved.memorySources.includes(id)) entry.enabled.add(id)
+      else entry.enabled.delete(id)
+      entry.changes.delete(id)
+      if (app.contextMatches(context)) void assistant.loadInfo()
+    } catch (cause) {
+      entry.changes.set(id, { pending: false, error: userErrorMessage(cause, '没有保存成功。请重试。') })
+    } finally {
+      // A settings read started before this reply may still hold the previous selection.
+      entry.writeRevision++
+    }
+  }
+
   // The hand-over editor keeps its draft across section changes and closing the page.
   const handoffs = reactive(new Map<string, {
     current: AssistantHandoffSettings | null
@@ -435,6 +487,8 @@ export const useAssistantMemoryStore = defineStore('assistant-memory', () => {
     const asked = ++settingsAsked
     const editor = handoffFor(connectionId)
     const handoffRevision = editor.writeRevision
+    const source = sourcesFor(connectionId)
+    const sourceRevision = source.writeRevision
     settings.loading = true
     settings.error = ''
     try {
@@ -443,6 +497,14 @@ export const useAssistantMemoryStore = defineStore('assistant-memory', () => {
       // A choice or a start-over whose reply was lost is no longer waiting to be asked again.
       once.known(makingMemories(connectionId))
       settings.current = memorySettings(read)
+      if ((read.memorySources || app.supportsAssistantWorkspaces) && source.writeRevision === sourceRevision) {
+        source.enabled = new Set(read.memorySources ?? [DEFAULT_ASSISTANT_KEY])
+        for (const [key, change] of source.changes) {
+          if (change.pending) continue
+          once.known([connectionId, 'memory source', key])
+          source.changes.delete(key)
+        }
+      }
       const speed = speedChoices.get(connectionId)
       if (speed?.state === 'saved' && speed.tier !== read.extractionSpeed) speedChoices.delete(connectionId)
       if (editor.save?.state !== 'pending' && editor.writeRevision === handoffRevision) {
@@ -518,7 +580,7 @@ export const useAssistantMemoryStore = defineStore('assistant-memory', () => {
   function cancelRestart() {
     if (restart.state === 'confirming') Object.assign(restart, { state: 'idle', message: '' })
   }
-  /** What the background made is set aside and every conversation is read again with the chosen model. */
+  /** What the background made is set aside and eligible conversations are read again with the chosen model. */
   async function startOver() {
     const context = app.connectionContext ? { ...app.connectionContext } : null
     const chosen = settings.current?.extractionModel
@@ -536,7 +598,7 @@ export const useAssistantMemoryStore = defineStore('assistant-memory', () => {
       if (asked === settingsAsked) settings.current = { ...settings.current, extractionModel: result.extractionModel }
       if (asked === startOverShown) Object.assign(restart, {
         state: 'done',
-        message: `已开始从头整理：后台整理出的 ${result.retiredMemories} 条记忆挪进了「已作废」，它写的 ${result.removedLines} 行时间线清掉了。她正在把所有对话从头读一遍，读完之前，她能查到的记忆还不全。`,
+        message: `已开始从头整理：后台整理出的 ${result.retiredMemories} 条记忆挪进了「已作废」，它写的 ${result.removedLines} 行时间线清掉了。她正在重读参与整理的对话，读完之前，她能查到的记忆还不全。`,
       })
       if (list.shown) void loadMemories()
     } catch (cause) {
@@ -576,7 +638,7 @@ export const useAssistantMemoryStore = defineStore('assistant-memory', () => {
     detail, rewrite, hasRewrite, openMemory, closeMemory, readMemory, startRewrite, editRewrite, cancelRewrite, changeMemory,
     source: sourceReading.state, openSource, readSourceMore: sourceReading.readMore, closeSource: sourceReading.close,
     draft, hasDrafts, startWriting, editDraft, dropDraft, writeMemory,
-    settings, loadSettings, chooseModel, chooseSpeed, speedChoice, models, loadModels,
+    settings, loadSettings, chooseModel, chooseSpeed, speedChoice, models, loadModels, sourceOptions, chooseSource,
     handoff, handoffValues, hasSettingsDrafts, editHandoff, saveHandoff,
     restart, askRestart, cancelRestart, startOver,
   }

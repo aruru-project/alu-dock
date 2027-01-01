@@ -50,7 +50,7 @@ SubHost 本机状态文件记录进程最近一次观察到的连接状态，Hub
 
 SubHost 只上报本机 Registry 的 native snapshots。初始和后续 inventory 都先把完整 canonical snapshot array 序列化，再按 machine-line 边界切成有序 base64 chunks；Main 收齐、按 durable catalog 的既有字节边界校验并逐项解析后才原子 reconcile，初次完成前不发送 `machine_ready`，替换 inventory 未完成时旧连接与旧目录继续权威。列表与按 ID 访问读取同一份已发布目录；读取新一批持久记录时保留旧路由，完整替换准备好后才一次切换，不提前列出尚不可寻址的新 Work，也不在读取前清空已有映射。Main 在独立、持久的 route directory 中为每个 native instance 分配稳定的 Main `instanceId`；Main identity、trust 和 machine index 保存在 `main.json`，每个 SubHost 的 routes 使用各自 crash-safe atomic route file，并分别受既有 catalog 字节边界约束。两种 ID 不要求相等。客户端只收到并发送 Main ID。普通 response、follow/control、response-transfer、workspace/deliverable stream 和 attachment upload body 都经过同一个 multiplexed Protocol V2 route seam；Host 通过 RemoteInstance 统一转发，具体命令仍由 SubHost LocalInstance 处理。
 
-InstanceManager 是 Main ID、位置和 instance key 的唯一应用 authority；DockRegistry 仍只管理本机原生 instance。MainMachineController 实现 InstanceManager 注入的私有 persistent remote-directory/transport backend：它保存由 Machine inventory 驱动的 binding、tombstone 与 key reservation，但不接收未分类的客户端请求，也不另做 local/remote 业务路由。Key 没有 placement 含义：Main-local snapshot、持久 route 和正在进行的 ensure reservation 共同参与全局认领，已有 owner 保留 key，后来上报的重复 instance 仍按 Main ID 可见但其 Main snapshot 省略 key，SubHost catalog 不被改写。`instance.get_by_key` 始终全局查询；`instance.ensure` 先全局查询，只有 miss 时可选 `hostId` 才选择第一次创建的位置，省略时创建在 Main 本机。同 key ensure 在 authority 外执行实际本机或机器请求，并在 reservation 释放后统一返回最终 owner。
+InstanceManager 是 Main ID、位置和 instance key 的唯一应用 authority；DockRegistry 仍只管理本机原生 instance。MainMachineController 实现 InstanceManager 注入的私有 persistent remote-directory/transport backend：它保存由 Machine inventory 驱动的 binding、tombstone 与 key reservation，但不接收未分类的客户端请求，也不另做 local/remote 业务路由。Key 没有 placement 含义：Main-local snapshot、持久 route 和正在进行的 ensure reservation 共同参与全局认领，已有 owner 保留 key，后来上报的重复 instance 仍按 Main ID 可见但其 Main snapshot 省略 key，SubHost catalog 不被改写。`instance.get_by_key` 始终全局查询；`instance.ensure` 先全局查询，普通 Work 仅在 miss 时用可选 `hostId` 选择第一次创建的位置，省略时创建在 Main 本机。助手注册复用全局 key，只允许在 Main 本机创建；命中时仍核对角色与实际目录。同 key ensure 在 authority 外执行实际本机或机器请求，并在 reservation 释放后统一返回最终 owner。
 
 `machine.list` 的每项可包含目标 Host 自报的 `platform`（`linux | windows`）、用户 Home 绝对路径 `homePath` 和原生文件系统根 `workspaceRoots`；Linux 根为 `/`，Windows 根为该 Host 运行用户可访问的盘符根。Main 保存 SubHost 最近一次上报的事实。Home 是 workspace 浏览默认起点，roots 是跨文件系统导航入口；虚拟 `Computer` 等位置只属于客户端投影，不作为 path 发送给 Host。公开 instance snapshot 的 `hostId` 与 machine list 使用同一个稳定 Machine identity，让客户端无需从路径或 Host epoch 推断 placement。
 
@@ -64,7 +64,7 @@ Main 对每条转发流沿用 Protocol V2 hello，按 canonical request capabili
 
 SubHost 上 Work 的模型配置和凭据经同一条机器连接向 Main 的模型服务取（见 [runtime](runtime.md#模型配置与凭据)）：`machine_model_request`/`machine_model_cancel` 由 SubHost 发出，Main 先用 `parseMachineModelQuestion` 检查再交给模型服务或 Main 的模型列表，回答按机器记录的上限切成有序 base64 `machine_model_answer` 分段（总长受 `MAX_MODEL_ANSWER_BYTES` 约束），失败为 `machine_model_failure`。问题最多等 15 秒连接（SubHost 启动时 Work 先于连接恢复），连接断开时未答的问题失败，Main 也停止回答那条连接上的问题。
 
-[常驻助手](#个人助手assistantv1)只在 Main。机器连接通过 TLS ALPN 协商 `aludock-machine-v2`，其上的协作记录是 Host 私有协议。SubHost 的全局 Dock tools 经 `machine_tool_request` 上送，Main 按已认证机器和来源 native ID 查出 Main ID 再执行。断线时全局请求失败，不在本机猜目标。按完整 ID 向同机直属子 Work 发信、用 `dock_deliver_file` 在来源机登记文件，都不依赖全局查询。区别见[协作寻址](instance.md#协作寻址)。
+[助手 Work](#个人助手assistantv1)只在 Main。机器连接通过 TLS ALPN 协商 `aludock-machine-v2`，其上的协作记录是 Host 私有协议。SubHost 的全局 Dock tools 经 `machine_tool_request` 上送，Main 按已认证机器和来源 native ID 查出 Main ID 再执行。断线时全局请求失败，不在本机猜目标。按完整 ID 向同机直属子 Work 发信、用 `dock_deliver_file` 在来源机登记文件，都不依赖全局查询。区别见[协作寻址](instance.md#协作寻址)。
 
 ## Protocol V2
 
@@ -223,13 +223,13 @@ DockClient 的下载 API 把 chunk 逐块交给 sink/callback并独立计算 SHA
 - attachment `fileId`：Host logical attachment metadata 的 opaque identity；多个 `fileId` 可以引用同一份 content bytes，它不是路径；
 - event cursor：一次 read/follow reconnect 的观察位置。
 
-客户端维护 Work 状态时按这条分工：显示哪些 Work，以 Host 的列表回答为准；当前打开的 Work 的状态，来自一次 read 加上从该 read 位置接续的 follow 事件，断开时如实显示断开，重连后重新 read。操作的 response 只表示这次操作的结果；其中附带的 instance snapshot 供不订阅事件的调用方使用，客户端不用它改写正在跟随的 Work 的状态，因为它与事件走不同连接，可能比已显示的事件旧。新建、继续、停止针对的是当时没有在跟随的 Work，发起操作的界面可以按这次 response 决定页面去向：新建的 Work 加入并打开，继续的 Work 转为活动后开始跟随，停止的普通 Work 立即离开列表和页面，随后再读一次列表。常驻助手重启保留原 ID。两份状态需要比较先后时只看 event cursor（同一 Host epoch 与 instance 内，先比 runtimeGeneration，再比 sequence）；`ownerHostEpoch` 表示当前由哪次 Host 运行持有，Work 停止后为空，`updatedAt` 只用于显示，两者都不用于排序。
+客户端维护 Work 状态时按这条分工：显示哪些 Work，以 Host 的列表回答为准；当前打开的 Work 的状态，来自一次 read 加上从该 read 位置接续的 follow 事件，断开时如实显示断开，重连后重新 read。操作的 response 只表示这次操作的结果；其中附带的 instance snapshot 供不订阅事件的调用方使用，客户端不用它改写正在跟随的 Work 的状态，因为它与事件走不同连接，可能比已显示的事件旧。新建、继续、停止针对的是当时没有在跟随的 Work，发起操作的界面可以按这次 response 决定页面去向：新建的 Work 加入并打开，继续的 Work 转为活动后开始跟随，停止的普通 Work 或带标签助手立即离开列表和页面，随后再读一次列表。默认助手重启保留原 ID。两份状态需要比较先后时只看 event cursor（同一 Host epoch 与 instance 内，先比 runtimeGeneration，再比 sequence）；`ownerHostEpoch` 表示当前由哪次 Host 运行持有，Work 停止后为空，`updatedAt` 只用于显示，两者都不用于排序。
 
-客户端不能用 name、cwd、Agent session ID 或文件路径代替 Dock instance identity。Snapshot 中可选的 `name` 是当前 Agent session name，不是稳定的 Dock 实例名称。Snapshot 始终携带 `displayName`：常驻助手用 Main 设置的名字，普通 Work 按 `name → key → cwd fallback → Work` 生成安全的人类展示标签；其中 cwd fallback 只保留 ASCII 字母、数字、空格、下划线和横杠，最长 20 个字符，任意异常都降级而不能使 snapshot/list 失败。`displayName` 不持久化为 session name，不参与 TARGET、key 或 instance identity；客户端只负责渲染，操作仍使用 `instanceId`。
+客户端不能用 name、cwd、Agent session ID 或文件路径代替 Dock instance identity。Snapshot 中可选的 `name` 是当前 Agent session name，不是稳定的 Dock 实例名称。Snapshot 始终携带 `displayName`：默认助手用 Main 设置的名字，带标签助手在名字后加 ` · 标签`，普通 Work 按 `name → key → cwd fallback → Work` 生成安全的人类展示标签；其中 cwd fallback 只保留 ASCII 字母、数字、空格、下划线和横杠，最长 20 个字符，任意异常都降级而不能使 snapshot/list 失败。`displayName` 不持久化为 session name，不参与 TARGET、key 或 instance identity；客户端只负责渲染，操作仍使用 `instanceId`。
 
 ## 持续模式与会话代次
 
-**持续模式是当前会话的开关，不是第三种 Worker，也不是 Host 的定时任务。** 编码 Work 与常驻助手共用 pi-dock 的实现。启动、请求预算、等待和唤醒见 [runtime](runtime.md)。
+**持续模式是当前会话的开关，不是第三种 Worker，也不是 Host 的定时任务。** 编码 Work 与助手共用 pi-dock 的实现。启动、请求预算、等待和唤醒见 [runtime](runtime.md)。
 
 | 要查的事实 | 读哪里 |
 |---|---|
@@ -246,9 +246,9 @@ DockClient 的下载 API 把 chunk 逐块交给 sink/callback并独立计算 SHA
 
 Host 对 mutation 负责 admission、operation 去重和结果归属。调用方发送 mutation 后遇到断线、超时或无法确认的 response，不能自动换新的 operationId 重放。这类结果怎样呈现由调用方自己决定，协议不要求客户端保存或追查这个未知结果；是否生效以 instance 和 conversation 状态为准。
 
-显式停止普通活动 Work 先持久化 stopping intent，再清理 Worker、从 catalog 退役，向调用者和已连接客户端发布最终 stopped 状态。已保存的会话文件保留。常驻助手的 Stop 是重启。父级停止、Host 正常关闭和意外退出对子 Work 的处理不同，见[子 Work 的中断与恢复](instance.md#子-work-的中断与恢复)。
+显式停止普通活动 Work 或带标签的助手先持久化 stopping intent，再清理 Worker、从 catalog 退役，向调用者和已连接客户端发布最终 stopped 状态。已保存的会话文件保留。默认助手的 Stop 是重启。父级停止、Host 正常关闭和意外退出对子 Work 的处理不同，见[子 Work 的中断与恢复](instance.md#子-work-的中断与恢复)。
 
-CLI 启动 Host 后，`DockHost.recoverInstancesOnce` 只并发尝试重开本机 `reopenable` 的普通顶层 Work 各一次，复用手动 `instance.reopen` 的 operation/Registry 和在途请求收尾；不阻塞启动、不触发模型续跑，失败留给手动处理。助手另由 Main 监管。SubHost 自己恢复本机 Work，初次握手和心跳照常；启动恢复期间暂缓常规 inventory 更新，批次收尾后集中刷新一次，断线重连仍发送当前完整清单。
+CLI 启动 Host 后，`DockHost.recoverInstancesOnce` 并发尝试重开本机 `reopenable` 的普通顶层 Work 和带标签的助手各一次，复用手动 `instance.reopen` 的 operation/Registry 和在途请求收尾；不阻塞启动、不触发模型续跑，失败留给手动处理。只有默认助手另由 Main 保持常驻。SubHost 自己恢复本机 Work，初次握手和心跳照常；启动恢复期间暂缓常规 inventory 更新，批次收尾后集中刷新一次，断线重连仍发送当前完整清单。
 
 Worker 接受副作用前失联和接受后失联是不同结果。Host 必须保留这个区别，不能把可能已经执行的 mutation 当成普通失败重试。
 
@@ -304,7 +304,7 @@ Worker persistence checkpoint 确定 active frame 的释放边界。Host 按 gen
 | 来源 | 范围 |
 |---|---|
 | 普通顶层 Work | 可新建独立顶层 Work、派出 helper。除自己外，可观察和联系其他顶层 Work 与自己的直属子 Work，能显式中断或停止。 |
-| Main 常驻助手 | 除顶层能力外，`list/inspect` 可读其他子树和工具证据。扩大的是读取，不是 `send/interrupt/stop/watch/speed`。她的 lead 开出的 helper 由该 lead 管。`DockRegistry.isResidentAssistant` 同时核对 Main 本机 catalog 选择和活动的助手运行，单个 `assistant` 标记不授予权限。 |
+| Main 上的助手 Work | 除顶层能力外，`list/inspect` 可读其他子树和工具证据。扩大的是读取，不是 `send/interrupt/stop/watch/speed`。她的 lead 开出的 helper 由该 lead 管。`DockRegistry.isResidentAssistant` 核对 Main 的登记和实际运行的助手身份，适用于默认和带标签助手；单个 `assistant` 标记不授予权限。 |
 | 主 Work（lead） | 助手派出且 `allowedTools` 省略或含 `dock_spawn`。能向父级汇报，还可为自己的 helper 选模型、派活、查看、发信、中断或停止。 |
 | 帮手（helper） | 其他子 Work。协作工具只向原父级汇报，不向下派活、不联系同级。 |
 
@@ -336,7 +336,7 @@ Worker persistence checkpoint 确定 active frame 的释放边界。Host 按 gen
 `InstanceObservationService` 按来源串行处理观察、取消和通知，排除调用者自己。返回的是带 `untrusted_cross_instance` 标记的观察数据，不把客户端事件流或内部对象交给 Worker。
 
 - `dock_list` 只读短状态，含模型、普通 thinking、可用的持续模式状态。`live` 包括可继续的直属中断子 Work；`all` 也含不可用的历史项及已知会话路径。运行时长看 `executionChangedAt` / `runStartedAt`，不是 `updatedAt`。
-- `dock_inspect` 先取未保存的文字和活动帧，再读 `conversation.history`，预览不全沿 `conversation.content` 续读。仅常驻助手可看工具调用、结果和最新整份进度；按调用 ID 区分调用与结果，已保存的优先，排除的记录仍不露出。按消息条数分页，单条超 `MAX_OBSERVATION_PAGE_CHARS` 可续读。游标绑定来源、目标、代次、会话 revision、过滤条件和工具读取权限。
+- `dock_inspect` 先取未保存的文字和活动帧，再读 `conversation.history`，预览不全沿 `conversation.content` 续读。仅助手 Work 可看工具调用、结果和最新整份进度；按调用 ID 区分调用与结果，已保存的优先，排除的记录仍不露出。按消息条数分页，单条超 `MAX_OBSERVATION_PAGE_CHARS` 可续读。游标绑定来源、目标、代次、会话 revision、过滤条件和工具读取权限。
 - `dock_watch` 是每对 Work 至多一个的一次性内存订阅，不轮询。远端由 `machine_watch` / `machine_watch_state` 在目标所在 Host 判断，不能只看 Main 上一份清单。目标 Host 订阅后再读一次；正在准备、运行或有待处理来信仍算忙。空闲还要求没在压缩、没有排队输入。已结束就直接答复，否则取首次结束、失败或不可用状态，经 `observation_delivery` 通知来源。
 - 只有正常结束且代次、执行状态与变化时间仍相符时，才尝试附上最后一条回复 `target.reply`。末条是工具结果时不往前找旧答案。超过一页或发往 SubHost 超过 `SUBHOST_REPLY_CHARS` 时标明截短。watch 跟随 Work 身份，已触发通知的投递则受[会话边界](instance.md#worker-boundary)保护。取消、来源退役或关闭工具会清理订阅；目标断线按不可用结束，Host 重启不补发。父子结果不靠 watch，取消观察不撤回消息。
 
@@ -374,14 +374,14 @@ Worker 只解析当前登记的资源引用并通过私有 `resolve_file_source`
 - `system.catalog {cwd,hostId?,cursor?,limit?}` → `{cwd,candidates,total,revision,warnings,defaultSelection?,defaultSource?,nextCursor?}`。候选按项目 `.pi/SYSTEM.md`、原生 agentDir 的 `SYSTEM.md`、目标 Host Home 下 `.aludock/systems/*.json` 文件名顺序返回。`nextCursor` 必须续读到缺省，不能只展示第一页；`defaultSource` 指明默认来自 `directory`、`host` 或 `pi`。有效的目录或机器默认独立返回 `defaultSelection`，不受当前页限制；默认损坏时保留其来源，返回 warning 而不提供 `defaultSelection`；其他候选仍可显式选择。
 - 候选的唯一 DTO 是 `protocol.ts` 中的 `SystemCandidate`：`{id,name,kind,path,workerConfig,warning?}`；`kind` 为 `project-system | global-system | dock-template`。`id` 是 cwd-bound opaque identity，不是文件路径。`warning` 表示该候选当前不可使用；可以预览原文并让用户修复或重选。
 - `system.content {cwd,hostId?,id,offset?,revision?}` 只读当前目录候选，不接受任意路径。与 `resource.content` 共用 `readResourceContent` 和唯一的 `ResourceContentResult` parser：`{text,revision,nextOffset?}`，字节续读、UTF-8 和文件变化处理完全一致。
-- `system.default.set {cwd,hostId?,id?,operationId,assistant?}` → `{selection?}` 保留兼容的请求形状；当前 Host 要求提供普通 Work 的 system `id`，拒绝 `assistant: true`。这是独立的显式保存操作，复用 operation ledger，只写本目录 `.aludock/system-default.json` 的 `{id}`，不继承父目录、不保存正文。旧文件中的 `assistant: true` 可以读取，但不再决定创建身份；只有显式保存默认时才从文件中移除。普通查询和创建确认都不写这个文件。常驻助手由 Main 管理，不能存成目录默认（见[个人助手](#个人助手assistantv1)）。
+- `system.default.set {cwd,hostId?,id?,operationId,assistant?}` → `{selection?}` 保留兼容的请求形状；当前 Host 要求提供普通 Work 的 system `id`，拒绝 `assistant: true`。这是独立的显式保存操作，复用 operation ledger，只写本目录 `.aludock/system-default.json` 的 `{id}`，不继承父目录、不保存正文。旧文件中的 `assistant: true` 可以读取，但不再决定创建身份；只有显式保存默认时才从文件中移除。普通查询和创建确认都不写这个文件。助手 Work 由 Main 管理，不能存成目录默认（见[个人助手](#个人助手assistantv1)）。
 
 `system.host-default.v1` 管理目标机器自己的默认，不需要 `cwd`：
 
 - `system.host-default.get {hostId?,cursor?,limit?}` → `{selection,options,warnings,revision,nextCursor?}`。候选只含该机器的全局 `SYSTEM.md`（`{kind:"global-system"}`）和 Dock 模板（`{kind:"dock-template",name}`），不含项目文件；`options` 可分页，损坏的设置或目标在 `warnings` 中说明。
 - `system.host-default.set {hostId?,operationId,selection}` → `{selection}`。选择文件时校验它；传 `null` 表示「不指定」。目标 Host 经 operation ledger 将 `{selection}` 写入自己 Home 下的 `.aludock/work-system-default.json`，不保存正文，也不改已有 Work 或目录默认。
 
-`DockRegistry.startNew` 在 project trust 完成、cwd 规范化后解析最终 `workerConfig`。普通 Work（含 `dock_spawn` 的子 Work）依次采用本次显式选择、本目录默认、目标机器默认；两级都未指定才交 Pi 原生发现。生效那一级的设置损坏、不可读或目标缺失时返回 `system_default_unavailable`，不退到下一级；显式选择可绕过坏默认。起始模型等其他配置不改变该顺序。规则适用于 `instance.create` 和 `instance.ensure` 新建；同一创建操作不重选默认，ensure 命中已有 Work、adopt 和 reopen 不重新应用。Main 常驻助手走自己的启动入口。
+`DockRegistry.startNew` 在 project trust 完成、cwd 规范化后解析最终 `workerConfig`。普通 Work（含 `dock_spawn` 的子 Work）依次采用本次显式选择、本目录默认、目标机器默认；两级都未指定才交 Pi 原生发现。生效那一级的设置损坏、不可读或目标缺失时返回 `system_default_unavailable`，不退到下一级；显式选择可绕过坏默认。起始模型等其他配置不改变该顺序。规则适用于 `instance.create` 和 `instance.ensure` 新建；同一创建操作不重选默认，ensure 命中已有 Work、adopt 和 reopen 不重新应用。Main 上的助手走自己的启动入口。
 
 客户端只在用户明确选择时，将候选 `workerConfig` 原样传给 `instance.create`；使用 Host 默认时省略选择，不把 catalog 的旧快照变成本次 override。显式选择、目标 Host/cwd 在 project trust continuation 中保留。预览、刷新、返回、取消均不创建 Work。坏默认在 catalog 中仍作为 warning 展示，让支持选择的客户端可以明确改选；不代替创建边界的报错。保存默认与 create 有各自的 operation/失败结果，不合并成一次成功提示。
 
@@ -393,20 +393,22 @@ Host 的 `SystemService` 由 Registry 持有，Host 的 system API 复用同一�
 
 ## 个人助手（`assistant.v1`）
 
-个人助手在 Main 上唯一常驻（#667、#670），出厂人设是阿露，名字和提示词都可编辑。人设、手写设定、对话与记忆由 Main 的助手服务保管，独立的 Worker 进程运行 pi-dock 助手模式，snapshot 保留 `assistant: true` 和 `executor.kind: dock-assistant`。普通 Work 不带她的私人记忆。
+Main 只保持默认助手常驻（#667、#670）。每个助手 Work 有自己的 Worker，运行 pi-dock 助手模式，共享 Main 的长期记忆、时间线和历史检索。snapshot 保留 `assistant: true`、`executor.kind: dock-assistant`，增加 `assistantKey`（默认值 `default`，其余为注册标签）。旧客户端取第一位助手，故列表在分页前把默认助手放在其他助手前面。
 
-- Main 启动后由 Registry 自动确保她在 `~/.aludock/assistant`。全局显示名来自 `assistant.settings.displayName`，默认 `alu`，独立于 Work 的会话标题；Host 经既有 `session.info_changed` 发布显示名，所有客户端读同一事实。名字读取不阻塞 Worker 启动：助手服务的 ready/自然恢复通知触发一次后台读取，失败保留已知名，Host 停止时退订并取消读取。常驻本身不调用模型；仅消息、提醒等实际事件叫醒她。
-- 升级时 Main 选择本机 catalog 中最近使用的助手对话，其余旧助手改为普通 Pi Work；SubHost 的旧助手全部改为普通 Pi Work。原会话文件与 Main 记忆库不删除。
-- 不再广告创建助手的 `instance.assistant.v1`。旧请求带 `assistant: true` 会被明确拒绝；新 `dock_create` 不再提供该参数。官方新建页继续按已有能力信息判断，因此连旧 Host 的原有选择仍可用，连新 Host 不出现选择。
-- 她停止后保留 catalog 记录与同一个 Work ID，Host 打开新的 Worker 接续对话。`instance.stop` 仍返回旧 Worker 的 stopped 回执，正常重开在答复前完成；客户端保留选中的她，操作后刷新一次以绑定新 Worker。重开失败会说明原因、保留记录并重试，不把普通 Work 一起卡住。
-- Worker 出错后 Host 同样自动恢复，重试从 1 秒退避到最多 30 秒；旧进程是否已退出不确定时不能开第二个。Host 退出先取消恢复，再停止 Worker。她不能被 forget/prune 删除。单独停止她或她的 Worker 出错会收掉她的子 Work。Main 或 SubHost 异常退出时，受影响的子 Work 保留原关系，按[中断恢复](instance.md#子-work-的中断与恢复)继续。
-- 普通创建仍按所在机器的 system 和项目信任规则；她不加载项目资源，自动打开她不代表给项目授信。
-- 人设、称呼、语言风格和工作约定均来自可编辑的 persona.md / notes.md。出厂示例只在 persona.md 不存在时写一次；Worker 不再在已编辑的人设后追加一段固定工作提示词。工具声明、记忆和每轮现状仍由实际能力和状态生成。
-- 官方客户端把常驻助手与普通 Work 分开；对话、状态与设置各自的入口见[助手身份、设置和扩展入口](official-client.md#助手身份设置和扩展入口)。工具可查看，扩展由 Main 本地文件管理，Dock tools 总开关保留；她没有的 Pi 操作不展示。旧 `assistant: true` Pi Work 仍按真实 runtime 保留 Pi 操作与身份小标。每次被叫醒后的回复各成一轮，不让后来的提醒折掉前一次答复。
+- Main 启动后由 Registry 自动确保默认助手在 `~/.aludock/assistant`。全局显示名来自 `assistant.settings.displayName`，默认 `alu`，独立于 Work 的会话标题；Host 经既有 `session.info_changed` 发布显示名，所有客户端读同一事实。名字读取不阻塞 Worker 启动：助手服务每次就绪时，Host 同步仍在册的记忆来源并读取名字；失败保留已知名，Host 停止时退订并取消读取。常驻本身不调用模型；仅消息、提醒等实际事件叫醒她。
+- 升级时只有本机 catalog 的旧 `assistant: true` 记录参与默认助手选择，取最近使用的一份，其余旧记录改为普通 Pi Work。新注册的 `assistant: "registered"` 不参与。Main 改作 SubHost 时不接续助手及其子树，保留会话文件和记忆库。
+- 不再广告 `instance.assistant.v1`；`instance.create` 和目录默认里的 `assistant: true` 仍会被拒绝，`dock_create` 不提供该参数。官方新建页继续按已有能力信息判断，因此连旧 Host 的原有选择仍可用，连新 Host 不出现选择。
+- [`assistant.workspaces.v1`](../client-integration.md#按标签接入助手)（#705）在 `instance.ensure` 增加注册分支。已有的全局 key 认领和串行化机制不变，`existingKeyOwner` 同时处理本机和远端命中。新建使用独立的 Main 绝对目录，排除默认工作区和保存默认资料的状态目录。助手重开时重新核对目录，不把工作区的身份交给另一个路径。客户端按返回的 Work ID 发普通会话请求；助手也可用 `session.new`，见 [runtime](runtime.md#个人助手)。
+- 带标签助手离线时仍可按 key 找回。主动 Stop 或移除不再拉起，释放标签和目录，收回本机和跨机子 Work；同名再注册的 Work 不继承以前的记忆写入选择。临时故障和同一 Main 重启保留原 Work 和选择。
+- 默认助手停止后保留 catalog 记录与同一个 Work ID，Host 打开新的 Worker 接续对话。`instance.stop` 仍返回旧 Worker 的 stopped 回执，正常重开在答复前完成；客户端保留选中的她，操作后刷新一次以绑定新 Worker。重开失败会说明原因、保留记录并重试，不把普通 Work 一起卡住。
+- 默认助手的 Worker 出错后 Host 同样自动恢复，重试从 1 秒退避到最多 30 秒；旧进程是否已退出不确定时不能开第二个。Host 退出先取消恢复，再停止 Worker。她不能被 forget/prune 删除。单独停止她或她的 Worker 出错会收掉她的子 Work。Main 或 SubHost 异常退出时，受影响的子 Work 保留原关系，按[中断恢复](instance.md#子-work-的中断与恢复)继续。
+- 普通创建仍按所在机器的 system 和项目信任规则；打开助手不授信项目、不自动加载编码 Work 的项目配置。
+- 人设、称呼、语言风格和工作约定均来自可编辑的 persona.md / notes.md。默认助手只在缺少 persona.md 时写入出厂示例；带标签的助手缺少该文件时读取出厂示例，不主动写文件；Worker 不再在已编辑的人设后追加一段固定工作提示词。工具声明、记忆和每轮现状仍由实际能力和状态生成。
+- 官方客户端把助手与普通 Work 分开；对话、状态与设置各自的入口见[助手身份、设置和扩展入口](official-client.md#助手身份设置和扩展入口)。工具可查看，扩展由 Main 本地文件管理，Dock tools 总开关保留；她没有的 Pi 操作不展示。旧 `assistant: true` Pi Work 仍按真实 runtime 保留 Pi 操作与身份小标。每次被叫醒后的回复各成一轮，不让后来的提醒折掉前一次答复。
 
 **助手资料（`assistant.v1`，只有 Main 提供）**
 
-请求都不带 `hostId`，由所连的 Main 回答。DTO 与 parser 定义在 `src/core/assistant.ts`，`protocol.ts` 复用。
+请求都不带 `hostId`，由所连的 Main 回答。客户端的工作区、预览、文档和 `handoff` 指向默认助手，记忆、时间线、历史与整理设置是共享的。DTO 与 parser 定义在 `src/core/assistant.ts`，`protocol.ts` 复用。
 
 - `assistant.info {}` → `{workspacePath,maxDocumentBytes,maxMemoryChars,maxEpisodeChars,extraction?}`：她在 Main 上的工作区，一份文档的字节上限，一条记忆和时间线一行的长度上限（UTF-16 单位，现在是 1,000 和 300），以及后台整理记忆的现状 `extraction {state,model?,waitingSessions,skippedParts?,lastRunAt?,lastError?,retryAt?}`。`state` 为 `off`（没选模型，不整理）、`idle`、`working` 或 `failed`（`lastError` 是给主人看的原因，`retryAt` 自动再试）；`waitingSessions` 是还有新说的话没读的对话数；`skippedParts` 是这个模型读不成、先跳过的对话段数（回答看不懂，或对这一段的调用反复失败而模型本身答得出话），换了模型会重读；`lastError` 在 `idle` 时也可能有，说明上次有一段被跳过。
 - `assistant.preview {}` → `{text,loadedAt}`：助手 Work 现在取开头会载入的全文，以及这份内容生成的时间。
@@ -414,16 +416,17 @@ Host 的 `SystemService` 由 Registry 持有，Host 的 system API 复用同一�
 - `assistant.document.set {operationId,document,text,baseRevision}` → `{document,text,revision}`：整份替换，沿用 operation ledger。`baseRevision` 不是当前版本时返回 `assistant_document_changed`，内容不变；超过 `MAX_ASSISTANT_DOCUMENT_BYTES`（256 KiB）返回 `assistant_document_too_large`。她用工具按原文替换一段时，找不到原文为 `assistant_edit_not_found`，原文出现不止一次为 `assistant_edit_ambiguous`。
 - `assistant.search {query?,from?,to?,cursor?,limit}` → `{hits,nextCursor?}`：按关键词、时间或两者一起搜她经历过的对话。`query` 按空白分成几个词，全部出现才算命中；三个字及以上的词不分大小写，一两个字的词只有英文字母不分大小写；`from`/`to` 是时间范围，只写日期时按 Main 的本地日，`to` 含当天；没有 `query` 时必须给时间范围，列出这段时间里的全部条目。结果从新到旧，`limit` 最多 50，`nextCursor` 续读下一页。每条命中是 `{session,entryId,at,kind,snippet}`，`snippet` 是命中处前后最多 400 个 UTF-16 单位的原文（含省略号）。
 - `assistant.context {sessionId,entryId,before,after}` → `{session,entries,hasBefore,hasAfter}`：从这条往前读同一分支上的 `before` 条、往后读 `after` 条（各最多 50），`entries` 按时间从早到晚、包含这一条；放不进一条记录时从远处少给，`hasBefore`/`hasAfter` 说明两头还有没有。找不到这一条返回 `assistant_entry_not_found`。搜索或读前后文从提问起（含排队）15 秒没有结果时返回 `assistant_query_timeout`；读取队列已满时直接返回可重试的 `assistant_busy`。
-- `session` 是 `{sessionId,sessionFile?,cwd?,name?,workId?,machine?,startedAt,lastAt}`：`workId` 是说这句话时那个 Work 的 Main ID（那个 Work 可能已经停止），`machine` 是机器名；搜索命中里是这一条自己的，前后文里是最后一条的。助手相关的回答按 Protocol V2 的规矩忽略不认识的字段。条目 `{entryId,parentId?,at,kind,text,toolName?,toolCalls?,truncated?,workMessage?}` 的 `kind` 为 `user | assistant | tool_result | bash | summary | notice | work`。`work` 包括其他 Work 的来信和 `dock_watch` 通知，来信可带同一份 `workMessage` 来源，不计作主人发言；助手自己的回复带她调用的工具名和参数（各截到 2,000 字符），超过 32,000 字符的正文截断并标 `truncated`，原文仍在 Agent 自己的会话文件里。
+- `session` 是 `{sessionId,assistantKey?,sessionFile?,cwd?,name?,workId?,machine?,startedAt,lastAt}`：`assistantKey` 是原对话的标签（旧回复缺省为默认助手）；`workId` 是说这句话时那个 Work 的 Main ID（那个 Work 可能已经停止），`machine` 是机器名；搜索命中里是这一条自己的，前后文里是最后一条的。助手相关的回答按 Protocol V2 的规矩忽略不认识的字段。条目 `{entryId,parentId?,at,kind,text,toolName?,toolCalls?,truncated?,workMessage?}` 的 `kind` 为 `user | assistant | tool_result | bash | summary | notice | work`。`work` 包括其他 Work 的来信和 `dock_watch` 通知，来信可带同一份 `workMessage` 来源，不计作主人发言；助手自己的回复带她调用的工具名和参数（各截到 2,000 字符），超过 32,000 字符的正文截断并标 `truncated`，原文仍在 Agent 自己的会话文件里。
 - `assistant.memory.list {query?,topic?,state?,resident?,author?,from?,to?,cursor?,limit}` → `{memories,nextCursor?}`：她的记忆，按记下的先后从新到旧（最近新记住的就是第一页），`limit` 最多 100。`state` 省略时只列在用的（`active`），也可列 `retired`（作废）或 `forgotten`（忘掉）。`query` 按空白分词、全部出现才算命中。`from`/`to` 按说起的时间（`saidAt`）筛，写法和 `assistant.search` 一样。
 - `assistant.memory.get {id}` → `{memory,history}`：一条记忆和它最近 50 次改动（从新到旧，`{at,author,action,text?}`）。
 - `assistant.memory.add {operationId,topic,text,resident,sources?}` → `memory`：主人新写一条；`sources` 是 `{sessionId,entryId}`，指向记录过的对话，找不到时返回 `assistant_entry_not_found`。
 - `assistant.memory.update {operationId,id,revision,text?,topic?,resident?,state?}` → `memory`：改写、换分类、设常驻、作废（`retired`）、忘掉（`forgotten`）或恢复（`active`）。`revision` 不是当前版本时返回 `assistant_memory_changed`，什么都不改；编号不存在返回 `assistant_memory_not_found`；要忘掉的那条已经合并进一条仍在用的记忆时返回 `assistant_memory_merged`（说明合并进了哪一条，什么都不改），因为只忘掉它，同样的事还留在合并后的那条里。主人设置常驻与否（即使和原来一样）后，后台不再改这一条的常驻设置。
-- `assistant.settings.get {}`、`assistant.settings.set {operationId,displayName?,extractionModel?,extractionSpeed?,handoff?}` → `{displayName?,extractionModel?,extractionSpeed?,handoff?}`：省略的字段保留原值。`displayName` 是 Main 持久化的全局显示名字，不改人设或会话；旧 Host 没有字段时不提供改名控件。`extractionSpeed` 默认 standard，独立于聊天速度。`extractionModel` 是整理记忆用的模型 `{provider,id}`；`null` 停止整理（对话仍记录，选回模型时补读），换模型后重读之前跳过的段。
+- `assistant.settings.get {}`、`assistant.settings.set {operationId,displayName?,extractionModel?,extractionSpeed?,handoff?,memorySource?}` → `{displayName?,extractionModel?,extractionSpeed?,handoff?,memorySources?}`：省略的字段保留原值。`displayName` 是 Main 持久化的全局显示名字，不改人设或会话；旧 Host 没有字段时不提供改名控件。`extractionSpeed` 默认 standard，独立于聊天速度。`extractionModel` 是整理记忆用的模型 `{provider,id}`；`null` 暂停后台任务，选回模型时只补读仍在参与范围内的对话，换模型后重试范围内跳过的段。
+- `memorySource: {id,enabled}` 只改一项，`memorySources: string[]` 返回全部已选 ID，空数组表示全不选。默认助手用 `default`，带标签助手用本次注册的 Work ID。Main 从当前 catalog 核对目标，移除时取消在途选择，并通知助手服务撤销失效来源。内部 `sync_sources` 在服务每次就绪时先核对仍在册的来源，再启动后台读取，不阻塞聊天或 Stop。来源只筛选原话，见 [runtime](runtime.md#个人助手)。
 - `handoff` 是 `{startTokens,keepRecentTokens,prompt}`：两个 token 数可为 `null`（自动）或正整数，两项都手填时保留量须小于启动值。`prompt` 是完整可编辑写作要求，出厂正文只在 core 定义一次，Main 返回并保存在 SQLite meta。旧 Host 不返回此项时客户端显示不支持。整理沿用当前聊天模型，Worker 根据当前模型的窗口计算实际采用值，见 [runtime](runtime.md#个人助手)。
 - 扩展配置已从 `assistant.settings` 移到 Main 助手工作区的 `extensions.json`；迁移保留旧参数与数据目录，文件冲突不覆盖用户文件。Worker 装载工具、命令和 Skill 声明，Host 不解释扩展业务配置；详情见[助手扩展 API](../agent/assistant-tool-extensions.md)。
-- `assistant.reorganize {operationId,extractionModel}` → `{extractionModel,retiredMemories,removedLines}`：主人用这个模型从头整理。后台整理出、主人和她都没碰过的记忆作废（记成后台作废的，`author: extraction`；能在已作废里逐条恢复），后台写的、主人和她都没手动改过的时间线行删掉（改过之后又被提炼延长的也算改过；随被忘掉的记忆一起收起的行留着，记忆恢复时照常回来；删掉的行号不再给新行用，客户端或会话里还拿着旧行号的改动不会落到新行上），所有对话从头重读，模型同时设成整理用的模型；主人或她写过、改过的记忆和行，以及主人定过是否常驻的记忆都留着。
-- 记忆 `memory` 是 `{id,topic,text,resident,state,author,createdAt,updatedAt,saidAt,revision,sources,sourceCount,supersededBy?}`。`topic` 为 `owner`（主人这个人）、`preferences`（喜好和习惯）、`relationship`（他们之间）、`events`（经历过的事）、`self`（她自己）；`resident` 为每次读取对话开头时都载入，否则只在她查的时候用；`author` 是最近一次改动的来源：`extraction`（从对话提炼）、`dreaming`（后台整理）、`assistant`（她在对话里改的）、`owner`（主人改的，客户端的改动都算主人的）；`saidAt` 是这件事被说起的时间：出处里最早一句的时间，没有出处才是写下的时间（`createdAt` 是提炼或写下的时间，不是事情的时间）；`sources` 是最早的至多 20 处出处 `{sessionId,entryId,at}`，共 `sourceCount` 处；`supersededBy` 是它被合并进去的那条。被忘掉的记忆不再载入，它的出处在搜索里也找不到，读前后文时只显示“这一条主人让我忘掉了”；她对这些出处的回答、之后给这段对话写的摘要同样读不到，覆盖这些话的时间线行也一起忘掉；恢复后都回来（期间被单独恢复或忘掉过的行按那次的决定）。别处另外提到同一件事的原话不受影响。被忘掉的，以及主人或她作废的记忆，后台重读对话时不会再记一遍。
+- `assistant.reorganize {operationId,extractionModel}` → `{extractionModel,retiredMemories,removedLines}`：主人用这个模型从头整理。有出处且能从当前范围完整重建、主人和她都没碰过的自动记忆作废（记成后台作废的，`author: extraction`；能在已作废里逐条恢复），当前范围内后台写的、主人和她都没手动改过的时间线行删掉（改过之后又被提炼延长的也算改过；随被忘掉的记忆一起收起的行留着，记忆恢复时照常回来；删掉的行号不再给新行用，客户端或会话里还拿着旧行号的改动不会落到新行上），只从头重读当前范围内的原话，模型同时设成整理用的模型；主人或她写过、改过的记忆和行，以及主人定过是否常驻的记忆都留着。
+- 记忆 `memory` 是 `{id,topic,text,resident,state,author,createdAt,updatedAt,saidAt,revision,sources,sourceCount,supersededBy?}`。`topic` 为 `owner`（主人这个人）、`preferences`（喜好和习惯）、`relationship`（他们之间）、`events`（经历过的事）、`self`（她自己）；`resident` 为每次读取对话开头时都载入，否则只在她查的时候用；`author` 是最近一次改动的来源：`extraction`（从对话提炼）、`dreaming`（后台整理）、`assistant`（她在对话里改的）、`owner`（主人改的，客户端的改动都算主人的）；`saidAt` 是这件事被说起的时间：出处里最早一句的时间，没有出处才是写下的时间（`createdAt` 是提炼或写下的时间，不是事情的时间）；`sources` 是最早的至多 20 处出处 `{sessionId,entryId,at,assistantKey?}`，标签属于原话而非记忆，共 `sourceCount` 处；`supersededBy` 是它被合并进去的那条。被忘掉的记忆不再载入，它的出处在搜索里也找不到，读前后文时只显示“这一条主人让我忘掉了”；她对这些出处的回答、之后给这段对话写的摘要同样读不到，覆盖这些话的时间线行也一起忘掉；恢复后都回来（期间被单独恢复或忘掉过的行按那次的决定）。别处另外提到同一件事的原话不受影响。被忘掉的，以及主人或她作废的记忆，后台重读对话时不会再记一遍。
 - `assistant.timeline.list {query?,from?,to?,state?,cursor?,limit}` → `{episodes,nextCursor?}`：她的时间线，一行是一个会话里的一段，写那段时间他们在做什么、聊什么，按开始时间从新到旧，`limit` 最多 100。`from`/`to` 的写法和 `assistant.search` 一样，列出和这段时间有重叠的行；`query` 按空白分词、全部出现才算命中；`state` 省略时只列在用的（`active`），也可列 `forgotten`。
 - `assistant.timeline.get {id}` → `episode`。
 - `assistant.timeline.update {operationId,id,revision,text?,state?}` → `episode`：改写一行、忘掉（`forgotten`）或恢复（`active`）。`revision` 不是当前版本时返回 `assistant_episode_changed`，什么都不改；编号不存在返回 `assistant_episode_not_found`。主人改过的行，后台不再改。

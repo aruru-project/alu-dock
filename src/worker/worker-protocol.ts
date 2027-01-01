@@ -572,7 +572,11 @@ export function validateUiCapabilityArgs(capability: WorkerCapability, raw: unkn
       else { keys("op", "request"); record(args.request, "Model request"); }
       return;
     }
-    case "dock.assistant": keys("request"); parseAssistantRequest(args.request); return;
+    case "dock.assistant":
+      keys("request", "inputMs");
+      optionalNonNegativeInteger(args.inputMs, "Assistant input time");
+      parseAssistantRequest(args.request);
+      return;
     case "ui.select": keys("title", "options", "optionsMeta"); boundedString(args.title, 4_096, "Dialog title", true); stringArray(args.options, 256, 16_000, "Dialog options"); validateDialogOptions(args.optionsMeta); return;
     case "ui.confirm": keys("title", "message", "optionsMeta"); boundedString(args.title, 4_096, "Dialog title", true); boundedString(args.message, 16_000, "Dialog message", true); validateDialogOptions(args.optionsMeta); return;
     case "ui.input": keys("title", "placeholder", "optionsMeta"); boundedString(args.title, 4_096, "Dialog title", true); optionalString(args.placeholder, 4_096); validateDialogOptions(args.optionsMeta); return;
@@ -722,7 +726,7 @@ function parseAgentInvokeContext(raw: unknown): AgentInvokeContext {
   const value = record(raw, "Worker Agent invoke context");
   if (value.type === "command" || value.type === "defer_to_host" || value.type === "force_queue" || value.type === "host_queue") {
     const carriesQueueAvailability = value.type === "command" || value.type === "defer_to_host";
-    exactKeys(value, carriesQueueAvailability ? ["type", "attachments", "queueAvailable"] : ["type", "attachments"], "Worker Agent invoke context");
+    exactKeys(value, carriesQueueAvailability ? ["type", "attachments", "queueAvailable"] : ["type", "attachments", "acceptedAtMs"], "Worker Agent invoke context");
     if (carriesQueueAvailability && typeof value.queueAvailable !== "boolean") throw new Error("Worker command queue availability is invalid");
     if (value.attachments !== undefined && (!Array.isArray(value.attachments) || value.attachments.length > 32)) throw new Error("Worker attachments must be a bounded array");
     const attachments = value.attachments === undefined
@@ -736,8 +740,7 @@ function parseAgentInvokeContext(raw: unknown): AgentInvokeContext {
         queueAvailable: value.queueAvailable as boolean,
       };
     }
-    if (value.type === "force_queue") return { type: "force_queue", ...(attachments === undefined ? {} : { attachments }) };
-    return { type: "host_queue", ...(attachments === undefined ? {} : { attachments }) };
+    return { type: value.type, acceptedAtMs: nonNegativeInteger(value.acceptedAtMs, "Queue acceptance time"), ...(attachments === undefined ? {} : { attachments }) };
   }
   if (value.type === "session_reload") {
     exactKeys(value, ["type", "workerConfig"], "Worker reload context");

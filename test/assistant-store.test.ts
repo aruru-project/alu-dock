@@ -130,6 +130,45 @@ test("the assistant's memory pages through many rows without gaps, keeps a burst
   assert.equal(first.hasBefore, false);
 });
 
+// #705: an early migration changed the tables but left the old layout number until
+// another assistant was used. These are the affected tables and one memory from RC18.
+test("upgrading a single assistant keeps the original words and memory sources on the first open and on restart", async context => {
+  const root = await mkdtemp(join(tmpdir(), "alu-assistant-upgrade-"));
+  context.after(() => rm(root, { recursive: true, force: true }));
+  const path = join(root, "memory.sqlite");
+  const old = new DatabaseSync(path);
+  old.exec(`
+    CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+    INSERT INTO meta VALUES ('schema','1');
+    CREATE TABLE sessions (session_id TEXT PRIMARY KEY, session_file TEXT, cwd TEXT, name TEXT, work_id TEXT, machine TEXT,
+      started_at TEXT, started_ms INTEGER, last_at TEXT, last_ms INTEGER, through_entry_id TEXT, extracted_through INTEGER, waiting_chars INTEGER, recorded_ms INTEGER);
+    INSERT INTO sessions VALUES ('old',NULL,'/owner',NULL,'original',NULL,'2026-12-01T11:00:00.000Z',1796122800000,'2026-12-01T11:00:00.000Z',1796122800000,'abc',0,5,1796122800000);
+    CREATE TABLE entries (id INTEGER PRIMARY KEY, session_id TEXT, entry_id TEXT, parent_id TEXT, at TEXT, at_ms INTEGER, work_id TEXT, machine TEXT,
+      work_message TEXT, kind TEXT, text TEXT, tool_name TEXT, tool_calls TEXT, truncated INTEGER, search_text TEXT, forgotten INTEGER, UNIQUE(session_id,entry_id));
+    INSERT INTO entries VALUES (1839229747200000,'old','abc',NULL,'2026-12-01T11:00:00.000Z',1796122800000,'original',NULL,NULL,'user','喜欢青苹果',NULL,NULL,0,'喜欢青苹果',0);
+    CREATE TABLE memories (id INTEGER PRIMARY KEY, topic TEXT, text TEXT, resident INTEGER, state TEXT, author TEXT, created_at TEXT,
+      updated_at TEXT, revision INTEGER, superseded_by INTEGER, resident_fixed INTEGER, said_at TEXT, said_ms INTEGER);
+    INSERT INTO memories VALUES (1,'preferences','喜欢青苹果',1,'active','owner','2026-12-01T11:00:01.000Z','2026-12-01T11:00:01.000Z',1,NULL,1,'2026-12-01T11:00:00.000Z',1796122800000);
+    CREATE TABLE memory_sources (memory_id INTEGER, entry_row INTEGER, PRIMARY KEY (memory_id,entry_row)) WITHOUT ROWID;
+    INSERT INTO memory_sources VALUES (1,1839229747200000);
+  `);
+  old.close();
+  for (let open = 0; open < 2; open++) {
+    const store = new AssistantStore(path);
+    try {
+      const version = store.connection.prepare("SELECT value FROM meta WHERE key = 'schema'").get();
+      assert.equal(version?.value, "2");
+      assert.deepEqual(store.memorySources(), ["default"]);
+      const memory = new AssistantMemories(store.connection).get("1").memory;
+      assert.equal(memory.text, "喜欢青苹果");
+      assert.equal(memory.sources[0]?.assistantKey, "default");
+      const original = store.context({ sessionId: "old", entryId: "abc", before: 0, after: 0 });
+      assert.equal(original.entries[0]?.text, "喜欢青苹果");
+      assert.equal(original.session.workId, "original");
+    } finally { store.close(); }
+  }
+});
+
 // Data-layer review of 2026-11-07: a memory written by a newer Dock is refused and left exactly as it was.
 test("a memory whose layout this Dock does not know is left untouched", async (context) => {
   const root = await mkdtemp(join(tmpdir(), "alu-assistant-store-"));

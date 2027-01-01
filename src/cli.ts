@@ -12,6 +12,7 @@ import { humanListWidth, renderHumanInstanceList, selectHumanInstanceList } from
 import { ControlClientError, DockClient } from "./control/dock-client.js";
 import { DockHost } from "./control/dock-host.js";
 import { DockRegistry, type InstanceFactory } from "./control/dock-registry.js";
+import { assistantStateDirectory } from "./control/assistant-workspaces.js";
 import { AttachmentService } from "./control/attachment-service.js";
 import { AttachmentStorageState, attachmentStorageStateRoot } from "./control/attachment-storage-state.js";
 import { ModelVisibilityService, ModelVisibilityStore, modelVisibilityStateRoot } from "./control/model-visibility.js";
@@ -321,7 +322,7 @@ async function serve(socketPath: string, socketExplicit: boolean, args: string[]
     assistantWorkspace = workspacePath;
     const { getAgentDir } = await import("@earendil-works/pi-coding-agent");
     const service = new AssistantServiceProcess({
-      directory: join(dirname(catalogPath), "assistant"), workspacePath, agentDir: managedPiAgentDir ?? getAgentDir(),
+      directory: assistantStateDirectory(catalogPath), workspacePath, agentDir: managedPiAgentDir ?? getAgentDir(),
       ...(modelService === undefined ? {} : { models: modelService }),
     });
     assistantService = service;
@@ -758,7 +759,7 @@ function parseServeOptions(args: string[]): ServeOptions {
 async function backupAssistantCommand(args: string[]): Promise<void> {
   if (args.length !== 1 || args[0]!.startsWith("-")) throw new Error("assistant:backup requires one new directory: aludock assistant:backup DIRECTORY");
   const { backupAssistant } = await import("./assistant/backup.js");
-  const backup = await backupAssistant(join(dirname(defaultCatalogPath()), "assistant"), args[0]!);
+  const backup = await backupAssistant(assistantStateDirectory(defaultCatalogPath()), args[0]!);
   const saved = [
     ...(backup.documents.includes("persona") ? ["persona"] : []),
     ...(backup.documents.includes("notes") ? ["notes"] : []),

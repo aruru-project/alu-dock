@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { readFile, writeFile } from "node:fs/promises";
+import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import test from "node:test";
 
@@ -93,6 +93,92 @@ test("what she hears becomes a memory and a timeline line her next session start
   const again = await memory.request(3);
   assert.ok(JSON.stringify(again.body.messages).includes("主人：我不吃香菜，以后点外卖记得避开。"), "The conversation is read again from its start");
   again.text(JSON.stringify({ changes: [], timeline: [{ do: "add", text: "聊外卖。", from: [1] }] }));
+});
+
+// #705 review: a follow-up queued during the trial was read after the owner ticked the box.
+test("a trial message still waiting for a reply stays searchable but out of the next memory pass", { timeout: 60_000 }, async context => {
+  const team = await startNativeTeam(context, ["chat", "reader"], {
+    prefix: "alu-queued-trial-", assistant: true, modelService: true, assistantTiming: { idleMs: 0, tickMs: 100 },
+  });
+  const { chat, reader } = team.providers;
+  const client = await team.startHost();
+  const cwd = join(team.root, "stories");
+  await mkdir(cwd);
+  const { instance } = await client.ensureAssistant("故事", cwd);
+  await client.prompt(instance.id, "先试一试慢慢讲。");
+  const first = await chat.request(0);
+  const later = await client.prompt(instance.id, "试用时排队的绿鲸。", "followUp");
+  assert.equal(later.receipt.queued, true);
+  await waitFor(() => Date.now() > Date.parse(later.receipt.acceptedAt), "The trial and selection must have distinct times");
+  await client.setAssistantSettings({ memorySource: { id: instance.id, enabled: true } });
+  // The tool was requested by the trial turn, but the model's reply arrives after opt-in.
+  first.tools({ id: "trial", name: "assistant_memory", arguments: { action: "add", text: "试用时写入", topic: "preferences" } });
+  (await chat.request(1)).text("慢慢讲的开场。");
+  const followUp = await chat.request(2);
+  assert.match(JSON.stringify(followUp.body.messages), /绿鲸/u);
+  followUp.text("绿鲸的故事。");
+  await settled(client, instance.id);
+  await client.prompt(instance.id, "接下来讲月亮。");
+  (await chat.request(3)).text("月亮升起来了。");
+  await settled(client, instance.id);
+  assert.equal((await client.assistantMemories()).memories.length, 0);
+  assert.equal((await client.assistantSearch("试用时排队")).hits[0]?.session.assistantKey, "故事");
+
+  await client.setAssistantSettings({ extractionModel: { provider: "reader", id: "fixture" } });
+  const reading = await reader.request(0);
+  const words = JSON.stringify(reading.body.messages);
+  assert.match(words, /接下来讲月亮/u);
+  assert.doesNotMatch(words, /绿鲸|慢慢讲/u);
+  reading.text(JSON.stringify({ changes: [], timeline: [{ do: "add", text: "一起讲月亮。", from: [1] }] }));
+  await waitFor(async () => (await client.assistantTimeline()).episodes.length === 1, "No timeline entry");
+  // #705: Stop used to hide the selection but still erase and rebuild the timeline from these words.
+  await client.stop(instance.id);
+  const rebuilt = await client.reorganizeAssistant({ provider: "reader", id: "fixture" });
+  assert.equal(rebuilt.removedLines, 0);
+  assert.equal((await client.assistantInfo()).extraction?.waitingSessions, 0);
+  assert.equal((await client.assistantTimeline()).episodes[0]?.session.assistantKey, "故事");
+});
+
+// #705 review: a queued report crossed opt-in, and a second report between tool steps
+// incorrectly gave the assistant permission to save the owner's earlier trial question.
+test("each report keeps its arrival time without changing which owner request the assistant is answering", { timeout: 60_000 }, async context => {
+  const team = await startNativeTeam(context, ["chat", "child", "reader"], {
+    prefix: "alu-report-trial-", assistant: true, modelService: true, assistantTiming: { idleMs: 0, tickMs: 100 },
+  });
+  const { chat, child, reader } = team.providers;
+  const client = await team.startHost();
+  const cwd = join(team.root, "travel");
+  await mkdir(cwd);
+  const { instance } = await client.ensureAssistant("旅途", cwd);
+  await client.prompt(instance.id, "请查一下车次，再记住我喜欢坐靠窗的位置。");
+  (await chat.request(0)).tools({ id: "task", name: "dock_spawn", arguments: {
+    name: "查车次", task: "查车次。", model: { provider: "child", id: "fixture" },
+  } });
+  const before = await child.request(0), checking = await chat.request(1);
+  before.tools({ id: "first", name: "dock_send", arguments: { message: "查到了去程票。", done: false } });
+  const after = await child.request(1);
+  await client.setAssistantSettings({ memorySource: { id: instance.id, enabled: true } });
+  checking.tools({ id: "look", name: "assistant_memory", arguments: { action: "list" } });
+  const first = await chat.request(2);
+  assert.match(JSON.stringify(first.body.messages), /去程票/u);
+  after.tools({ id: "second", name: "dock_send", arguments: { message: "查到了回程票。", done: false } });
+  await child.request(2);
+  first.tools({ id: "more", name: "assistant_memory", arguments: { action: "list" } });
+  const second = await chat.request(3);
+  assert.match(JSON.stringify(second.body.messages), /回程票/u);
+  second.tools({ id: "add", name: "assistant_memory", arguments: { action: "add", topic: "preferences", text: "喜欢靠窗。" } });
+  (await chat.request(4)).text("车次查到了。");
+  await settled(client, instance.id);
+  assert.equal((await client.assistantMemories()).memories.length, 0);
+  assert.equal((await client.assistantSearch("去程票")).hits[0]?.kind, "work");
+  await client.setAssistantSettings({ extractionModel: { provider: "reader", id: "fixture" } });
+  const reading = await reader.request(0);
+  const words = JSON.stringify(reading.body.messages);
+  assert.match(words, /回程票/u);
+  assert.doesNotMatch(words, /去程票|靠窗/u);
+  reading.text(JSON.stringify({ changes: [], timeline: [{ do: "add", text: "查到了回程票。", from: [1] }] }));
+  await waitFor(async () => (await client.assistantTimeline()).episodes.length === 1, "No report on the timeline");
+  await client.setAssistantSettings({ extractionModel: null });
 });
 
 // Card #295: what the owner tells her to remember in a conversation is kept at once with where he

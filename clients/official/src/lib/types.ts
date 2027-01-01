@@ -45,6 +45,8 @@ export interface Work {
   parentId?: string
   /** Opened as the personal assistant: it loads her persona and memory. Fixed at creation. */
   assistant?: true
+  /** Main's registered label. Older assistants can have an unrelated ordinary key. */
+  assistantKey?: string
   id: string
   hostId?: string
   key?: string
@@ -161,6 +163,7 @@ export interface HostSummary {
   supportsCreateDirectory?: boolean
   supportsPersistent?: boolean
   supportsModelCapabilities?: boolean
+  supportsAssistantWorkspaces?: boolean
   state: string
   hostEpoch: string
   dockVersion: string
@@ -806,8 +809,18 @@ export interface AssistantExtractionStatus {
 }
 /** The model that makes her memories; without one nothing is made. */
 export interface AssistantHandoffSettings { startTokens: number | null; keepRecentTokens: number | null; prompt: string }
-export interface AssistantSettings { displayName?: string; extractionModel?: ModelRef; extractionSpeed?: ModelSpeedTier; handoff?: AssistantHandoffSettings }
-export interface AssistantSettingsEdit { displayName?: string; extractionModel?: ModelRef | null; extractionSpeed?: ModelSpeedTier; handoff?: AssistantHandoffSettings }
+export interface AssistantSettings {
+  displayName?: string
+  extractionModel?: ModelRef
+  extractionSpeed?: ModelSpeedTier
+  handoff?: AssistantHandoffSettings
+  /** Selected sources: "default" or a registered Work ID. Empty opts every workspace out. */
+  memorySources?: string[]
+}
+export interface AssistantSettingsEdit extends Omit<AssistantSettings, 'extractionModel' | 'memorySources'> {
+  extractionModel?: ModelRef | null
+  memorySource?: { id: string; enabled: boolean }
+}
 /** Starting over: how many memories the background made went among the retired, and how many of its timeline lines were removed. */
 export interface AssistantReorganizeResult { extractionModel: ModelRef; retiredMemories: number; removedLines: number }
 export type AssistantMemoryTopic = 'owner' | 'preferences' | 'relationship' | 'events' | 'self' | Unrecognized
@@ -816,7 +829,7 @@ export type AssistantMemoryState = 'active' | 'retired' | 'forgotten' | Unrecogn
 /** Who made the latest change; the client's changes are the owner's. */
 export type AssistantMemoryAuthor = 'extraction' | 'dreaming' | 'assistant' | 'owner' | Unrecognized
 export type AssistantMemoryAction = 'added' | 'rewritten' | 'moved' | 'resident' | 'query_only' | 'retired' | 'forgotten' | 'restored' | 'merged' | Unrecognized
-export interface AssistantMemorySource { sessionId: string; entryId: string; at: string }
+export interface AssistantMemorySource { assistantKey?: string; sessionId: string; entryId: string; at: string }
 export interface AssistantMemory {
   id: string
   topic: AssistantMemoryTopic
@@ -875,6 +888,7 @@ export interface AssistantDocument { document: AssistantDocumentName; text: stri
 /** `work`: what another Work said to her, never the owner's words. */
 export type AssistantEntryKind = 'user' | 'assistant' | 'tool_result' | 'bash' | 'summary' | 'notice' | 'work' | Unrecognized
 export interface AssistantSessionInfo {
+  assistantKey?: string
   sessionId: string
   cwd?: string
   name?: string

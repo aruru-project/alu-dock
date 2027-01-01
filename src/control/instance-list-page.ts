@@ -1,5 +1,16 @@
+import { DEFAULT_ASSISTANT_KEY } from "../core/assistant.js";
 import type { InstanceSnapshot } from "../core/managed-instance.js";
 import type { ListResult } from "./protocol.js";
+
+/** Keep the existing newest-first order, but put the default in the first assistant
+ * slot. Clients through RC18 use the first assistant in the list for the owner's chat. */
+export function orderInstanceList(items: InstanceSnapshot[]): InstanceSnapshot[] {
+  items.sort((left, right) => right.createdAt.localeCompare(left.createdAt) || right.id.localeCompare(left.id));
+  const first = items.findIndex(item => item.assistant);
+  const main = items.findIndex(item => item.assistantKey === DEFAULT_ASSISTANT_KEY && item.hostId === undefined);
+  if (first >= 0 && main > first) items.splice(first, 0, ...items.splice(main, 1));
+  return items;
+}
 
 /** The single serialized-byte pagination algorithm for local and merged instance lists. */
 export function boundedInstanceListPage(input: {
