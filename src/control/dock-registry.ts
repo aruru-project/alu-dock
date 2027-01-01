@@ -711,7 +711,7 @@ export class DockRegistry implements LocalDockToolsHostPort {
     const owner = this.sessionFileReferences(sessionFile).find(work => work.id !== ownerId && reservesSessionFile(work));
     if (owner) {
       if (owner.lifecycle === "active" || owner.lifecycle === "stopping") throw new InstanceBusyError(owner.id, "use persisted session");
-      if (owner.assistant) throw new ProtocolValidationError("instance_busy", "这段对话仍是助手当前的会话。请从工作列表继续该助手，或在助手中用 New 后再恢复旧对话。");
+      if (owner.assistant) throw new ResourceContentError("助手还在使用这段对话。请从工作列表继续该助手；要用普通 Work 恢复这段对话，请先在助手里用 New 开始新会话。");
       throw new Error("This session belongs to an interrupted child Work. Resume that Work from its parent or the Hub.");
     }
     const pending = this.sessionFileClaims.get(sessionFile);
@@ -1531,9 +1531,10 @@ export class DockRegistry implements LocalDockToolsHostPort {
     this.assertCatalogReady();
     this.catalog.assertWritable();
     if (this.catalogMaintenancePending || this.reopenInFlight.has(instanceId)) throw new InstanceBusyError(instanceId, "forget");
+    let family: CatalogInstanceRecord[];
     this.catalogMaintenancePending = true;
     try {
-      const family = await this.catalog.removeWithInterruptedChildren(instanceId, {
+      family = await this.catalog.removeWithInterruptedChildren(instanceId, {
         kind: "instance.forget",
         // The atomic rename may have removed the record even if durability
         // acknowledgement fails; never invite an automatic destructive retry.
@@ -1546,27 +1547,30 @@ export class DockRegistry implements LocalDockToolsHostPort {
           throw new InstanceForgetRejectedError(instanceId, record.lifecycle);
         }
       });
-      const removed = family[0];
-      if (!removed) throw new InstanceNotFoundError(instanceId);
-      // A crashed child Work's own child Works may still be retiring: until they are, a Stop of a Work above
-      // it still finds it and waits for them (card #674). The record is gone at once either way.
-      const instance = this.instances.get(instanceId);
-      const retiring = instance === undefined ? undefined : this.childRetirements.get(instance);
-      if (retiring === undefined) this.instances.delete(instanceId);
-      else {
-        this.departed.add(instance!);
-        void retiring.then(() => { if (this.instances.get(instanceId) === instance) this.instances.delete(instanceId); });
-      }
-      const ids = this.settleRetiredFamily(family);
-      const tagged = removed.assistant === "registered";
-      this.notifyCatalogRemoval(ids, tagged);
-      // An interrupted assistant may have no live Worker to trigger retireChildren.
-      if (tagged && !retiring) await this.remoteChildren?.retire(removed.id);
-      await this.cleanupObservationForForgottenTargets(ids);
-      return { forgottenId: removed.id, previousLifecycle: removed.lifecycle as "stopped" | "host_lost" | "runtime_error" };
     } finally {
+      // Only the catalog removal conflicts with other Works' Continue or Remove.
       this.catalogMaintenancePending = false;
     }
+    const removed = family[0];
+    if (!removed) throw new InstanceNotFoundError(instanceId);
+    // A crashed child Work's own child Works may still be retiring: until they are, a Stop of a Work above
+    // it still finds it and waits for them (card #674). The record is gone at once either way.
+    const instance = this.instances.get(instanceId);
+    const retiring = instance === undefined ? undefined : this.childRetirements.get(instance);
+    if (retiring === undefined) this.instances.delete(instanceId);
+    else {
+      this.departed.add(instance!);
+      void retiring.then(() => { if (this.instances.get(instanceId) === instance) this.instances.delete(instanceId); });
+    }
+    const ids = this.settleRetiredFamily(family);
+    const tagged = removed.assistant === "registered";
+    this.notifyCatalogRemoval(ids, tagged);
+    // An interrupted assistant may have no live Worker to trigger retireChildren.
+    await Promise.all([
+      this.cleanupObservationForForgottenTargets(ids),
+      tagged && !retiring ? this.remoteChildren?.retire(removed.id) : undefined,
+    ]);
+    return { forgottenId: removed.id, previousLifecycle: removed.lifecycle as "stopped" | "host_lost" | "runtime_error" };
   }
 
   async pruneStopped(operationId: string, limit = 1_000): Promise<{ forgottenIds: string[]; hasMore: boolean }> {

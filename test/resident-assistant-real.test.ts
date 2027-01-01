@@ -315,7 +315,9 @@ test("stopping or removing a tagged assistant releases its place, not its histor
   // #705 review: resuming the current recovery file in place let ordinary
   // replies become assistant history when the interrupted Work came back.
   const file = (await client.status(second.id)).executor.sessionFile!;
-  await assert.rejects(client.adopt(file), { code: "instance_busy" });
+  await assert.rejects(client.adopt(file), { code: "resource_unavailable" });
+  const plainWork = await trustOnce(trust => client.create(cwd, "Writer", "writer", trust));
+  await assert.rejects(client.switchSession(plainWork.id, file), { code: "resource_unavailable" });
   await client.forget(second.id);
   const { instance: ordinary } = await trustOnce(trust => client.adopt(file, "plain", "resume-released", trust));
   assert.equal(ordinary.executor.kind, "pi-sdk");
