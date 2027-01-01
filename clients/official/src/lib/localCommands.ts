@@ -33,8 +33,8 @@ export const localControlCommands: readonly LocalControlCommand[] = [
   { id: 'resources', name: controlCommandNames.resources, label: 'Loaded Resources', keywords: '资源 diagnostics skill context', description: '打开 Project Status 的资源与诊断', section: 'resources' },
 ]
 
-/** Present only for Main's resident assistants. Older Main versions keep one continuous conversation. */
-interface AssistantControls { displayName: string; workspaces: boolean }
+/** New depends on Host support; restarting in place depends on the selected Work. */
+interface AssistantControls { displayName: string; workspaces: boolean; restart: boolean }
 
 export function controlSectionAvailable(section: ControlSection, assistant?: AssistantControls): boolean {
   if (!assistant) return true
@@ -53,10 +53,8 @@ export function workControlCommands(assistant?: AssistantControls): readonly Loc
   if (!assistant) return localControlCommands
   return localControlCommands.filter(command => controlCommandAvailable(command.name, assistant)).map(command => {
     if (command.section === 'new-session') return { ...command, description: '空白对话，历史可查，记忆、提醒和委托保留' }
-    if (command.name === 'stop') return { ...command, label: `重启${assistant.displayName || '助手'}`, description: '打断当前回复、停止她的子 Work；对话和记忆保留' }
-    if (command.name === 'reload') return { ...command, label: '刷新助手（Reload）', description: assistant.workspaces
-      ? '重读当前设定、记忆和扩展，保留对话'
-      : '重新读入人设、手写设定、记忆和工具扩展，对话接着原来的' }
+    if (command.name === 'stop' && assistant.restart) return { ...command, label: `重启${assistant.displayName || '助手'}`, description: '打断当前回复、停止她的子 Work；对话和记忆保留' }
+    if (command.name === 'reload') return { ...command, label: '刷新助手（Reload）', description: '重新读入人设、手写设定、记忆和工具扩展，对话接着原来的' }
     if (command.name === 'tools') return { ...command, label: '她能用的工具', description: '查看实际注册的工具、扩展来源和可用状态' }
     if (command.section === 'compact-session') return { ...command, label: '立即整理对话', description: '现在就把较早的对话整理成交接记录，不等对话变长' }
     if (command.name === 'resources') return { ...command, label: '扩展和 Skills', description: '查看她加载的工具扩展、Skills 和加载问题' }

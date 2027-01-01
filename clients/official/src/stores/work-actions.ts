@@ -6,7 +6,7 @@ import {
 import { currentConnectionCall, requireConnectionContext } from '../lib/hostResult'
 import { subhostMachineName } from '../lib/machines'
 import { replyLost } from '../lib/operationBinding'
-import { isResidentAssistant, stopCanStart, stopConfirmationText, stoppedResultIsCorrelated } from '../lib/uiBoundaries'
+import { canForgetWork, isAssistantWork, isDefaultAssistant, stopCanStart, stopConfirmationText, stoppedResultIsCorrelated } from '../lib/uiBoundaries'
 import { userErrorMessage as errorMessage } from '../lib/userError'
 import type { MachineDto, Work } from '../lib/types'
 import { useAppStore } from './app'
@@ -167,15 +167,16 @@ export const useWorkActionsStore = defineStore('work-actions', () => {
     const capturedHost = app.connectionContext
     if (!isTauri || !capturedHost || !stopCanStart(work, workMutating.value) || !work) return false
     const feedbackScope = captureFeedback(false)
-    if (!await page.askConfirm(isResidentAssistant(work) ? `重启${work.displayName || '助手'}？` : '停止当前工作？', stopConfirmationText(work))) return false
+    const restart = isDefaultAssistant(work)
+    if (!await page.askConfirm(restart ? `重启${work.displayName || '助手'}？` : '停止当前工作？', stopConfirmationText(work))) return false
     if (!feedbackMatches(feedbackScope) || !app.contextMatches(capturedHost) || selected.value?.id !== work.id || !stopCanStart(selected.value, false)) return false
     pendingWorkActions.value.add(feedbackScope.identity)
-    reportAction(isResidentAssistant(work) ? captureFeedback() : feedbackScope, isResidentAssistant(work) ? `正在重启${work.displayName || '助手'}，对话和记忆保留。` : null, 'notice')
+    reportAction(restart ? captureFeedback() : feedbackScope, restart ? `正在重启${work.displayName || '助手'}，对话和记忆保留。` : null, 'notice')
     try {
       const result = await stopWork(work.id, app.captureOperationTarget(capturedHost, work.id))
       if (!app.contextMatches(capturedHost)) return false
       if (!stoppedResultIsCorrelated(result, work.id)) throw new Error('停止结果和这个 Work 对不上，请看一下它现在的状态。')
-      if (isResidentAssistant(work)) {
+      if (restart) {
         // Stop retires her old process, not her Work. Main restarts her with the same conversation.
         observation.acceptWork(result.instance, capturedHost)
         void observation.refreshCurrent()
@@ -259,10 +260,10 @@ export const useWorkActionsStore = defineStore('work-actions', () => {
 
   async function forgetSelectedWork() {
     const work = selected.value
-    if (!isTauri || !work || isResidentAssistant(work) || !['stopped', 'host_lost', 'runtime_error'].includes(work.lifecycle) || workMutating.value) return
+    if (!isTauri || !work || !canForgetWork(work) || workMutating.value) return
     const capturedHost = requireConnectionContext(app)
     const feedbackScope = captureFeedback(false)
-    if (!await page.askConfirm('从列表移除这条历史记录？')) return
+    if (!await page.askConfirm(isAssistantWork(work) ? `从列表移除“${work.displayName}”？` : '从列表移除这条历史记录？')) return
     if (!feedbackMatches(feedbackScope)) return
     pendingWorkActions.value.add(feedbackScope.identity)
     reportAction(feedbackScope, null)
@@ -369,17 +370,17 @@ export const useWorkActionsStore = defineStore('work-actions', () => {
 
   const groupedWorks = computed(() => {
     const groups: Record<'current' | 'continue' | 'history', Work[]> = { current: [], continue: [], history: [] }
-    // Each resident has a separate child tree; a child may have children of its own.
+    // Each assistant has a separate child tree; a child may have children of its own.
     const children = (parent: Work): Work[] => app.works.filter(work => work.parentId === parent.id).flatMap(withChildren)
     function withChildren(parent: Work): Work[] { return [parent, ...children(parent)] }
     for (const work of app.works) {
-      if (!work.parentId && !isResidentAssistant(work)) groups[workGroup(work)].push(...withChildren(work))
+      if (!work.parentId && !isAssistantWork(work)) groups[workGroup(work)].push(...withChildren(work))
     }
     // A failed cleanup must stay visible even after its parent retired.
     const listedIds = new Set(app.works.map(work => work.id))
     for (const child of app.works.filter(work => work.parentId && !listedIds.has(work.parentId))) groups.current.push(...withChildren(child))
     return [
-      ...app.residentAssistants.map(parent => ({ id: `assistant:${parent.id}`, title: `${parent.displayName || '助手'}的子工作`, works: children(parent) })),
+      ...app.assistantWorks.map(parent => ({ id: `assistant:${parent.id}`, title: `${parent.displayName || '助手'}的子工作`, works: children(parent) })),
       { id: 'current', title: '当前工作', works: groups.current },
       { id: 'continue', title: '可以继续', works: groups.continue },
       { id: 'history', title: '历史工作', works: groups.history },

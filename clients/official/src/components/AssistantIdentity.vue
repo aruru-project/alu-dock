@@ -14,7 +14,7 @@ watch(() => app.connectionContext, () => { void assistant.loadIdentity() }, { im
 <template>
   <section v-if="!identity.read || identity.current !== null" class="assistant-identity" aria-labelledby="assistant-display-name">
     <h4 id="assistant-display-name">显示名字</h4>
-    <p class="assistant-status">这个名字保存在 Main，所有客户端共用。{{ app.supportsAssistantWorkspaces ? '其他助手会在名字后显示各自的标签。' : '' }}</p>
+    <p class="assistant-status">这个名字保存在 Main，所有客户端共用。{{ app.hasMultipleAssistants ? '其他助手会在名字后显示各自的标签。' : '' }}</p>
     <form v-if="identity.current !== null" @submit.prevent="assistant.saveIdentity()">
       <label for="assistant-name-input">名字</label>
       <div class="assistant-identity-field">

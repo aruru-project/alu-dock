@@ -1,15 +1,26 @@
 import type { ConversationBootstrap, ConnectionContext, StopResult, Work } from './types'
 
-/** Older Pi Works can also carry the assistant role; only this runtime is kept alive by Main. */
-export function isResidentAssistant(work: Pick<Work, 'executor'> | null | undefined): boolean {
+export const DEFAULT_ASSISTANT_KEY = 'default'
+
+/** Older Pi Works can carry an assistant marker without running in assistant mode. */
+export function isAssistantWork(work: Pick<Work, 'executor'> | null | undefined): boolean {
   return work?.executor.kind === 'dock-assistant'
+}
+
+/** Only the default is kept running by Main. Older Hosts omit its label. */
+export function isDefaultAssistant(work: Work | null | undefined): boolean {
+  return isAssistantWork(work) && (work?.assistantKey ?? DEFAULT_ASSISTANT_KEY) === DEFAULT_ASSISTANT_KEY
+}
+
+export function canForgetWork(work: Work): boolean {
+  return !isDefaultAssistant(work) && ['stopped', 'host_lost', 'runtime_error'].includes(work.lifecycle)
 }
 
 export function thinkingLabel(work?: Work | null): string {
   if (work?.lifecycle !== 'active') return '—'
   const { persistent, thinkingLevel } = work.executor
   if (persistent?.enabled && persistent.overridesThinking) {
-    return `${isResidentAssistant(work) ? '普通' : '压缩'} ${thinkingLevel || '—'}`
+    return `${isAssistantWork(work) ? '普通' : '压缩'} ${thinkingLevel || '—'}`
   }
   return thinkingLevel || '—'
 }
@@ -111,7 +122,8 @@ export function workPresence(
 }
 
 export function stopConfirmationText(work: Work): string {
-  if (isResidentAssistant(work)) return `这会打断${work.displayName || '助手'}当前的回复，停止她派出去的所有子 Work，并清空排队消息。Main 会重新启动她，对话和记忆保留，此设备上的草稿也保留。`
+  if (isDefaultAssistant(work)) return `这会打断${work.displayName || '助手'}当前的回复，停止她派出去的所有子 Work，并清空排队消息。Main 会重新启动她，对话和记忆保留，此设备上的草稿也保留。`
+  if (isAssistantWork(work)) return `这会停止“${work.displayName}”和她的子 Work，清空排队消息，并从列表移除。原对话仍可搜索，已有记忆保留。再用同一标签注册会新建 Work。`
   return `停止整个 Work“${work.displayName}”？\n\n这会停止共享 Work、当前运行，并清空所有客户端已经获准的 Queue 项目。此设备上的本地草稿会保留。此操作不同于“中止当前回复”。`
 }
 

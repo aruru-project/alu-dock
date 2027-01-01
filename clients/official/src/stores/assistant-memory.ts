@@ -1,6 +1,7 @@
 import { defineStore } from 'pinia'
 import { computed, reactive, watch } from 'vue'
-import { DEFAULT_ASSISTANT_KEY, excerpt, memoryResidentLabel, memoryTopicLabel } from '../lib/assistant'
+import { DEFAULT_ASSISTANT_KEY } from '../lib/uiBoundaries'
+import { excerpt, memoryResidentLabel, memoryTopicLabel } from '../lib/assistant'
 import { useConversationReading } from '../lib/assistantReading'
 import {
   addAssistantMemory, getAssistantMemory, getAssistantSettings, listAssistantMemories, reorganizeAssistant, setAssistantSettings, updateAssistantMemory,
@@ -354,7 +355,7 @@ export const useAssistantMemoryStore = defineStore('assistant-memory', () => {
     const entry = sources.get(app.activeConnectionId ?? '')
     const enabled = entry?.enabled
     if (!enabled) return []
-    return app.residentAssistants.map(work => {
+    return app.assistantWorks.map(work => {
       const key = work.assistantKey ?? DEFAULT_ASSISTANT_KEY
       const change = entry.changes.get(key)
       return {

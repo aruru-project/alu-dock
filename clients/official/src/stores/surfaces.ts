@@ -1,7 +1,7 @@
 import { defineStore } from 'pinia'
 import { computed, nextTick, onScopeDispose, ref, shallowReactive, watch } from 'vue'
 import { controlSectionAvailable, type ControlSection } from '../lib/localCommands'
-import { isResidentAssistant } from '../lib/uiBoundaries'
+import { isAssistantWork, isDefaultAssistant } from '../lib/uiBoundaries'
 import type { DeliverableDto } from '../lib/types'
 import { useAppStore } from './app'
 import { useExtensionUiStore } from './extension-ui'
@@ -27,8 +27,8 @@ export const useSurfacesStore = defineStore('surfaces', () => {
   const questionHidden = computed(() => currentQuestionView.value === 'hidden')
   const extensionActive = () => !!extensionUi.activeRequest && !questionHidden.value
   const selected = computed(() => app.selectedWork)
-  const assistantControls = computed(() => selected.value && isResidentAssistant(selected.value)
-    ? { displayName: selected.value.displayName, workspaces: app.supportsAssistantWorkspaces }
+  const assistantControls = computed(() => selected.value && isAssistantWork(selected.value)
+    ? { displayName: selected.value.displayName, workspaces: app.supportsAssistantWorkspaces, restart: isDefaultAssistant(selected.value) }
     : undefined)
   watch(() => extensionUi.controller?.handle, (handle) => {
     if (!handle) restoreDocumentTitle()
@@ -394,9 +394,7 @@ export const useSurfacesStore = defineStore('surfaces', () => {
       return `当前：${model ? `${model.provider}/${model.id}` : '—'}`
     }
     if (assistantControls.value) {
-      if (section === 'reload-session') return assistantControls.value.workspaces
-        ? '重新读入这个助手工作区的设定和共享记忆，对话接着原来的。'
-        : '重新读入人设、手写设定和记忆，对话接着原来的。'
+      if (section === 'reload-session') return '重新读入人设、手写设定和记忆，对话接着原来的。'
       if (section === 'tools') return '她可以读文件、附件和记忆，管理提醒；Dock 工具由顶栏的总开关控制。'
       if (section === 'resources') return '她的模型、对话用量和已提供的工具'
     }

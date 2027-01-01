@@ -19,13 +19,13 @@ import { useSavedSessionPages } from '../lib/savedSessions'
 import MarkdownDocumentSurface from './MarkdownDocumentSurface.vue'
 import SavedSessionList from './SavedSessionList.vue'
 import type { CompactionPromptTemplatesResult, SessionReloadResult, SavedSession, SessionTree, Work } from '../lib/types'
-import { isResidentAssistant } from '../lib/uiBoundaries'
+import { isAssistantWork } from '../lib/uiBoundaries'
 import { useAppStore } from '../stores/app'
 
 type SessionMode = 'sessions' | 'tree' | 'new-session' | 'rename-session' | 'compact-session' | 'reload-session'
 const props = defineProps<{ work: Work; mode: SessionMode; compactionPending: boolean }>()
 const app = useAppStore()
-const residentAssistant = computed(() => isResidentAssistant(props.work))
+const residentAssistant = computed(() => isAssistantWork(props.work))
 const emit = defineEmits<{
   finished: []
   compact: [customInstructions?: string]

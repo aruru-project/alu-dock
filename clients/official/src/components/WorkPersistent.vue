@@ -3,7 +3,7 @@ import { computed, onUnmounted, ref } from 'vue'
 import { setPersistent } from '../lib/bridge'
 import { currentConnectionCall } from '../lib/hostResult'
 import type { Work } from '../lib/types'
-import { isResidentAssistant, persistentTime } from '../lib/uiBoundaries'
+import { isAssistantWork, persistentTime } from '../lib/uiBoundaries'
 import { userErrorMessage } from '../lib/userError'
 import { useAppStore } from '../stores/app'
 import { useObservationStore } from '../stores/observation'
@@ -57,7 +57,7 @@ async function toggle() {
         <div v-if="mode.waitingUntil" class="timing">等待至 {{ persistentTime(mode.waitingUntil) }} · 有消息可提前唤醒</div>
         <div v-if="mode.deadline" class="timing">本轮预算至 {{ persistentTime(mode.deadline) }}</div>
       </template>
-      <span v-if="mode.overridesThinking">{{ mode.enabled ? '主对话使用持续模式。' : '开启后只接管主对话的思考强度。' }}{{ isResidentAssistant(work) ? '普通对话' : '内置压缩和普通对话' }}用 {{ work.executor.thinkingLevel || '—' }}。</span>
+      <span v-if="mode.overridesThinking">{{ mode.enabled ? '主对话使用持续模式。' : '开启后只接管主对话的思考强度。' }}{{ isAssistantWork(work) ? '普通对话' : '内置压缩和普通对话' }}用 {{ work.executor.thinkingLevel || '—' }}。</span>
       <span v-else>持续模式不改变思考档位。</span>
     </template>
     <span v-else>当前工作不支持持续模式。请换一个模型，或更新这台机器上的 Dock。</span>

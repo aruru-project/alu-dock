@@ -6,7 +6,7 @@ import { FileText, Monitor, Plus, RefreshCw, Settings, Waypoints, WifiOff } from
 import { openDesktopHostLog, openDesktopTui } from '../lib/bridge'
 import { copyPlainText } from '../lib/clipboard'
 import type { Work } from '../lib/types'
-import { isResidentAssistant } from '../lib/uiBoundaries'
+import { canForgetWork, isAssistantWork, isDefaultAssistant } from '../lib/uiBoundaries'
 import dockIconUrl from '../../../../assets/icon.svg'
 import { useAppStore } from '../stores/app'
 import { useHostStore } from '../stores/host'
@@ -23,9 +23,9 @@ const { desktopShell, desktopShellBusy } = storeToRefs(platform)
 const { retryDesktopHost, runDesktopShellAction } = platform
 const workActions = useWorkActionsStore()
 const { workMutating } = storeToRefs(workActions)
-const { reopenSelectedWork } = workActions
+const { forgetSelectedWork, reopenSelectedWork } = workActions
 function inactiveState(work: Work) {
-  if (isResidentAssistant(work)) {
+  if (isDefaultAssistant(work)) {
     if (work.lifecycle === 'stopping' || work.lifecycle === 'stopped') return { label: `正在重启${work.displayName || '助手'}`, message: 'Main 会重新启动她，对话和记忆保留。可以刷新状态查看进展。', action: '' }
     return { label: `暂时连不上${work.displayName || '助手'}`, message: '对话和记忆还在。可以刷新状态查看她是否已回来。', action: `重新启动${work.displayName || '助手'}` }
   }
@@ -131,6 +131,7 @@ async function copyDiagnostic(text: string) {
         <div v-if="app.error" class="alu-work-state-error" role="alert">状态没有刷新，下面可能不是最新情况。{{ app.error }}</div>
         <div class="alu-work-state-actions">
           <button v-if="selected.reopenable" class="alu-work-state-primary" :disabled="workMutating" @click="reopenSelectedWork()">{{ workMutating ? '正在继续…' : inactiveState(selected).action }}</button>
+          <button v-if="isAssistantWork(selected) && canForgetWork(selected)" class="alu-work-state-secondary" :disabled="workMutating" @click="forgetSelectedWork()">移除</button>
           <button class="alu-work-state-secondary" @click="app.workDrawerOpen = true">查看工作列表</button>
           <button class="alu-work-state-secondary" :disabled="app.loading" @click="app.load">{{ app.loading ? '正在刷新…' : '刷新状态' }}</button>
         </div>

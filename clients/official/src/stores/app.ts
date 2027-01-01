@@ -12,8 +12,7 @@ import {
 } from '../lib/localState'
 import type { AttachmentDto, PendingAttachmentSelection, BootstrapPayload, HostCatalog, HostConnectionProfile, ConnectionContext, MachinePlatform, Work } from '../lib/types'
 import { userErrorMessage as humanError } from '../lib/userError'
-import { draftAfterSubmit, isResidentAssistant } from '../lib/uiBoundaries'
-import { DEFAULT_ASSISTANT_KEY } from '../lib/assistant'
+import { draftAfterSubmit, isAssistantWork, isDefaultAssistant } from '../lib/uiBoundaries'
 import { prependRestoredQueue, attachmentsAfterSubmit } from '../lib/attachmentDraft'
 
 export const useAppStore = defineStore('app', () => {
@@ -45,10 +44,10 @@ export const useAppStore = defineStore('app', () => {
   const works = computed(() => payload.value?.works ?? [])
   const supportsAssistantWorkspaces = computed(() => !!payload.value?.host.supportsAssistantWorkspaces)
   // Main keeps these Works in the catalog even while their Worker is offline.
-  const isDefault = (work: Work) => !work.assistantKey || work.assistantKey === DEFAULT_ASSISTANT_KEY
-  const residentAssistants = computed(() => works.value.filter(isResidentAssistant)
-    .sort((left, right) => Number(isDefault(right)) - Number(isDefault(left))))
-  const defaultAssistant = computed(() => residentAssistants.value.find(isDefault))
+  const assistantWorks = computed(() => works.value.filter(isAssistantWork)
+    .sort((left, right) => Number(isDefaultAssistant(right)) - Number(isDefaultAssistant(left))))
+  const defaultAssistant = computed(() => assistantWorks.value.find(isDefaultAssistant))
+  const hasMultipleAssistants = computed(() => assistantWorks.value.length > 1)
   const selectedWork = computed<Work | null>(() =>
     works.value.find((work) => work.id === selectedWorkId.value) ?? null,
   )
@@ -604,7 +603,7 @@ export const useAppStore = defineStore('app', () => {
 
   return {
     catalog, localSelected, activeConnectionId, activeHost, connectionContext, payload, works, selectedWork, selectedWorkId,
-    supportsAssistantWorkspaces, residentAssistants, defaultAssistant,
+    supportsAssistantWorkspaces, assistantWorks, defaultAssistant, hasMultipleAssistants,
     currentDraft, currentAttachments, currentPendingAttachments, currentRestoredImageCount, hasRestoredImages, setRestoredImageCount, setPendingAttachments, completeAttachmentSelection, operationResultsReady, loading, error, hostUnreachable, needsPairing, workDrawerOpen,
     load, loadActive, refreshWorksQuietly, switchHost, connectLocal, saveLocalEndpoint, removeHost, removeOtherHost, contextMatches, applyHostProfile, applyWorkSnapshot, addCreatedWork, dropStoppedWork, removeWorkSnapshot, selectWork,
     operationWasApplied, retainAppliedOperations, confirmAppliedOperation, captureOperation, captureOperationTarget, captureHostOperation, nativeOperations, bindNativeOperation, forgetNativeOperation, shownFailures, failureShown, shownFailureReleased, applyReturnedDraft, restoreOperationQueue, appendOperationText, flushLocalState, setCurrentDraft, setCurrentAttachments, captureSubmitDraft, completeSubmitDraft, invalidateSubmitDraft, recentWorkspaces, rememberCreatedWorkspace,

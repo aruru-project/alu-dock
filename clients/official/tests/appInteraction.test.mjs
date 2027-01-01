@@ -131,6 +131,7 @@ const invoke = async (command, args = {}) => {
   if (command === 'abort_run') return abortNative(args)
   if (command === 'compact_session') return compactNative(args)
   if (command === 'stop_work') return stopNative(args)
+  if (command === 'forget_work') { extraListed = extraListed.filter(work => work.id !== args.instanceId); return }
   if (command === 'dequeue_messages') return dequeueNative(args)
   if (command === 'submit_message') return submitNative(args)
   if (command === 'start_pairing') return startPairingNative(args)
@@ -3947,7 +3948,7 @@ try {
     await type('/new'); await send()
     assert.deepEqual([sent('new_session').instanceId, sent('new_session').operationEditor.sessionId], ['default-assistant', 'chat'])
 
-    // #705 review: selecting the assistant before automatic recovery, then pressing
+    // #705 review: selecting the assistant before startup recovery, then pressing
     // Refresh, showed an empty chat without following the restored conversation.
     extraListed[0] = { ...fresh, lifecycle: 'host_lost', execution: 'unavailable', reopenable: true, ownerHostEpoch: undefined }
     await app.refreshWorksQuietly(); await settle()
@@ -3957,9 +3958,23 @@ try {
     await click('刷新状态')
     assert.equal(app.selectedWork?.lifecycle, 'active')
     assert.deepEqual(calls.slice(beforeRecovery).filter(call => call.command === 'start_conversation_follow').map(call => call.args.instanceId), ['studio-work'])
+    // Only Main's default assistant restarts in place. Stop retires a tagged Work,
+    // and an unavailable one can also be removed without having to start it first.
+    stopNative = args => {
+      extraListed = [main]
+      return { receipt: { operationId: args.operationId, alreadyStopped: false }, instance: atHost({ ...fresh, lifecycle: 'stopped', execution: 'unavailable', ownerHostEpoch: undefined }) }
+    }
+    await click('打开命令中心'); await click('Stop Work'); await click('确认')
+    assert.equal(sent('stop_work').instanceId, 'studio-work')
+    assert.deepEqual(all(drawer, item => item.props.class === 'alu-assistant-name').map(visibleText), ['小满'])
+    extraListed = [main, { ...studio, id: 'studio-again', lifecycle: 'runtime_error', execution: 'unavailable', reopenable: true, ownerHostEpoch: undefined }]
+    await app.refreshWorksQuietly(); await settle()
+    await click('打开小满 · studio的对话'); await click('移除'); await click('确认')
+    assert.equal(sent('forget_work').instanceId, 'studio-again')
+    assert.deepEqual(all(drawer, item => item.props.class === 'alu-assistant-name').map(visibleText), ['小满'])
     assistantNative = originalAssistant; submitNative = originalSubmit; runCatalogNative = originalRun
-    newSessionNative = undefined; bootstrapNative = undefined; modelNative = undefined; extraListed = []
-    console.log('PASS: the owner can chat, switch models and start fresh in a registered assistant, see its children and choose its contribution to shared memory')
+    stopNative = undefined; newSessionNative = undefined; bootstrapNative = undefined; modelNative = undefined; extraListed = []
+    console.log('PASS: registered assistants have separate chats, models, children and memory choices, and can be stopped and removed')
   }
 
   // #671: registered assistant commands use the existing runner and shortcuts;

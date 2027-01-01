@@ -23,7 +23,7 @@ import {
   type WorkspaceFileContext,
 } from '../lib/bridge'
 import { rasterImageUrl } from '../lib/rasterImage'
-import { isResidentAssistant } from '../lib/uiBoundaries'
+import { isAssistantWork } from '../lib/uiBoundaries'
 import { userErrorMessage } from '../lib/userError'
 import DirectoryBrowser from './DirectoryBrowser.vue'
 import ImageZoomSurface from './ImageZoomSurface.vue'
@@ -409,7 +409,7 @@ onBeforeUnmount(() => {
             <p>{{ work?.displayName }} · 根目录 <code>.</code></p>
           </div>
           <div class="workspace-header-actions">
-            <button v-if="isMobile && !isResidentAssistant(work)" type="button" class="workspace-toggle workspace-command-toggle" :aria-pressed="mobileCommand" aria-label="命令" @click="mobileCommand = !mobileCommand">
+            <button v-if="isMobile && !isAssistantWork(work)" type="button" class="workspace-toggle workspace-command-toggle" :aria-pressed="mobileCommand" aria-label="命令" @click="mobileCommand = !mobileCommand">
               <Terminal :size="16" />
             </button>
             <button type="button" class="workspace-toggle" :aria-pressed="showHidden" @click="showHidden = !showHidden">
@@ -483,7 +483,7 @@ onBeforeUnmount(() => {
             <div v-if="saveStatus" class="workspace-save-status" role="status">{{ saveStatus }}</div>
           </main>
 
-          <WorkspaceCommandArea v-if="!isResidentAssistant(work) && (!isMobile || mobileCommand)" :work="work" :ready="!!currentContext()" :mobile="isMobile" @close="$emit('close')" />
+          <WorkspaceCommandArea v-if="!isAssistantWork(work) && (!isMobile || mobileCommand)" :work="work" :ready="!!currentContext()" :mobile="isMobile" @close="$emit('close')" />
         </div>
       </section>
     </div>

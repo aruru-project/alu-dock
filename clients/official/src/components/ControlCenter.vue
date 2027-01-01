@@ -17,7 +17,7 @@ import { catalogSourceLabel, commandGoesToComposer, filterCatalogCommands, filte
 import { dockToolsState } from '../lib/dockTools'
 import { localControlCommands, workControlCommands, type ControlSection, type LocalControlCommand } from '../lib/localCommands'
 import { settingDescription, settingLabel, settingOptionLabel, settingValueLabel } from '../lib/settingLabels'
-import { formatContextUsage, isResidentAssistant, thinkingLabel, workPresence } from '../lib/uiBoundaries'
+import { formatContextUsage, isAssistantWork, thinkingLabel, workPresence } from '../lib/uiBoundaries'
 import SessionManager from './SessionManager.vue'
 import QuickButtonsEditor from './QuickButtonsEditor.vue'
 import ModelSpeedSetting from './ModelSpeedSetting.vue'
@@ -81,7 +81,7 @@ function rememberCommandScroll() {
   if (output) followingCommandOutput = output.scrollHeight - output.scrollTop - output.clientHeight <= 4
 }
 function showLatestCommandOutput() {
-  if (isResidentAssistant(props.work) && followingCommandOutput && commandOutput.value) commandOutput.value.scrollTop = commandOutput.value.scrollHeight
+  if (isAssistantWork(props.work) && followingCommandOutput && commandOutput.value) commandOutput.value.scrollTop = commandOutput.value.scrollHeight
 }
 watch(() => commandConsole.entries.length, () => { void nextTick(showLatestCommandOutput) })
 async function cancelCommand() {
@@ -97,7 +97,7 @@ async function cancelCommand() {
 }
 const presence = computed(() => workPresence(props.work))
 const thinkingOverridden = computed(() => props.work.executor.persistent?.enabled && props.work.executor.persistent.overridesThinking)
-const residentAssistant = computed(() => isResidentAssistant(props.work))
+const residentAssistant = computed(() => isAssistantWork(props.work))
 const handoffRetry = computed(() => workActions.handoffRetries.get(props.work.id))
 const emit = defineEmits<{
   section: [section: ControlSection]
@@ -821,7 +821,7 @@ function isCurrentModel(model: ModelInfo) {
 
     <section v-else-if="section === 'tools'" class="alu-select-panel">
       <div class="ui-dialog-search-wrap"><input v-model="toolSearch" class="ui-dialog-input ui-dialog-search" placeholder="搜索名称、内容或 ID…" @keydown="!residentAssistant && handleOptionKeydown($event, filteredTools, toggleTool)" /></div>
-      <p v-if="residentAssistant" class="alu-project-status-note">下面列出助手实际注册的工具。扩展由这个助手工作区内的 extensions.json 管理，修改后用 Reload 载入；每个扩展的加载结果见下方 Diagnostics。</p>
+      <p v-if="residentAssistant" class="alu-project-status-note">下面列出助手实际注册的工具。扩展由她工作区内的 extensions.json 管理，修改后用 Reload 载入；每个扩展的加载结果见下方 Diagnostics。</p>
       <div v-if="tools?.truncated" class="alu-project-status-note">{{ residentAssistant ? '工具列表未完整返回。' : '工具列表未完整返回，暂时不能切换工具。' }}</div>
       <div class="ui-dialog-options"><component :is="residentAssistant ? 'div' : 'button'" v-for="(tool, index) in filteredTools" :key="tool.name" :id="`cc-opt-${index}`" class="ui-dialog-option" :class="{ 'is-current': !residentAssistant && tool.active, 'is-cursor': !residentAssistant && optionCursor === index }" :disabled="residentAssistant ? undefined : !!pending || !!tools?.truncated" @click="!residentAssistant && toggleTool(tool)"><span class="ui-dialog-option-marker">{{ tool.active ? '●' : '•' }}</span><span class="ui-dialog-option-content"><span class="ui-dialog-option-top"><span class="ui-dialog-option-label">{{ tool.name }}</span><span v-if="tool.active" class="ui-dialog-option-badge">{{ residentAssistant ? '可用' : 'ACTIVE' }}</span></span><span class="ui-dialog-option-detail"><span>{{ tool.description }}</span><span v-if="tool.source" class="ui-dialog-option-meta">{{ tool.source.kind === 'extension' ? `extension / ${tool.source.package ?? '扩展'}` : '内置' }}</span></span></span></component></div>
     </section>

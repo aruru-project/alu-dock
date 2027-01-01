@@ -26,7 +26,7 @@ const { workMachineTag, isGrandchild, selectWork, stopSelectedWork, reopenFromLi
 const assistant = useAssistantStore()
 const assistantMemory = useAssistantMemoryStore()
 const assistantSearch = useAssistantSearchStore()
-const assistantRows = computed(() => app.residentAssistants.length ? app.residentAssistants
+const assistantRows = computed(() => app.assistantWorks.length ? app.assistantWorks
   : app.connectionContext && assistant.available ? [undefined] : [])
 function modeTag(work: Work) {
   const mode = work.executor.persistent

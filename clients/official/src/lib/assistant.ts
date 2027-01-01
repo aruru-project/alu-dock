@@ -1,3 +1,4 @@
+import { DEFAULT_ASSISTANT_KEY } from './uiBoundaries'
 import type {
   AssistantEntryKind, AssistantExtractionStatus, AssistantMemory, AssistantMemoryAction, AssistantMemoryAuthor,
   AssistantMemoryChange, AssistantMemoryState, AssistantMemoryTopic, AssistantSessionInfo,
@@ -20,8 +21,6 @@ export function assistantEntryLabel(kind: AssistantEntryKind, toolName?: string)
   if (kind === 'work') return '别的 Work'
   return '其他'
 }
-
-export const DEFAULT_ASSISTANT_KEY = 'default'
 
 /** Old records have no tag. Like the default assistant, leave their labels alone. */
 export function assistantSourceTag(key?: string) {

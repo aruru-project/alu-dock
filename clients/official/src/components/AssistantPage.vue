@@ -22,7 +22,7 @@ const search = useAssistantSearchStore()
 const { preview, info } = storeToRefs(assistant)
 const surfaces = useSurfacesStore()
 const { assistantSection: section } = storeToRefs(surfaces)
-const { defaultAssistant: assistantWork, supportsAssistantWorkspaces } = storeToRefs(app)
+const { defaultAssistant: assistantWork, hasMultipleAssistants } = storeToRefs(app)
 function openConversation() {
   if (!assistantWork.value) return
   app.selectWork(assistantWork.value.id)
@@ -76,7 +76,7 @@ onUnmounted(surfaces.onAssistantBack(() => {
       <span class="assistant-mark"><Sparkles :size="20" /></span>
       <div>
         <h2 id="assistant-title">{{ assistantWork?.displayName || '助手' }}</h2>
-        <p>{{ supportsAssistantWorkspaces ? '各助手共享记忆和对话搜索，分开聊天' : '助手一直住在 Main，对话、人设和记忆都留在这里' }}</p>
+        <p>{{ hasMultipleAssistants ? '各助手共享记忆和对话搜索，分开聊天' : '助手一直住在 Main，对话、人设和记忆都留在这里' }}</p>
       </div>
     </div>
     <button class="assistant-close" data-modal-initial aria-label="关闭" @click="emit('close')"><X :size="18" /></button>
@@ -101,7 +101,7 @@ onUnmounted(surfaces.onAssistantBack(() => {
 
       <template v-if="section === 'preview'">
         <div class="assistant-intro">
-          <h3>{{ supportsAssistantWorkspaces ? '默认助手 · 她会读到什么' : '她会读到什么' }}</h3>
+          <h3>{{ hasMultipleAssistants ? '默认助手 · 她会读到什么' : '她会读到什么' }}</h3>
           <p>下面是目前保存的人设、手写设定和记忆。到她的对话里点“刷新助手（Reload）”，她会重新读入这些内容，对话不会重来。</p>
         </div>
         <div class="assistant-toolbar">
@@ -115,7 +115,7 @@ onUnmounted(surfaces.onAssistantBack(() => {
 
       <template v-else-if="section === 'persona' || section === 'notes'">
         <div class="assistant-intro">
-          <h3>{{ supportsAssistantWorkspaces ? '默认助手 · ' : '' }}{{ section === 'persona' ? '人设' : '手写设定' }}</h3>
+          <h3>{{ hasMultipleAssistants ? '默认助手 · ' : '' }}{{ section === 'persona' ? '人设' : '手写设定' }}</h3>
           <p v-if="section === 'persona'">她是谁、怎么说话。保存后，到她的对话里点“刷新助手（Reload）”，她就会读到改动。</p>
           <p v-else>你写给她的设定和要记住的事。保存后，到她的对话里点“刷新助手（Reload）”，她就会读到改动。</p>
         </div>
@@ -147,7 +147,7 @@ onUnmounted(surfaces.onAssistantBack(() => {
       </template>
     </main>
   </div>
-  <p v-if="info" class="assistant-footnote">{{ supportsAssistantWorkspaces ? '默认助手工作区' : '她的工作区' }}：{{ info.workspacePath }}（Main）</p>
+  <p v-if="info" class="assistant-footnote">{{ hasMultipleAssistants ? '默认助手工作区' : '她的工作区' }}：{{ info.workspacePath }}（Main）</p>
 </template>
 
 <style scoped>

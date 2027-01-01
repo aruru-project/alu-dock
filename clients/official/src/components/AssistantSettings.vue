@@ -104,7 +104,7 @@ function choose(value: string) {
   <AssistantIdentity />
   <section v-if="app.supportsAssistantWorkspaces" class="assistant-setting" aria-labelledby="assistant-memory-sources">
     <h4 id="assistant-memory-sources">参与记忆提炼与整理的助手</h4>
-    <p class="assistant-setting-text">勾选后才开始提炼。未勾选期间的对话仍可搜索，不生成时间线，从头整理也不补读。带标签的助手未勾选时只能读取共享记忆。取消勾选保留已有记忆。</p>
+    <p class="assistant-setting-text">勾选后才开始提炼。未勾选期间的对话仍可搜索，不生成时间线，从头整理也不补读。取消勾选保留已有记忆。<template v-if="app.hasMultipleAssistants">带标签的助手未勾选时只能读取共享记忆，仍可修改自己的人设和手写设定。</template></p>
     <div v-for="source in memory.sourceOptions" :key="source.key" class="memory-source-choice">
       <label>
         <input type="checkbox" :aria-label="source.name" :checked="source.checked" :disabled="source.pending" @change="memory.chooseSource(source.key, ($event.target as HTMLInputElement).checked)" />
@@ -136,7 +136,7 @@ function choose(value: string) {
     <p v-else-if="settings.current && !settings.current.extractionModel" class="assistant-note is-warning" role="status">还没选模型，她不会从对话里自动记东西。选一个模型就会开始。</p>
     <div v-if="settings.current?.extractionModel || restart.state !== 'idle'" class="assistant-restart">
       <div v-if="restart.state === 'confirming'" class="assistant-restart-confirm" role="alertdialog" aria-labelledby="assistant-restart-what">
-        <p id="assistant-restart-what">她会用「{{ chosenLabel }}」重读参与整理的对话：后台整理出的记忆挪进「已作废」，可以一条条恢复；后台写的时间线清掉。你写过或改过的，和她按你吩咐记下的，都留着。</p>
+        <p id="assistant-restart-what">她会用「{{ chosenLabel }}」重读参与整理的对话，重写相应的自动时间线。能从这些对话完整重建的自动记忆会挪进「已作废」，可以逐条恢复。你写过或改过的，和她按你吩咐记下的，都留着。</p>
         <p>对话多的话要读一阵，读完之前她能查到的记忆还不全；用掉的额度大致和当初整理这些对话加起来差不多。</p>
         <div class="assistant-restart-actions">
           <button type="button" class="button primary" @click="memory.startOver()">从头整理</button>
@@ -169,7 +169,7 @@ function choose(value: string) {
   </section>
 
   <section class="assistant-setting" aria-labelledby="assistant-handoff-settings">
-    <h4 id="assistant-handoff-settings">{{ app.supportsAssistantWorkspaces ? '默认助手 · 滚动整理对话' : '滚动整理对话' }}</h4>
+    <h4 id="assistant-handoff-settings">{{ app.hasMultipleAssistants ? '默认助手 · 滚动整理对话' : '滚动整理对话' }}</h4>
     <p class="assistant-setting-text">对话变长时，用聊天模型整理较早的内容，保留最近的原话。原始记录不会删除。</p>
     <p v-if="handoffStatus" class="assistant-note is-warning" role="status">{{ handoffStatus }}</p>
     <button v-if="handoffStatus" type="button" class="button secondary" :disabled="handoffRetry?.pending" @click="retryHandoff">{{ handoffRetry?.pending ? '正在请求…' : '立即重试' }}</button>
