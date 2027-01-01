@@ -227,11 +227,18 @@ Main 自己维护默认助手。第三方客户端要用独立上下文、模型
 {"kind":"request","version":2,"requestId":"register-1","type":"instance.ensure","params":{"operationId":"open-story-1","key":"故事","cwd":"/srv/alu/story","assistant":true}}
 ```
 
-返回 `{created,instance}`。同一标签和实际目录再次请求返回同一个 Work，`created: false`。只查询、不创建时可以用 `instance.get_by_key {key}` 查找，返回 `{instance?}`。DockClient 的对应方法是 `ensureAssistant(key, cwd, operationId?)` 和 `getByKey(key)`。
+按插件这次要做的事选接口：
+
+| 目的 | Protocol V2 | DockClient |
+| --- | --- | --- |
+| 打开助手，没有就创建 | 上面的 `instance.ensure` | `client.ensureAssistant("故事", cwd)` 返回 `{created,instance}` |
+| 断线后只找回原 Work | `instance.get_by_key {"key":"故事"}` 返回 `{instance?}` | `client.getByKey("故事")` 返回实例或 `undefined` |
+
+同一标签还在使用时，带原目录再次注册会得到同一个 Work，`created: false`。**只想重连时，用 `get_by_key` 查询。** 主人停止后，再发起 `instance.ensure` 会创建新 Work。若查到的 `instance.id` 和断线前不同，说明标签已被复用，不要把旧会话的待发消息发给新 Work。
 
 - 注册只接受示例里的四个参数，不传 `hostId`、`workerConfig` 或目录默认。标签区分大小写，长度 1–128 个 UTF-16 单位，不含首尾空白、控制字符或未配对的代理项。`default` 留给 Main 的默认助手。标签已被普通 Work 使用、同一标签换目录、不同标签共用助手目录都会被拒绝，不会替换已有 Work。
 - 展示用 `instance.displayName`，聊天、换模型等操作使用 `instance.id`。识别助手看 `executor.kind === "dock-assistant"`，区分场景看 `assistantKey`。从 `instance.list` 里找 `assistantKey: "default"` 的助手；旧 Host 上没有这个字段的助手运行实例是默认助手。不要从普通 `key`、显示名或会话文件推断身份。
-- 找到 Work 不等于它正在运行。故障时按列表给出的 `reopenable` 和原 ID 继续，别改用另一个目录创建。断开客户端不停止 Work。主动 Stop 或移除带标签的助手后，原绑定解除，再注册得到新 ID；默认助手的 Stop 则是原地重启。普通 Work 创建方式不变，`instance.create` 和 `dock_create` 不负责注册助手。
+- 找到 Work 不等于它正在运行。故障时，若列表显示 `reopenable: true`，用 `instance.reopen`（`client.reopen(instance.id)`）继续原 Work。断开客户端不停止 Work。主动 Stop 或移除带标签的助手后，原绑定解除，再注册得到新 ID；默认助手的 Stop 则是原地重启。普通 Work 创建方式不变，`instance.create` 和 `dock_create` 不负责注册助手。
 
 ### 从头聊天与共享记忆
 
