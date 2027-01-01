@@ -63,7 +63,7 @@ async function main(): Promise<void> {
     const message = raw as { request?: unknown; source?: AssistantSource };
     return core.answer(parseAssistantRequest(message.request), parseAssistantSource(message.source), signal);
   }, stop);
-  extraction.start();
+  // Main starts background reading with sync_sources once it has loaded the Work list.
 }
 
 /** The default timing, or a test's shorter one. */

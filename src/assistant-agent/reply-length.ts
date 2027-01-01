@@ -1,25 +1,33 @@
-import { normalizeContext } from "@earendil-works/pi-ai";
-import { adjustMaxTokensForThinking, clampMaxTokensToContext, clampReasoning } from "@earendil-works/pi-ai/api/simple-options";
+import { hasApi, normalizeContext } from "@earendil-works/pi-ai";
+import { getGoogleBudget, resolveGoogleThinkingLevel, usesGoogleThinkingLevel } from "@earendil-works/pi-ai/api/google-shared";
+import { adjustMaxTokensForThinking, clampMaxTokensToContext, clampReasoning, clampThinkingBudgetToAnswerRoom, MIN_ANSWER_TOKENS } from "@earendil-works/pi-ai/api/simple-options";
 import type { ModelRuntime } from "@earendil-works/pi-coding-agent";
 
-/** This Work owns one runtime across New and Reload. Give Pi a budget before it builds
- * the request. A handoff, a summary rewrite or an extension's own call is not a chat turn. */
-export function configureReplyBudget(models: ModelRuntime, limitForSession: (id: string) => number | undefined): void {
-  const stream = models.streamSimple.bind(models);
-  models.streamSimple = (model, context, options) => {
-    const limit = options?.sessionId && limitForSession(options.sessionId);
+/** Budget only this Work's conversation. Handoffs, summary rewrites and calls
+ * made by extensions keep their own options. Pi builds the provider request. */
+export function limitReplies(stream: ModelRuntime["streamSimple"], limit: number, sessionId: () => string): ModelRuntime["streamSimple"] {
+  return (model, context, options) => {
     const ceiling = Math.min(model.maxTokens, options?.maxTokens ?? model.maxTokens);
-    if (!limit || limit >= ceiling) return stream(model, context, options);
+    if (options?.sessionId !== sessionId() || limit >= ceiling) return stream(model, context, options);
+    if (!options.reasoning) return stream(model, context, { ...options, maxTokens: limit });
 
-    const level = clampReasoning(options?.reasoning);
-    if (!level) return stream(model, context, { ...options, maxTokens: limit });
-
-    // Use one SDK allocation for both the shared ceiling and token-based thinking.
-    // The per-call model copy keeps transports that add thinking themselves inside it.
     const room = clampMaxTokensToContext(model, normalizeContext(context), ceiling);
-    const { maxTokens, thinkingBudget } = adjustMaxTokensForThinking(limit, room, level, options?.thinkingBudgets);
-    return stream({ ...model, maxTokens }, context, {
-      ...options, maxTokens, thinkingBudgets: { ...options?.thinkingBudgets, [level]: thinkingBudget },
-    });
+    // Pi's Gemini token budgets differ from the common table. Keep the model's
+    // own choice (including dynamic thinking) unless it would fill the response.
+    if ((hasApi(model, "google-generative-ai") || hasApi(model, "google-vertex")) && !usesGoogleThinkingLevel(model)) {
+      const level = resolveGoogleThinkingLevel(model, options.reasoning);
+      const budget = getGoogleBudget(model, level, options.thinkingBudgets);
+      if (budget >= 0) {
+        const available = clampThinkingBudgetToAnswerRoom(budget, room);
+        const thinkingBudgets = available < budget ? { ...options.thinkingBudgets, [clampReasoning(level)!]: available } : options.thinkingBudgets;
+        return stream(model, context, { ...options, maxTokens: Math.min(room, limit + budget), thinkingBudgets });
+      }
+    }
+    // Pi reserves this much answer room when splitting a shared ceiling. A smaller
+    // allowance would cut even minimal thinking below its supported budget.
+    const { maxTokens } = adjustMaxTokensForThinking(Math.max(limit, MIN_ANSWER_TOKENS), room, options.reasoning, options.thinkingBudgets);
+    // Some Pi transports add thinking to the supplied maxTokens. Limit the model
+    // for this call too so that they cannot add the same allowance twice.
+    return stream({ ...model, maxTokens }, context, { ...options, maxTokens });
   };
 }

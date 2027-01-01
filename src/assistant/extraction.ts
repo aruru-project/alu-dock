@@ -170,6 +170,7 @@ export class AssistantExtraction {
   ) {}
 
   start(): void {
+    if (!this.stopped) return;
     this.stopped = false;
     if (this.cancel.signal.aborted) this.cancel = new AbortController();
     this.schedule(0);

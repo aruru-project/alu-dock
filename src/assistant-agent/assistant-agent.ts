@@ -29,7 +29,6 @@ import {
 import { readAssistantWorkspace, registeredWorkspaceMatches, WORKSPACE_CHANGED } from "../assistant/workspace.js";
 import { ResourceContentError } from "../core/resource-content.js";
 import { SHARED_MEMORY_EDITS, DEFAULT_ASSISTANT_HANDOFF, DEFAULT_ASSISTANT_KEY, type AssistantWorkspaceOptions } from "../core/assistant.js";
-import { configureReplyBudget } from "./reply-length.js";
 import { ASSISTANT_EXTENSIONS_FILE } from "../assistant/extensions-config.js";
 import { ASSISTANT_CLIENT_IDENTITY } from "../core/assistant-identity.js";
 import { MAX_TEXT_CHARS } from "../core/instance-dto.js";
@@ -161,6 +160,7 @@ class AssistantAgent implements WorkerAgent {
   private readonly workTools: AgentTool[];
   private model: Model<Api> | undefined;
   private workspace: AssistantWorkspaceOptions = {};
+  private readonly stream: ModelRuntime["streamSimple"];
   private thinkingLevel: ThinkingLevel = "off";
   private runOperationId: string | undefined;
   private readonly queue: QueuedInput[] = [];
@@ -205,7 +205,7 @@ class AssistantAgent implements WorkerAgent {
     );
     this.workTools = this.dockTools();
     this.current = this.createConversation(session);
-    configureReplyBudget(models, id => id === this.session.getSessionId() ? this.workspace.maxReplyTokens : undefined);
+    this.stream = models.streamSimple.bind(models);
     const worksCheckpoint = this.restoreState(workRecovery);
     if (workRecovery) this.recoveredChildReceipts = this.desk.restoreReceipts(workRecovery, this.workReceipts, worksCheckpoint);
     this.unsubscribeCapabilities = host.modelCapabilities?.subscribe(() => this.engine.persistent.modelChanged());
@@ -290,7 +290,12 @@ class AssistantAgent implements WorkerAgent {
   async loadWorkspace(starting: boolean): Promise<void> {
     await this.checkWorkspace();
     try {
-      this.workspace = await readAssistantWorkspace(this.cwd);
+      const workspace = await readAssistantWorkspace(this.cwd);
+      if (workspace.maxReplyTokens !== this.workspace.maxReplyTokens) {
+        this.models.streamSimple = workspace.maxReplyTokens === undefined ? this.stream
+          : (await import("./reply-length.js")).limitReplies(this.stream, workspace.maxReplyTokens, () => this.session.getSessionId());
+      }
+      this.workspace = workspace;
     } catch (error) {
       // A third party's initial model must not silently fall back to another account.
       // A pre-existing, unrelated file cannot keep Main's default assistant from starting.

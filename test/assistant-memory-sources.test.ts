@@ -37,7 +37,7 @@ async function setup(context: TestContext, complete: ExtractionModel["complete"]
   const ask = async <R extends AssistantRequest>(request: R, source: AssistantSource = owner) =>
     parseAssistantResult(request, await core.answer(parseAssistantRequest(request), parseAssistantSource(source)));
   // The service receives Main's resolved identity, not a reusable plugin label.
-  const select = (enabled: boolean) => ask({ op: "settings_set", memorySource: { key: voice.workId, enabled } });
+  const select = (enabled: boolean) => ask({ op: "settings_set", memorySource: { id: voice.workId, enabled } });
   const say = (sessionId: string, entryId: string, text: string, source: AssistantSource, at = new Date(Date.now()).toISOString()) => ask({
     op: "record", session: { sessionId, cwd: "/work" }, throughEntryId: entryId, entries: [{ entryId, text, kind: "user", at }],
   }, source);
@@ -59,7 +59,7 @@ test("主人勾选新助手前它能搜原话、读记忆，勾选后才可写�
     { op: "timeline_update", id: "1", revision: 1, state: "forgotten" },
     { op: "settings_set", extractionModel },
     { op: "reorganize", extractionModel }] as const) await assert.rejects(ask(change, voice), { code: "invalid_request" });
-  await assert.rejects(ask({ op: "settings_set", memorySource: { key: "voice", enabled: true } }, {}), { code: "invalid_request" });
+  await assert.rejects(ask({ op: "settings_set", memorySource: { id: voice.workId, enabled: true } }, {}), { code: "invalid_request" });
   assert.deepEqual((await select(true)).memorySources, ["default", "voice-work"]);
   const written = await ask({ ...add, text: "主人喜欢睡前故事" }, voice);
   assert.deepEqual((await select(false)).memorySources, ["default"]);

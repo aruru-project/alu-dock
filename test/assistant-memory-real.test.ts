@@ -110,7 +110,7 @@ test("a trial message still waiting for a reply stays searchable but out of the 
   const later = await client.prompt(instance.id, "试用时排队的绿鲸。", "followUp");
   assert.equal(later.receipt.queued, true);
   await waitFor(() => Date.now() > Date.parse(later.receipt.acceptedAt), "The trial and selection must have distinct times");
-  await client.setAssistantSettings({ memorySource: { key: "故事", enabled: true } });
+  await client.setAssistantSettings({ memorySource: { id: instance.id, enabled: true } });
   // The tool was requested by the trial turn, but the model's reply arrives after opt-in.
   first.tools({ id: "trial", name: "assistant_memory", arguments: { action: "add", text: "试用时写入", topic: "preferences" } });
   (await chat.request(1)).text("慢慢讲的开场。");
@@ -131,6 +131,12 @@ test("a trial message still waiting for a reply stays searchable but out of the 
   assert.doesNotMatch(words, /绿鲸|慢慢讲/u);
   reading.text(JSON.stringify({ changes: [], timeline: [{ do: "add", text: "一起讲月亮。", from: [1] }] }));
   await waitFor(async () => (await client.assistantTimeline()).episodes.length === 1, "No timeline entry");
+  // #705: Stop used to hide the selection but still erase and rebuild the timeline from these words.
+  await client.stop(instance.id);
+  const rebuilt = await client.reorganizeAssistant({ provider: "reader", id: "fixture" });
+  assert.equal(rebuilt.removedLines, 0);
+  assert.equal((await client.assistantInfo()).extraction?.waitingSessions, 0);
+  assert.equal((await client.assistantTimeline()).episodes[0]?.session.assistantKey, "故事");
 });
 
 // #705 review: a queued report crossed opt-in, and a second report between tool steps
@@ -151,7 +157,7 @@ test("each report keeps its arrival time without changing which owner request th
   const before = await child.request(0), checking = await chat.request(1);
   before.tools({ id: "first", name: "dock_send", arguments: { message: "查到了去程票。", done: false } });
   const after = await child.request(1);
-  await client.setAssistantSettings({ memorySource: { key: "旅途", enabled: true } });
+  await client.setAssistantSettings({ memorySource: { id: instance.id, enabled: true } });
   checking.tools({ id: "look", name: "assistant_memory", arguments: { action: "list" } });
   const first = await chat.request(2);
   assert.match(JSON.stringify(first.body.messages), /去程票/u);

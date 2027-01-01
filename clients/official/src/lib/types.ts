@@ -814,12 +814,12 @@ export interface AssistantSettings {
   extractionModel?: ModelRef
   extractionSpeed?: ModelSpeedTier
   handoff?: AssistantHandoffSettings
-  /** Enabled workspace keys; an empty list opts every workspace out of extraction. */
+  /** Selected sources: "default" or a registered Work ID. Empty opts every workspace out. */
   memorySources?: string[]
 }
 export interface AssistantSettingsEdit extends Omit<AssistantSettings, 'extractionModel' | 'memorySources'> {
   extractionModel?: ModelRef | null
-  memorySource?: { key: string; enabled: boolean }
+  memorySource?: { id: string; enabled: boolean }
 }
 /** Starting over: how many memories the background made went among the retired, and how many of its timeline lines were removed. */
 export interface AssistantReorganizeResult { extractionModel: ModelRef; retiredMemories: number; removedLines: number }

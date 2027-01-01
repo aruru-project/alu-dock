@@ -717,6 +717,27 @@ test("the assistant keeps her remote reviewer through Reload and a lost connecti
     await listen(true);
     await connected(true);
     await eventually(async () => !(await host.client.list("all")).some(work => work.name === "Reviewer"), "Her collected reviewer returned");
+
+    // #705: after a crash, removing a registered assistant with no live Worker
+    // left its remote child in the list, still able to run without its parent.
+    const studio = join(root, "studio");
+    await mkdir(studio);
+    const { instance } = await host.client.ensureAssistant("studio", studio);
+    await host.client.prompt(instance.id, "Check one more file.");
+    (await coordinator.request(8)).tools({ id: "review", name: "dock_spawn", arguments: {
+      name: "Proofreader", task: "Review the introduction.", machine: "Fixture SubHost", cwd,
+      model: { provider: "reviewer", id: "fixture" }, allowedTools: ["read"],
+    } });
+    (await coordinator.request(9)).text("Waiting.");
+    await reviewer.request(4);
+    await host.crash();
+    host = main();
+    await host.ready;
+    await connected(true);
+    await eventually(async () => (await host.client.list()).some(work => work.parentId === instance.id
+      && work.lifecycle === "host_lost" && work.reopenable), "The studio reviewer did not appear as interrupted");
+    await host.client.forget(instance.id);
+    await eventually(async () => !(await host.client.list("all")).some(work => work.name === "Proofreader"), "An interrupted child remained after removing its assistant");
   } finally {
     if (sub) await stopChild(sub);
     await host.stop();

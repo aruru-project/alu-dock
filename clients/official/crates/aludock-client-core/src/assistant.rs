@@ -65,7 +65,7 @@ pub struct AssistantExtractionStatus {
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AssistantSettings {
-    /// Enabled assistant keys only. An explicit empty list opts every workspace out.
+    /// Enabled sources: "default" or a registered Work ID. Empty opts every workspace out.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub memory_sources: Option<Vec<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -90,7 +90,7 @@ pub struct AssistantHandoffSettings {
 /// One workspace's contribution to the shared memory.
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct AssistantMemorySourceEdit {
-    pub key: String,
+    pub id: String,
     pub enabled: bool,
 }
 

@@ -22,7 +22,7 @@ const platform = usePlatformStore()
 const { desktopShell, desktopShellBusy } = storeToRefs(platform)
 const { retryDesktopHost, runDesktopShellAction } = platform
 const workActions = useWorkActionsStore()
-const { workMutating } = storeToRefs(workActions)
+const { workMutating, continuing } = storeToRefs(workActions)
 const { forgetSelectedWork, reopenSelectedWork } = workActions
 function inactiveState(work: Work) {
   if (isDefaultAssistant(work)) {
@@ -121,7 +121,7 @@ async function copyDiagnostic(text: string) {
       <section class="alu-work-state-card" aria-labelledby="alu-work-state-title">
         <div class="alu-work-state-status"><span class="alu-work-state-signal" aria-hidden="true" /><span>{{ inactiveState(selected).label }}</span></div>
         <h1 id="alu-work-state-title">{{ selected.displayName }}</h1>
-        <p class="alu-work-state-message" role="status">{{ workMutating ? '正在继续这个 Work，并等待它的实际状态。你可以离开此页；原 Work 和会话保留。' : inactiveState(selected).message }}</p>
+        <p class="alu-work-state-message" role="status">{{ continuing ? '正在继续这个 Work，并等待它的实际状态。你可以离开此页；原 Work 和会话保留。' : inactiveState(selected).message }}</p>
         <dl class="alu-work-state-meta"><div><dt>Workspace</dt><dd>{{ selected.cwd }}</dd></div></dl>
         <details v-if="selected.lastError" class="alu-diagnostic alu-work-state-diagnostic">
           <summary>查看详情</summary>
@@ -130,8 +130,8 @@ async function copyDiagnostic(text: string) {
         </details>
         <div v-if="app.error" class="alu-work-state-error" role="alert">状态没有刷新，下面可能不是最新情况。{{ app.error }}</div>
         <div class="alu-work-state-actions">
-          <button v-if="selected.reopenable" class="alu-work-state-primary" :disabled="workMutating" @click="reopenSelectedWork()">{{ workMutating ? '正在继续…' : inactiveState(selected).action }}</button>
-          <button v-if="isAssistantWork(selected) && canForgetWork(selected)" class="alu-work-state-secondary" :disabled="workMutating" @click="forgetSelectedWork()">移除</button>
+          <button v-if="selected.reopenable" class="alu-work-state-primary" :disabled="workMutating" @click="reopenSelectedWork()">{{ continuing ? '正在继续…' : inactiveState(selected).action }}</button>
+          <button v-if="isAssistantWork(selected) && canForgetWork(selected)" class="alu-work-state-secondary" :disabled="workMutating" @click="forgetSelectedWork()">{{ workMutating && !continuing ? '正在移除…' : '移除' }}</button>
           <button class="alu-work-state-secondary" @click="app.workDrawerOpen = true">查看工作列表</button>
           <button class="alu-work-state-secondary" :disabled="app.loading" @click="app.load">{{ app.loading ? '正在刷新…' : '刷新状态' }}</button>
         </div>

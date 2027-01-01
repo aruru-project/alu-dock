@@ -175,7 +175,7 @@ test("two clients reconnect to the same tagged assistant and can start fresh wit
   const { usual, short } = team.providers;
   const modelPath = join(team.agentDir, "models.json");
   const models = JSON.parse(await readFile(modelPath, "utf8"));
-  models.providers.short.models[0].compat = { thinkingTokenBudgetField: "thinking_token_budget" };
+  Object.assign(models.providers.short.models[0], { maxTokens: 16_000, compat: { thinkingTokenBudgetField: "thinking_token_budget" } });
   await writeFile(modelPath, JSON.stringify(models));
   const cwd = join(team.root, "extra");
   await mkdir(cwd);
@@ -209,7 +209,7 @@ test("two clients reconnect to the same tagged assistant and can start fresh wit
   await assert.rejects(client.ensure("故事", cwd), { code: "invalid_request" });
   const ordinary = await trustOnce(trust => client.ensure("ordinary", team.cwd, undefined, "plain", trust));
   await assert.rejects(client.ensureAssistant("ordinary", cwd), { code: "invalid_request" });
-  await assert.rejects(client.setAssistantSettings({ memorySource: { key: "ordinary", enabled: true } }), { code: "invalid_request" });
+  await assert.rejects(client.setAssistantSettings({ memorySource: { id: ordinary.instance.id, enabled: true } }), { code: "invalid_request" });
   assert.equal((await client.status(ordinary.instance.id)).assistant, undefined);
 
   await client.prompt(story.id, "先说说木偶小熊。");
@@ -225,8 +225,8 @@ test("two clients reconnect to the same tagged assistant and can start fresh wit
   await settled(story.id);
   assert.equal((await client.assistantMemories()).memories.length, 1);
   assert.equal((await client.assistantSearch("木偶小熊")).hits[0]?.session.assistantKey, "故事");
-  const settings = await other.setAssistantSettings({ memorySource: { key: "故事", enabled: true } });
-  assert.deepEqual(settings.memorySources, ["default", "故事"]);
+  const settings = await other.setAssistantSettings({ memorySource: { id: story.id, enabled: true } });
+  assert.deepEqual(settings.memorySources, ["default", story.id]);
   const fresh = (await client.newSession(story.id)).instance;
   assert.notEqual(fresh.executor.piSessionId, story.executor.piSessionId);
   await team.host!.stop();
@@ -234,13 +234,14 @@ test("two clients reconnect to the same tagged assistant and can start fresh wit
   client = await team.startHost();
   await team.host!.recoverInstancesOnce();
   assert.equal((await client.status(story.id)).executor.piSessionId, fresh.executor.piSessionId);
-  await client.setThinking(story.id, "high");
+  await client.setThinking(story.id, "minimal");
   await client.prompt(story.id, "另讲一个故事。");
   const second = await short.request(2);
-  // The previous reply cap cut the total to 300 after Pi had reserved more for thinking.
+  // A short reply used to leave a 300-token ceiling for 1,024 tokens of thinking;
+  // applying the cap twice instead reduced minimal thinking below its minimum.
   const thinking = Reflect.get(second.body, "thinking_token_budget");
   const total = Reflect.get(second.body, "max_completion_tokens");
-  assert.ok(thinking > 0 && total >= thinking + 300 && total <= 2_000, `thinking ${thinking}, total ${total}`);
+  assert.ok(thinking === 1024 && total >= thinking + 300 && total < 16_000, `thinking ${thinking}, total ${total}`);
   assert.doesNotMatch(JSON.stringify(second.body.messages), /木偶小熊/u);
   second.tools({ id: "keep", name: "assistant_memory", arguments: { action: "add", text: "喜欢短故事。", topic: "preferences", resident: true } });
   (await short.request(3)).text("一个新的故事。");
@@ -258,7 +259,7 @@ test("two clients reconnect to the same tagged assistant and can start fresh wit
   assert.equal(reopened.displayName, "小满 · 故事");
   assert.equal(reopened.executor.piSessionId, fresh.executor.piSessionId);
   assert.equal(reopened.executor.model?.provider, "usual");
-  assert.deepEqual((await client.assistantSettings()).memorySources, ["default", "故事"]);
+  assert.deepEqual((await client.assistantSettings()).memorySources, ["default", story.id]);
   const original = await team.assistantWork();
   assert.equal(original.id, main.id);
   assert.equal(original.displayName, "小满");
@@ -280,17 +281,21 @@ test("stopping or removing a tagged assistant releases its place, not its histor
   const cwd = join(team.root, "stories");
   await mkdir(cwd);
   const { instance: first } = await client.ensureAssistant("故事", cwd);
-  await client.setAssistantSettings({ memorySource: { key: "故事", enabled: true } });
+  await client.setAssistantSettings({ memorySource: { id: first.id, enabled: true } });
   await client.prompt(first.id, "第一本故事书");
   (await team.providers.chat.request(0)).text("从前……");
   await waitFor(async () => (await client.status(first.id)).execution === "idle", "The reply did not finish");
+  assert.equal((await client.assistantInfo()).extraction?.waitingSessions, 1);
   await client.stop(first.id);
   assert.equal((await client.getByKey("故事"))?.id, undefined);
   assert.ok(!(await client.list()).some(work => work.id === first.id));
   assert.deepEqual((await client.assistantSettings()).memorySources, ["default"]);
   const { instance: second } = await client.ensureAssistant("故事", cwd);
   assert.notEqual(second.id, first.id);
+  // A selection from a stale settings page may not opt a replacement in.
+  await assert.rejects(client.setAssistantSettings({ memorySource: { id: first.id, enabled: true } }), { code: "invalid_request" });
   assert.deepEqual((await client.assistantSettings()).memorySources, ["default"]);
+  assert.equal((await client.assistantInfo()).extraction?.waitingSessions, 0);
   await team.host!.stop();
   client.closeActiveConnections();
   client = await team.startHost();
@@ -307,7 +312,19 @@ test("stopping or removing a tagged assistant releases its place, not its histor
   process.kill(team.workerPids.at(-1)!, "SIGKILL");
   await waitFor(async () => (await client.status(second.id)).lifecycle === "runtime_error", "The tagged assistant did not go offline");
   assert.equal((await client.ensureAssistant("故事", cwd)).instance.id, second.id);
+  // #705 review: resuming the current recovery file in place let ordinary
+  // replies become assistant history when the interrupted Work came back.
+  const file = (await client.status(second.id)).executor.sessionFile!;
+  await assert.rejects(client.adopt(file), { code: "instance_busy" });
   await client.forget(second.id);
+  const { instance: ordinary } = await trustOnce(trust => client.adopt(file, "plain", "resume-released", trust));
+  assert.equal(ordinary.executor.kind, "pi-sdk");
+  await client.prompt(ordinary.id, "普通工作接着写");
+  const plain = await team.providers.chat.request(3);
+  assert.ok(plain.toolNames.includes("bash") && !plain.toolNames.includes("assistant_memory"));
+  plain.text("继续。");
+  await waitFor(async () => (await client.status(ordinary.id)).execution === "idle", "The resumed reply did not finish");
+  assert.equal((await client.assistantSearch("普通工作接着写")).hits.length, 0);
   const replacement = await client.ensureAssistant("别的故事", cwd);
   assert.ok(replacement.created);
   assert.equal((await client.getByKey("故事"))?.id, undefined);

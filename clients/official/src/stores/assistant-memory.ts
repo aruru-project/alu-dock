@@ -1,6 +1,6 @@
 import { defineStore } from 'pinia'
 import { computed, reactive, watch } from 'vue'
-import { DEFAULT_ASSISTANT_KEY } from '../lib/uiBoundaries'
+import { DEFAULT_ASSISTANT_KEY, isDefaultAssistant } from '../lib/uiBoundaries'
 import { excerpt, memoryResidentLabel, memoryTopicLabel } from '../lib/assistant'
 import { useConversationReading } from '../lib/assistantReading'
 import {
@@ -339,8 +339,8 @@ export const useAssistantMemoryStore = defineStore('assistant-memory', () => {
   function memorySettings(value: AssistantSettings) {
     return { extractionModel: value.extractionModel, extractionSpeed: value.extractionSpeed }
   }
-  // Main returns the full list, but saving one key says nothing about a
-  // concurrent save for another. Apply just that key from each reply.
+  // An assistant label can be reused after Stop. Keep selection and pending saves
+  // with the Work the owner selected, and apply only its part of each reply.
   interface Sources {
     enabled: Set<string> | null
     changes: Map<string, { pending: true; enabled: boolean } | { pending: false; error: string }>
@@ -356,34 +356,34 @@ export const useAssistantMemoryStore = defineStore('assistant-memory', () => {
     const enabled = entry?.enabled
     if (!enabled) return []
     return app.assistantWorks.map(work => {
-      const key = work.assistantKey ?? DEFAULT_ASSISTANT_KEY
-      const change = entry.changes.get(key)
+      const id = isDefaultAssistant(work) ? DEFAULT_ASSISTANT_KEY : work.id
+      const change = entry.changes.get(id)
       return {
-        key, name: work.displayName, checked: change?.pending ? change.enabled : enabled.has(key),
+        id, name: work.displayName, checked: change?.pending ? change.enabled : enabled.has(id),
         pending: change?.pending, error: change?.pending ? undefined : change?.error,
       }
     })
   })
 
-  async function chooseSource(key: string, enabled: boolean) {
+  async function chooseSource(id: string, enabled: boolean) {
     const context = app.connectionContext
     if (!context || !app.supportsAssistantWorkspaces) return
     const entry = sourcesFor(context.connectionId)
-    if (!entry.enabled || entry.changes.get(key)?.pending) return
-    entry.changes.set(key, { pending: true, enabled })
+    if (!entry.enabled || entry.changes.get(id)?.pending) return
+    entry.changes.set(id, { pending: true, enabled })
     try {
-      const saved = await once([context.connectionId, 'memory source', key], enabled,
-        operationId => setAssistantSettings({ memorySource: { key, enabled } }, operationId, context))
+      const saved = await once([context.connectionId, 'memory source', id], enabled,
+        operationId => setAssistantSettings({ memorySource: { id, enabled } }, operationId, context))
       if (!saved.memorySources) {
-        entry.changes.set(key, { pending: false, error: '没有读到保存结果。请重新打开助手设置核对。' })
+        entry.changes.set(id, { pending: false, error: '没有读到保存结果。请重新打开助手设置核对。' })
         return
       }
-      if (saved.memorySources.includes(key)) entry.enabled.add(key)
-      else entry.enabled.delete(key)
-      entry.changes.delete(key)
+      if (saved.memorySources.includes(id)) entry.enabled.add(id)
+      else entry.enabled.delete(id)
+      entry.changes.delete(id)
       if (app.contextMatches(context)) void assistant.loadInfo()
     } catch (cause) {
-      entry.changes.set(key, { pending: false, error: userErrorMessage(cause, '没有保存成功。请重试。') })
+      entry.changes.set(id, { pending: false, error: userErrorMessage(cause, '没有保存成功。请重试。') })
     } finally {
       // A settings read started before this reply may still hold the previous selection.
       entry.writeRevision++

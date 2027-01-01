@@ -491,7 +491,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .set_assistant_settings(
             &aludock_client_core::AssistantSettingsEdit {
                 memory_source: Some(aludock_client_core::AssistantMemorySourceEdit {
-                    key: "default".into(),
+                    id: "default".into(),
                     enabled: false,
                 }),
                 ..Default::default()

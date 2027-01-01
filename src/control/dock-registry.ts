@@ -213,7 +213,7 @@ export class DockRegistry implements LocalDockToolsHostPort {
   private readonly speedChangeTails = new Map<string, Promise<void>>();
   private catalogMaintenancePending = false;
   private readonly runtimeReopenListeners = new Set<(instanceId: string) => void>();
-  private readonly catalogRemovalListeners = new Set<(instanceIds: readonly string[]) => void>();
+  private readonly catalogRemovalListeners = new Set<(instanceIds: readonly string[], assistantRemoved: boolean) => void>();
   private readonly observationService: InstanceObservationService;
   private readonly workMessages: WorkMessages;
   /** Private deliveries share one receipt ledger, independent of client-chosen command IDs. */
@@ -392,17 +392,11 @@ export class DockRegistry implements LocalDockToolsHostPort {
     }
   }
 
-  /** Public labels address current Works. A choice belongs to the Work, not to the
-   * next registration under the same label. Default also covers pre-registration history. */
-  assistantInputs(): ReadonlyMap<string, string> {
-    const inputs = new Map<string, string>();
-    if (this.supportsAssistantWorkspaces) {
-      inputs.set(DEFAULT_ASSISTANT_KEY, DEFAULT_ASSISTANT_KEY);
-      for (const work of this.catalog.current().instances) {
-        if (work.assistant === "registered") inputs.set(work.key!, work.id);
-      }
-    }
-    return inputs;
+  /** A choice follows a Work across recovery, never a reusable label. The default
+   * also covers conversations that predate Main's resident Work. */
+  assistantInputs(): string[] {
+    if (!this.supportsAssistantWorkspaces) return [];
+    return [DEFAULT_ASSISTANT_KEY, ...this.catalog.current().instances.filter(work => work.assistant === "registered").map(work => work.id)];
   }
 
   private async registerAssistant(input: EnsureRegistryInstanceInput): Promise<ManagedInstance> {
@@ -717,7 +711,7 @@ export class DockRegistry implements LocalDockToolsHostPort {
     const owner = this.sessionFileReferences(sessionFile).find(work => work.id !== ownerId && reservesSessionFile(work));
     if (owner) {
       if (owner.lifecycle === "active" || owner.lifecycle === "stopping") throw new InstanceBusyError(owner.id, "use persisted session");
-      if (owner.assistant) throw new Error("这段对话由常驻助手保留。请从工作列表打开对应的助手。");
+      if (owner.assistant) throw new ProtocolValidationError("instance_busy", "这段对话仍是助手当前的会话。请从工作列表继续该助手，或在助手中用 New 后再恢复旧对话。");
       throw new Error("This session belongs to an interrupted child Work. Resume that Work from its parent or the Hub.");
     }
     const pending = this.sessionFileClaims.get(sessionFile);
@@ -1384,7 +1378,12 @@ export class DockRegistry implements LocalDockToolsHostPort {
       // A Work leaves the runtime list only once the Works below it are retired, so a Stop of a Work above
       // it still finds it and waits for them too (card #674).
       const restart = snapshot.assistantKey === DEFAULT_ASSISTANT_KEY && this.assistantWorkspace !== undefined;
-      if (!restart) this.departed.add(instance);
+      if (!restart && !this.departed.has(instance)) {
+        this.departed.add(instance);
+        // The catalog has committed Stop. Background reading must not outlive it
+        // just because one of the stopped Work's children is still shutting down.
+        this.notifyCatalogRemoval([instanceId], instance.assistantKey !== undefined);
+      }
       await this.childRetirements.get(instance);
       if (restart) {
         // Return the old Work's truthful stopped receipt. The same ID is already open again when
@@ -1395,7 +1394,6 @@ export class DockRegistry implements LocalDockToolsHostPort {
         }
       } else if (this.instances.get(instanceId) === instance) {
         this.instances.delete(instanceId);
-        this.notifyCatalogRemoval([instanceId]);
         void this.cleanupObservationForForgottenTargets([instanceId]).catch(() => {
           // Post-retirement in-memory cleanup cannot roll back the stopped receipt.
         });
@@ -1560,8 +1558,11 @@ export class DockRegistry implements LocalDockToolsHostPort {
         void retiring.then(() => { if (this.instances.get(instanceId) === instance) this.instances.delete(instanceId); });
       }
       const ids = this.settleRetiredFamily(family);
+      const tagged = removed.assistant === "registered";
+      this.notifyCatalogRemoval(ids, tagged);
+      // An interrupted assistant may have no live Worker to trigger retireChildren.
+      if (tagged && !retiring) await this.remoteChildren?.retire(removed.id);
       await this.cleanupObservationForForgottenTargets(ids);
-      this.notifyCatalogRemoval(ids);
       return { forgottenId: removed.id, previousLifecycle: removed.lifecycle as "stopped" | "host_lost" | "runtime_error" };
     } finally {
       this.catalogMaintenancePending = false;
@@ -1584,7 +1585,7 @@ export class DockRegistry implements LocalDockToolsHostPort {
       const forgottenIds = result.removed.map((record) => record.id);
       for (const instanceId of forgottenIds) this.instances.delete(instanceId);
       await this.cleanupObservationForForgottenTargets(forgottenIds);
-      this.notifyCatalogRemoval(forgottenIds);
+      this.notifyCatalogRemoval(forgottenIds, result.removed.some(record => record.assistant === "registered"));
       return { forgottenIds, hasMore: result.hasMore };
     } finally {
       this.catalogMaintenancePending = false;
@@ -1617,7 +1618,7 @@ export class DockRegistry implements LocalDockToolsHostPort {
     return () => this.runtimeReopenListeners.delete(listener);
   }
 
-  onCatalogRecordsRemoved(listener: (instanceIds: readonly string[]) => void): () => void {
+  onCatalogRecordsRemoved(listener: (instanceIds: readonly string[], assistantRemoved: boolean) => void): () => void {
     this.catalogRemovalListeners.add(listener);
     return () => this.catalogRemovalListeners.delete(listener);
   }
@@ -1650,11 +1651,11 @@ export class DockRegistry implements LocalDockToolsHostPort {
     await Promise.allSettled([...this.instances.values()].map((instance) => instance.disposeForHostDrain()));
   }
 
-  private notifyCatalogRemoval(instanceIds: readonly string[]): void {
+  private notifyCatalogRemoval(instanceIds: readonly string[], assistantRemoved = false): void {
     if (instanceIds.length === 0) return;
     const immutableIds = Object.freeze([...instanceIds]);
     for (const listener of this.catalogRemovalListeners) {
-      try { listener(immutableIds); } catch { /* Stream cleanup cannot roll back committed catalog removal. */ }
+      try { listener(immutableIds, assistantRemoved); } catch { /* Stream cleanup cannot roll back committed catalog removal. */ }
     }
   }
 

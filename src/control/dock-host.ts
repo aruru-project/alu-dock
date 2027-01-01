@@ -17,7 +17,7 @@ import type { ModelCapabilitiesEditor } from "../model-service/capabilities.js";
 import { CHILD_MODELS_CAPABILITY, MODEL_CAPABILITIES_CAPABILITY, MODEL_VISIBILITY_CAPABILITY } from "./protocol.js";
 import { ModelVisibilityError, type ModelVisibilityPort } from "./model-visibility.js";
 import type { ChildModelsEditor, ChildModelsSource } from "./child-models.js";
-import { AssistantError, DEFAULT_ASSISTANT_KEY, type AssistantHostPort, type AssistantRequest, type AssistantSettings } from "../core/assistant.js";
+import { AssistantError, DEFAULT_ASSISTANT_KEY, type AssistantHostPort, type AssistantRequest } from "../core/assistant.js";
 import { ASSISTANT_CAPABILITY, ASSISTANT_WORKSPACES_CAPABILITY, INSTANCE_ASSISTANT_CAPABILITY } from "./protocol.js";
 import { createHash, randomUUID } from "node:crypto";
 import type { Stats } from "node:fs";
@@ -213,7 +213,7 @@ export class DockHost {
   private readonly modelCapabilities: ModelCapabilitiesEditor | undefined;
   private readonly assistant: DockHostOptions["assistant"];
   private unsubscribeAssistantReady: (() => void) | undefined;
-  private assistantNameRead: AbortController | undefined;
+  private assistantSync: AbortController | undefined;
   private readonly listenOnLocalEndpoint: boolean;
   private readonly capabilities: ReadonlySet<string>;
   private faultDrainPromise: Promise<void> | undefined;
@@ -396,12 +396,14 @@ export class DockHost {
 
       this.unsubscribeMutationFault = this.registry.onMutationFault((fault) => this.enterMutationFault(fault.error));
       this.unsubscribeRuntimeReopened = this.registry.onRuntimeReopened((instanceId) => this.closeStaleAttachStreams(instanceId));
-      this.unsubscribeCatalogRemoval = this.registry.onCatalogRecordsRemoved((instanceIds) => {
+      this.unsubscribeCatalogRemoval = this.registry.onCatalogRecordsRemoved((instanceIds, assistantRemoved) => {
         for (const instanceId of instanceIds) this.closeStaleAttachStreams(instanceId, true);
+        if (assistantRemoved) this.syncAssistant();
       });
       this.state = "running";
       this.registry.startAssistant();
-      this.startAssistantNameUpdates();
+      if (this.assistant?.onReady) this.unsubscribeAssistantReady = this.assistant.onReady(() => this.syncAssistant());
+      else this.syncAssistant();
     } catch (error) {
       await this.instanceManager.stop().catch(() => {});
       await this.remoteAccess?.stop().catch(() => {});
@@ -418,41 +420,37 @@ export class DockHost {
       this.unsubscribeRuntimeReopened = undefined;
       this.unsubscribeCatalogRemoval?.();
       this.unsubscribeCatalogRemoval = undefined;
-      this.stopAssistantNameUpdates();
+      this.stopAssistantSync();
       if (this.state === "starting") this.state = "new";
       this.startPromise = undefined;
       throw error;
     }
   }
 
-  /** Her identity follows memory-service readiness, never gates the independent chat Worker. */
-  private startAssistantNameUpdates(): void {
+  /** Give the service the current sources before it reads conversations. Neither
+   * this initial exchange nor a retirement holds up chat or Work shutdown. */
+  private syncAssistant(): void {
     const assistant = this.assistant;
-    if (!assistant) return;
-    const refresh = () => {
-      if (this.state !== "running") return;
-      this.assistantNameRead?.abort();
-      const controller = this.assistantNameRead = new AbortController();
-      void this.registry.refreshAssistantDisplayName(async () => {
-        const settings = await assistant.request({ op: "settings_get" }, { owner: true }, controller.signal);
-        return this.state === "running" && !controller.signal.aborted ? settings.displayName : undefined;
-      }).catch(() => { /* Keep the known name; the next ready notification retries after recovery. */ });
-    };
-    if (assistant.onReady) this.unsubscribeAssistantReady = assistant.onReady(refresh);
-    else refresh();
+    if (!assistant || this.state !== "running") return;
+    this.assistantSync?.abort();
+    const controller = this.assistantSync = new AbortController();
+    void this.registry.refreshAssistantDisplayName(async () => {
+      const settings = await assistant.request({ op: "sync_sources", ids: this.registry.assistantInputs() }, { owner: true }, controller.signal);
+      return this.state === "running" && !controller.signal.aborted ? settings.displayName : undefined;
+    }).catch(() => { /* The service's next ready notification repeats the exchange. */ });
   }
 
-  private stopAssistantNameUpdates(): void {
+  private stopAssistantSync(): void {
     this.unsubscribeAssistantReady?.();
     this.unsubscribeAssistantReady = undefined;
-    this.assistantNameRead?.abort();
-    this.assistantNameRead = undefined;
+    this.assistantSync?.abort();
+    this.assistantSync = undefined;
   }
 
   private async performStop(): Promise<void> {
     try {
       if (this.startPromise) await this.startPromise.catch(() => {});
-      this.stopAssistantNameUpdates();
+      this.stopAssistantSync();
       await this.registry.stopAssistantRecovery();
 
       const server = this.server;
@@ -1447,12 +1445,6 @@ export class DockHost {
     if (!assistant) throw new ProtocolValidationError("capability_missing", "助手只能在 Main 上管理。请连接 Main 后再试。");
     // A client is the owner's own hand: its changes are the owner's, which the background leaves alone.
     const ask = (question: AssistantRequest) => assistant.request(question, { owner: true });
-    // Only Host knows which Work currently owns a public label. The memory service
-    // stores the identity so a later registration cannot inherit a stale checkmark.
-    const publicSettings = (settings: AssistantSettings): AssistantSettings => {
-      const enabled = new Set(settings.memorySources);
-      return { ...settings, memorySources: [...this.registry.assistantInputs()].filter(([, id]) => enabled.has(id)).map(([key]) => key) };
-    };
     switch (request.type) {
       case "assistant.info": return ask({ op: "info" });
       case "assistant.preview": return ask({ op: "load" });
@@ -1479,18 +1471,26 @@ export class DockHost {
         const { operationId, ...update } = request.params;
         return this.operationLedger.run(operationId, request.type, request.params, () => ask({ op: "timeline_update", ...update }));
       }
-      case "assistant.settings.get": return publicSettings(await assistant.request({ op: "settings_get" }, { owner: true }));
+      case "assistant.settings.get": return ask({ op: "settings_get" });
       case "assistant.settings.set": {
         const { operationId, ...settings } = request.params;
         return this.operationLedger.run(operationId, request.type, request.params, async () => {
-          if (settings.memorySource) {
-            const id = this.registry.assistantInputs().get(settings.memorySource.key);
-            if (!id) throw new ProtocolValidationError("invalid_request", "没有找到这位助手。请从已注册的助手中选择。");
-            settings.memorySource = { ...settings.memorySource, key: id };
+          const id = settings.memorySource?.id;
+          if (id && !this.registry.assistantInputs().includes(id)) {
+            throw new ProtocolValidationError("invalid_request", "没有找到这位助手。请从已注册的助手中选择。");
           }
-          const saved = await assistant.request({ op: "settings_set", ...settings }, { owner: true });
-          if (settings.displayName !== undefined && saved.displayName !== undefined) this.registry.setAssistantDisplayName(saved.displayName);
-          return publicSettings(saved);
+          // A selection waiting for the memory service to restart must not enable
+          // a Work that was removed while it waited, after the startup sync.
+          const pending = id && id !== DEFAULT_ASSISTANT_KEY ? new AbortController() : undefined;
+          const unsubscribe = pending && this.registry.onCatalogRecordsRemoved(ids => { if (ids.includes(id!)) pending.abort(); });
+          try {
+            const saved = await assistant.request({ op: "settings_set", ...settings }, { owner: true }, pending?.signal);
+            if (settings.displayName !== undefined && saved.displayName !== undefined) this.registry.setAssistantDisplayName(saved.displayName);
+            return saved;
+          } catch (error) {
+            if (pending?.signal.aborted) throw new ProtocolValidationError("invalid_request", "这位助手已从列表移除。请重新打开设置，选择当前的助手。");
+            throw error;
+          } finally { unsubscribe?.(); }
         });
       }
       case "assistant.reorganize": {

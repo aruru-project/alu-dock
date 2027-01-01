@@ -431,10 +431,10 @@ async function answer(command: string, args: Record<string, unknown>): Promise<u
       const { memorySource, ...edit } = args.settings as AssistantSettingsEdit
       Object.assign(preview.assistantSettings, edit)
       if (memorySource) {
-        const keys = new Set(preview.assistantSettings.memorySources)
-        if (memorySource.enabled) keys.add(memorySource.key)
-        else keys.delete(memorySource.key)
-        preview.assistantSettings.memorySources = [...keys]
+        const ids = new Set(preview.assistantSettings.memorySources)
+        if (memorySource.enabled) ids.add(memorySource.id)
+        else ids.delete(memorySource.id)
+        preview.assistantSettings.memorySources = [...ids]
       }
       if (edit.displayName) {
         for (const work of preview.previewBootstrap.works) {

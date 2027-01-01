@@ -53,7 +53,7 @@ export class AssistantCore {
     private readonly readers: Pick<AssistantReaders, "search" | "context">,
     private readonly memories: AssistantMemories,
     private readonly timeline: AssistantTimeline,
-    private readonly extraction: Pick<AssistantExtraction, "status" | "settings" | "setModel" | "setMemorySource" | "reorganize">,
+    private readonly extraction: Pick<AssistantExtraction, "start" | "status" | "settings" | "setModel" | "setMemorySource" | "reorganize">,
     private readonly workspacePath: string,
     private readonly now: () => Date = () => new Date(),
   ) {}
@@ -68,7 +68,7 @@ export class AssistantCore {
     const author: AssistantMemoryAuthor = source.owner === true && source.workId === undefined ? "owner" : "assistant";
     const key = source.assistantKey ?? DEFAULT_ASSISTANT_KEY;
     if (author === "assistant") {
-      if (request.op === "settings_set" && request.memorySource) {
+      if (request.op === "sync_sources" || (request.op === "settings_set" && request.memorySource)) {
         throw new AssistantError("invalid_request", "只有主人可以选择参与记忆整理的助手，请在助手设置里勾选。");
       }
       if (key !== DEFAULT_ASSISTANT_KEY && SHARED_MEMORY_EDITS.includes(request.op)) {
@@ -97,6 +97,13 @@ export class AssistantCore {
       case "timeline_list": { const { op: _op, ...list } = request; return this.timeline.list(list); }
       case "timeline_get": return this.timeline.get(request.id);
       case "timeline_update": { const { op: _op, ...update } = request; return this.timeline.update(update, author); }
+      case "sync_sources": {
+        // A Stop or Remove may have happened while this service was offline.
+        const current = new Set(request.ids);
+        for (const id of this.store.memorySources()) if (!current.has(id)) this.extraction.setMemorySource(id, false);
+        this.extraction.start();
+        return this.settings();
+      }
       case "settings_get": return this.settings();
       case "settings_set": return this.setSettings(request);
       case "reorganize": return this.extraction.reorganize(request.extractionModel);
@@ -133,7 +140,7 @@ export class AssistantCore {
     if (edit.displayName !== undefined) this.store.connection.prepare("INSERT INTO meta(key, value) VALUES ('display_name', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value").run(edit.displayName);
     if (edit.handoff !== undefined) this.store.connection.prepare("INSERT INTO meta(key, value) VALUES ('handoff_settings', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value").run(JSON.stringify(edit.handoff));
     if (edit.extractionSpeed !== undefined) this.store.connection.prepare("INSERT INTO meta(key, value) VALUES ('extraction_speed', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value").run(edit.extractionSpeed);
-    if (edit.memorySource) this.extraction.setMemorySource(edit.memorySource.key, edit.memorySource.enabled);
+    if (edit.memorySource) this.extraction.setMemorySource(edit.memorySource.id, edit.memorySource.enabled);
     if (edit.extractionModel !== undefined) this.extraction.setModel(edit.extractionModel);
     return this.settings();
   }

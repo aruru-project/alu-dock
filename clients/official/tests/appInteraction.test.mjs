@@ -3201,7 +3201,8 @@ try {
     stopApp.selectWork('work'); await settle(); contentSnapshot(); await settle()
     const modelReply = { operationId: 'model-before-stop', kind: 'set_model', connectionId: 'host', instanceId: 'work', hostEpoch: 'epoch', runtimeGeneration: 1,
       sessionId: '', editor: null, state: 'succeeded', result: atHost(work) }
-    let finishStop
+    let finishStop, releaseList
+    holdWorkCatalog = new Promise(resolve => { releaseList = resolve })
     stopNative = args => new Promise(resolve => { const result = hostStop(args); finishStop = () => resolve(result) })
     find(stopView, item => item.type === 'button' && String(item.props.title).startsWith('打开命令中心')).props.onClick(); await settle()
     find(stopView, item => item.type === 'button' && text(item).includes('Stop Work')).props.onClick(); await settle()
@@ -3209,7 +3210,7 @@ try {
     emit('aludock://operation', { ...modelReply }); await settle()
     assert.equal(stopApp.works.find(item => item.id === 'work')?.lifecycle, 'stopped', 'a reply written before Stop does not make the stopped Work active again')
     assertSameReference(find(stopView, item => item.props['aria-label'] === '消息编辑器'), undefined, 'the stopped Work offers no editor')
-    finishStop(); await settle()
+    finishStop(); releaseList(); holdWorkCatalog = undefined; await settle()
     assert.equal(stopApp.works.some(item => item.id === 'work'), false, 'the stopped Work leaves with the list the Host returns')
     emit('aludock://operation', { ...modelReply, operationId: 'model-before-stop-replayed' }); await settle()
     assert.equal(stopApp.works.some(item => item.id === 'work'), false, 'a late reply cannot put a Work the Host no longer lists back into the list')
@@ -3881,9 +3882,9 @@ try {
     assistantNative = (command, args) => {
       if (command === 'assistant_settings') return { displayName: '小满', memorySources: ['default'] }
       if (command === 'assistant_preview') return { text: '日常对话', loadedAt: '2026-11-13T10:00:00Z' }
-      if (command === 'set_assistant_settings') return args.settings.memorySource.key === 'studio'
-        ? new Promise(resolve => { saveStudio = () => resolve({ memorySources: ['default', 'studio'] }) })
-        : { memorySources: ['studio'] }
+      if (command === 'set_assistant_settings') return args.settings.memorySource.id === 'studio-work'
+        ? new Promise(resolve => { saveStudio = () => resolve({ memorySources: ['default', 'studio-work'] }) })
+        : { memorySources: ['studio-work'] }
       return originalAssistant(command, args)
     }
     const pinia = createPinia(), app = useAppStore(pinia), view = element('assistant-workspaces')
@@ -3906,12 +3907,18 @@ try {
     await app.refreshWorksQuietly(); await settle()
     assert.deepEqual(checked(), [['小满', true], ['小满 · studio', false]])
     sources()[1].props.onChange({ target: { checked: true } }); await settle()
-    assert.deepEqual(sent('set_assistant_settings').settings, { memorySource: { key: 'studio', enabled: true } })
+    assert.deepEqual(sent('set_assistant_settings').settings, { memorySource: { id: 'studio-work', enabled: true } })
     sources()[0].props.onChange({ target: { checked: false } }); await settle()
-    assert.deepEqual(sent('set_assistant_settings').settings, { memorySource: { key: 'default', enabled: false } })
+    assert.deepEqual(sent('set_assistant_settings').settings, { memorySource: { id: 'default', enabled: false } })
+    extraListed[0] = { ...studio, id: 'replacement' }
+    await app.refreshWorksQuietly(); await settle()
+    assert.deepEqual(checked(), [['小满', false], ['小满 · studio', false]], 'a new Work with the same label starts unchecked')
     saveStudio(); await settle()
-    app.applyWorkSnapshot(atHost({ ...studio, lifecycle: 'host_lost' })); await settle()
+    assert.deepEqual(checked(), [['小满', false], ['小满 · studio', false]], 'the previous Work’s late reply stays with it')
+    extraListed[0] = { ...studio, lifecycle: 'host_lost' }
+    await app.refreshWorksQuietly(); await settle()
     assert.deepEqual(checked(), [['小满', false], ['小满 · studio', true]], 'an earlier reply and an offline assistant keep the later choice')
+    extraListed[0] = studio
     app.applyWorkSnapshot(atHost(studio)); await settle()
     runCatalogNative = () => ({ receipt: { queued: false }, instance: atHost(main) })
     await click('立即重试')
@@ -3967,9 +3974,33 @@ try {
     await click('打开命令中心'); await click('Stop Work'); await click('确认')
     assert.equal(sent('stop_work').instanceId, 'studio-work')
     assert.deepEqual(all(drawer, item => item.props.class === 'alu-assistant-name').map(visibleText), ['小满'])
-    extraListed = [main, { ...studio, id: 'studio-again', lifecycle: 'runtime_error', execution: 'unavailable', reopenable: true, ownerHostEpoch: undefined }]
-    await app.refreshWorksQuietly(); await settle()
-    await click('打开小满 · studio的对话'); await click('移除'); await click('确认')
+    const again = { ...studio, id: 'studio-again', reopenable: false }
+    const observeStudio = async target => {
+      extraListed = [main, target]
+      await app.refreshWorksQuietly(); await settle()
+      await click('打开小满 · studio的对话')
+      observation({ kind: 'snapshot', bootstrap: { ...bootstrap, instance: atHost(target), cursor: atHost(target).eventCursor, records: [], activeEvents: [], queue: [] }, state: 'connected' })
+      await settle()
+    }
+    const publishState = async (target, eventType, data) => {
+      observation({ kind: 'event', event: { ...nextCursor(target.id, target.runtimeGeneration), occurredAt: 'now', eventType, data } })
+      await settle()
+    }
+    // Another client stops the selected Work. Keep following past 'stopping' to get the final event.
+    const retiring = { ...studio, id: 'external-stop' }
+    await observeStudio(retiring)
+    extraListed[1] = { ...retiring, lifecycle: 'stopping' }
+    await publishState(retiring, 'instance.state_changed', { lifecycle: 'stopping' })
+    extraListed = [main]
+    await publishState(retiring, 'instance.stopped', { cleanupErrors: [] })
+    assert.ok(!app.works.some(item => item.id === retiring.id), 'external Stop releases the assistant without manual refresh')
+    await click('打开工作列表')
+    // The runtime_error event has no recovery decision. Main's list offers both actions.
+    await observeStudio(again)
+    extraListed[1] = { ...again, lifecycle: 'runtime_error', execution: 'unavailable', reopenable: true, ownerHostEpoch: undefined }
+    await publishState(again, 'instance.runtime_error', { error: 'offline' })
+    assert.equal(app.selectedWork?.reopenable, true, 'a watched assistant can be continued without a manual refresh')
+    await click('移除'); await click('确认')
     assert.equal(sent('forget_work').instanceId, 'studio-again')
     assert.deepEqual(all(drawer, item => item.props.class === 'alu-assistant-name').map(visibleText), ['小满'])
     assistantNative = originalAssistant; submitNative = originalSubmit; runCatalogNative = originalRun

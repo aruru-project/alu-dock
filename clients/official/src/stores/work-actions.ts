@@ -30,8 +30,8 @@ export const useWorkActionsStore = defineStore('work-actions', () => {
     && operation.state === 'pending' && operation.connectionId === app.activeConnectionId && operation.instanceId === selected.value?.id
     && operation.hostEpoch === app.payload?.host.hostEpoch && operation.runtimeGeneration === selected.value?.runtimeGeneration))
   const reopenIdentity = computed(() => JSON.stringify([feedbackIdentity.value, 'reopen', selected.value?.runtimeGeneration]))
-  const workMutating = computed(() => pendingWorkActions.value.has(feedbackIdentity.value)
-    || (selected.value?.lifecycle !== 'active' && (pendingWorkActions.value.has(reopenIdentity.value) || reopening.value)))
+  const continuing = computed(() => selected.value?.lifecycle !== 'active' && (pendingWorkActions.value.has(reopenIdentity.value) || reopening.value))
+  const workMutating = computed(() => pendingWorkActions.value.has(feedbackIdentity.value) || continuing.value)
   const pendingAborts = ref(new Set<string>())
   const aborting = computed(() => pendingAborts.value.has(feedbackIdentity.value))
   const feedbackIdentity = computed(() => JSON.stringify([app.activeConnectionId, app.connectionContext?.selectionGeneration,
@@ -263,7 +263,10 @@ export const useWorkActionsStore = defineStore('work-actions', () => {
     if (!isTauri || !work || !canForgetWork(work) || workMutating.value) return
     const capturedHost = requireConnectionContext(app)
     const feedbackScope = captureFeedback(false)
-    if (!await page.askConfirm(isAssistantWork(work) ? `从列表移除“${work.displayName}”？` : '从列表移除这条历史记录？')) return
+    const confirmed = isAssistantWork(work)
+      ? await page.askConfirm(`从列表移除“${work.displayName}”？`, '她的子 Work 也会移除。原对话仍可搜索，已有记忆保留。再用同一标签注册会新建 Work，需要重新勾选记忆来源。')
+      : await page.askConfirm('从列表移除这条历史记录？')
+    if (!confirmed) return
     if (!feedbackMatches(feedbackScope)) return
     pendingWorkActions.value.add(feedbackScope.identity)
     reportAction(feedbackScope, null)
@@ -503,7 +506,7 @@ export const useWorkActionsStore = defineStore('work-actions', () => {
   }
 
   return {
-    aborting, workMutating, actionError, actionNotice, selectedCompactionPending, currentCompactionError,
+    aborting, workMutating, continuing, actionError, actionNotice, selectedCompactionPending, currentCompactionError,
     abortCurrentRun, stopSelectedWork, reopenSelectedWork, checkContinuedWork, forgetSelectedWork, setCompactionError, startCompaction,
     shellStarting, shellAborting, shellError, runShell, abortShell,
     hostMachines, machineListError, refreshHostMachinesQuietly, newWorkMachinesLoading, newWorkCompact, groupedWorks, isGrandchild, workMachineTag, selectWork, reopenFromList, forgetFromList, refreshWorkDrawer, openDirectory, openMachineSettings, openAssistant, retryAssistantHandoff, handoffRetries, acceptCreatedWork,

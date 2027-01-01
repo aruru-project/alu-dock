@@ -105,9 +105,9 @@ function choose(value: string) {
   <section v-if="app.supportsAssistantWorkspaces" class="assistant-setting" aria-labelledby="assistant-memory-sources">
     <h4 id="assistant-memory-sources">参与记忆提炼与整理的助手</h4>
     <p class="assistant-setting-text">勾选后才开始提炼。未勾选期间的对话仍可搜索，不生成时间线，从头整理也不补读。取消勾选保留已有记忆。<template v-if="app.hasMultipleAssistants">带标签的助手未勾选时只能读取共享记忆，仍可修改自己的人设和手写设定。</template></p>
-    <div v-for="source in memory.sourceOptions" :key="source.key" class="memory-source-choice">
+    <div v-for="source in memory.sourceOptions" :key="source.id" class="memory-source-choice">
       <label>
-        <input type="checkbox" :aria-label="source.name" :checked="source.checked" :disabled="source.pending" @change="memory.chooseSource(source.key, ($event.target as HTMLInputElement).checked)" />
+        <input type="checkbox" :aria-label="source.name" :checked="source.checked" :disabled="source.pending" @change="memory.chooseSource(source.id, ($event.target as HTMLInputElement).checked)" />
         {{ source.name }}
         <span v-if="source.pending" class="assistant-status" role="status">正在保存…</span>
       </label>

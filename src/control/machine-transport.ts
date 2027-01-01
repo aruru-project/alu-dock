@@ -848,7 +848,7 @@ export class MainMachineController implements RemoteInstanceDirectory {
     const route = current.route;
     const connection = this.liveConnection(current.machineId);
     if (request.type === "instance.reopen" && route.snapshot.parentId
-      && this.options.localSnapshots().some(work => work.id === route.snapshot.parentId)
+      && this.instanceBindings.get(route.snapshot.parentId)?.machineId !== current.machineId
       && !this.options.remoteChildren?.owns(current.machineId, route, route.snapshot.parentId)) {
       throw new ProtocolValidationError("instance_not_reopenable", "原来的父 Work 还没准备好。请刷新列表，等父 Work 打开后再继续。");
     }

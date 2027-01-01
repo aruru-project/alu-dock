@@ -143,7 +143,7 @@ export interface AssistantWorkspaceOptions {
 }
 
 export interface AssistantSettings {
-  /** Enabled assistant keys only. Absent on older Hosts, where only default exists. */
+  /** Enabled source IDs: "default" or the registered Work ID, never a reusable label. */
   memorySources?: string[];
   /** Main's global identity label, independent of persona and session titles. Absent on older Hosts. */
   displayName?: string;
@@ -156,7 +156,7 @@ export interface AssistantSettings {
 }
 export interface AssistantSettingsEdit {
   /** The owner's choice for one registered assistant; other choices stay as they are. */
-  memorySource?: { key: string; enabled: boolean };
+  memorySource?: { id: string; enabled: boolean };
   /** Omitted preserves her identity label. */
   displayName?: string;
   /** Omitted leaves it unchanged; null stops making memories. */
@@ -394,6 +394,8 @@ export type AssistantRequest =
   | { op: "timeline_get"; id: string }
   | ({ op: "timeline_update" } & AssistantTimelineUpdateRequest)
   | { op: "settings_get" }
+  /** Main supplies its live catalog before background reading and after a retirement. */
+  | { op: "sync_sources"; ids: string[] }
   /** `null` stops extraction. */
   | ({ op: "settings_set" } & AssistantSettingsEdit)
   | { op: "reorganize"; extractionModel: AssistantModelRef };
@@ -416,7 +418,7 @@ export type AssistantResultFor<R extends AssistantRequest> =
   : R extends { op: "memory_add" | "memory_update" } ? AssistantMemory
   : R extends { op: "timeline_list" } ? AssistantTimelineList
   : R extends { op: "timeline_get" | "timeline_update" } ? AssistantEpisode
-  : R extends { op: "settings_get" | "settings_set" } ? AssistantSettings
+  : R extends { op: "settings_get" | "settings_set" | "sync_sources" } ? AssistantSettings
   : R extends { op: "reorganize" } ? AssistantReorganizeResult
   : AssistantDocument;
 
@@ -633,10 +635,15 @@ export function parseAssistantKey(input: unknown, field = "assistantKey"): strin
   return question(() => assistantKey(input, field));
 }
 
+function memorySourceIds(input: unknown, field: string): string[] {
+  if (!Array.isArray(input)) return fail(`${field} must list assistant source IDs`);
+  return input.map((item, i) => id(item, `${field}[${i}]`));
+}
+
 function memorySourceEdit(input: unknown, field: string): AssistantSettingsEdit["memorySource"] {
   const value = record(input, field);
-  only(value, ["key", "enabled"], field);
-  return { key: assistantKey(value.key, `${field}.key`), enabled: flag(value.enabled, `${field}.enabled`) };
+  only(value, ["id", "enabled"], field);
+  return { id: id(value.id, `${field}.id`), enabled: flag(value.enabled, `${field}.enabled`) };
 }
 
 function parseSettingsSet(value: Record<string, unknown>, field: string): AssistantSettingsEdit {
@@ -790,6 +797,9 @@ export function parseAssistantRequest(input: unknown, field = "request"): Assist
       case "timeline_update":
         only(value, ["op", "id", "revision", "text", "state"], field);
         return { op: "timeline_update", ...parseTimelineUpdate(value, field) };
+      case "sync_sources":
+        only(value, ["op", "ids"], field);
+        return { op: "sync_sources", ids: memorySourceIds(value.ids, `${field}.ids`) };
       case "settings_get":
         only(value, ["op"], field);
         return { op: "settings_get" };
@@ -990,9 +1000,8 @@ export function parseAssistantTimelineList(input: unknown, field = "assistant ti
 export function parseAssistantSettings(input: unknown, field = "assistant settings"): AssistantSettings {
   return answer(() => {
     const value = record(input, field);
-    if (value.memorySources !== undefined && !Array.isArray(value.memorySources)) fail(`${field}.memorySources must list assistant keys`);
     return {
-      ...(value.memorySources === undefined ? {} : { memorySources: (value.memorySources as unknown[]).map((key, i) => assistantKey(key, `${field}.memorySources[${i}]`)) }),
+      ...(value.memorySources === undefined ? {} : { memorySources: memorySourceIds(value.memorySources, `${field}.memorySources`) }),
       ...(value.displayName === undefined ? {} : { displayName: assistantDisplayName(value.displayName) }),
       ...(value.extractionModel === undefined ? {} : { extractionModel: modelRef(value.extractionModel, `${field}.extractionModel`, false) }),
       extractionSpeed: value.extractionSpeed === undefined ? "standard" : oneOf(value.extractionSpeed, MODEL_SPEED_TIERS, `${field}.extractionSpeed`),
@@ -1078,6 +1087,7 @@ export function parseAssistantResult<R extends AssistantRequest>(request: R, inp
     case "timeline_list": return parseAssistantTimelineList(input) as AssistantResultFor<R>;
     case "timeline_get":
     case "timeline_update": return parseAssistantEpisode(input) as AssistantResultFor<R>;
+    case "sync_sources":
     case "settings_get":
     case "settings_set": return parseAssistantSettings(input) as AssistantResultFor<R>;
     case "reorganize": return parseAssistantReorganizeResult(input) as AssistantResultFor<R>;
