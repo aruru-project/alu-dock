@@ -4,7 +4,7 @@
 
 ## 添加、启停和配置
 
-配置文件是 **Main 助手工作区的 `extensions.json`**，默认 `~/.aludock/assistant/extensions.json`。在 Main 上编辑它，等助手空闲后，从她的命令中心执行 **刷新助手（Reload）**。对话继续使用原来的记录。
+每个助手 Work 只读**自己工作区的 `extensions.json`**。默认助手使用 Main 上的 `~/.aludock/assistant/extensions.json`；[带标签的助手](../local-install.md#带标签的助手)使用注册目录下的同名文件，不继承默认助手启用的扩展。在 Main 上编辑后，等该助手空闲，从她的命令中心执行 **刷新助手（Reload）**。对话继续使用原来的记录。
 
 文件是一个数组，例如：
 
@@ -29,9 +29,9 @@
 
 没有配置文件时启用随包的 `builtin:web`；显式 `[]` 表示不加载扩展。坏文件会报错，不会暗中采用另一份配置。修改、启停、增删条目都在 Reload 后生效，不热换正在执行的工具。
 
-**从 RC6/RC7 的旧配置升级**：助手服务把 SQLite `meta.tool_extensions` 的原始内容一次迁到这个文件，保留所有条目、参数和标识；原 `dataDir` 不变。若文件已经存在，以文件为准，旧内容保留为工作区内的 `extensions.sqlite-backup-*.json`。落盘成功后移除旧数据库键，之后只读取文件，不再双源回退。已有文件的加载不依赖记忆服务在线；只有文件尚不存在时，Worker 才等待旧配置迁移的就绪答复。
+**默认助手从 RC6/RC7 的旧配置升级**：助手服务把 SQLite `meta.tool_extensions` 的原始内容一次迁到这个文件，保留所有条目、参数和标识；原 `dataDir` 不变。若文件已经存在，以文件为准，旧内容保留为工作区内的 `extensions.sqlite-backup-*.json`。落盘成功后移除旧数据库键，之后只读取文件，不再双源回退。已有文件的加载不依赖记忆服务在线；只有文件尚不存在时，Worker 才等待旧配置迁移的就绪答复。
 
-`aludock assistant:backup` 备份身份和记忆；工作区的 `extensions.json`、扩展代码及所需 `dataDir` 请另行备份，按含私人参数的文件保管。
+`aludock assistant:backup` 备份默认助手的人设、手写设定和共享记忆库。带标签助手的工作区、各工作区的 `assistant.json`、`extensions.json`、扩展代码及所需 `dataDir` 请另行备份，按含私人参数的文件保管。
 
 官方客户端不再提供通用插件 JSON 编辑面板，`assistant.settings` 也不再读写 `extensions`。这是配置入口的收敛；扩展若需要日常业务设置，应设计名称、含义和校验清楚的界面。
 

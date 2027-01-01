@@ -42,9 +42,11 @@ Hub 的 Dock New 从启动 `aludock` 时的当前目录打开 workspace 列表�
 
 两条路径都查询 `system.catalog`：目录默认或机器默认有效时直接创建，不传显式选择，由 Host 在创建时应用当前默认；没有可用默认时必须主动选择，包括存在项目 SYSTEM 的情况。人工选择才传候选配置。Enter 仅本次，Ctrl+S 每次明确保存目录默认并确认，不用列表中的历史默认跳过本次保存；V 阅读原文后返回保留选择。坏默认说明原因并回选择；确认之后才创建 Work，保存成功不在 project trust 续接中重复。直接 `aludock new`、`continue` / `open` 未命中而新建时，不走 Hub 的目录和持续模式选择器，复用同一 system 流程。
 
-**继续与重开**：`dock-hub.ts` 的 Continue 平铺列出活跃和可继续的 Work。活跃项选 Open Work，常驻助手也从这里进入；中断或故障后仅对 Host 标为 `reopenable` 的项提供 Resume saved work。Host 异常退出后保留子 Work 与原父 Work 的关系，父 Work 再发消息可沿原对话继续；正常关停不恢复子 Work。History 里已停止的 Work 若有保存的会话，可进入正在使用该会话的 Work 或以该会话另开 Work。
+**继续与重开**：`dock-hub.ts` 的 Continue 平铺列出活跃和可继续的 Work。活跃项选 Open Work，默认助手和带标签的助手也从这里进入；中断或故障后仅对 Host 标为 `reopenable` 的项提供 Resume saved work。Host 异常退出后保留子 Work 与原父 Work 的关系，父 Work 再发消息可沿原对话继续；正常关停不恢复子 Work。History 里已停止的 Work 若有保存的会话，可进入正在使用该会话的 Work 或以该会话另开 Work。
 
 ## Session Work
+
+在助手对话里用 `/new` 会在同一个 Work 里开一段空白会话，与 Hub 中新建 Work 不同。`/reload` 刷新当前助手的资料与扩展，`/compact` 整理当前对话，两者都保留上下文。旧会话可以通过 Hub 作为普通 Work 恢复，不会因此取得助手身份。
 
 Work 的 `/resume`、`/tree` 和 `/fork` 只向用户提供搜索与选择器；session file 和 tree entry ID 只作为 TUI 调用 Protocol V2 时的内部选中值，不属于 Work 命令的人类语法。分支摘要、替换说明和 label 在选中会话点后的动作页面继续配置。
 
@@ -67,7 +69,7 @@ Pi Session Tree UI 只做一次逻辑 `session.tree.v2` 调用并得到完整 co
 
 - **开关**：Hub → Continue → 选活跃 Work → Turn Persistent on/off；进入 Work 后用 `/settings` → Persistent 或 `/settings persistent on`、`/settings persistent off`。这些入口调 `persistent.set`，不是 `settings.update`。输入框还可发纯文字命令 `/persistent on`、`/persistent off`、`/persistent status`，不带参数则切换（`src/pi/persistent.ts`）。
 - **看实际状态**：`/model` 中的 `model.persistent` 说明支持能力；当前开关看 `executor.persistent.enabled`。`snapshot-projection.ts` 按 `persistent.changed` 和 `model.changed` 替换整份持续状态：没有 `persistent` 表示不可用，换回支持的模型也要重新开启。`/status` 显示本轮预算截止 `deadline` 和等待到 `waitingUntil`（如有，UTC）；`run-activity.ts` 恢复等待时不把旧工具调用画成正在请求模型。新消息可以提前唤醒。
-- **思考**：持续模式开启时也可用 `/thinking` 调普通档位，选项取 `availableThinkingLevels`，显示模型实际接受的 `thinkingLevel`。只有 `enabled && overridesThinking` 时，持续模式才接管主对话。此时编码 Work 的内置压缩仍用普通档位，窄屏也优先保留 `Persistent · compact high` 这样的提示；常驻助手显示 `regular`。关闭后普通对话用保留的档位。更改模型或档位不重跑已开始的压缩。
+- **思考**：持续模式开启时也可用 `/thinking` 调普通档位，选项取 `availableThinkingLevels`，显示模型实际接受的 `thinkingLevel`。只有 `enabled && overridesThinking` 时，持续模式才接管主对话。此时编码 Work 的内置压缩仍用普通档位，窄屏也优先保留 `Persistent · compact high` 这样的提示；助手显示 `regular`。关闭后普通对话用保留的档位。更改模型或档位不重跑已开始的压缩。
 - **范围**：开关随当前会话保存，重开原会话沿用，切分支不重置；新会话、复制的会话和新子 Work 不自动继承。`/speed` 单独写 `modelSpeed`，`all` 和 `inherit` 只管速度共享。
 
 ## 状态归属
@@ -83,7 +85,7 @@ TUI 只拥有显示状态，例如 viewport、focus、搜索、折叠和未提�
 
 Work TUI 显示的 Work 状态只来自进入时的读取和从该位置接续的实时事件。操作回执只用来报告这次操作的结果（成功与否、取回的 Queue、返回的文字等），不改写显示中的 Work 状态：回执和事件走不同连接，到达顺序不固定，而实时事件已经按顺序带来同样的变化。Hub 的 Continue 菜单没有跟随流，切换成功后用回执里的 `instance` 重画菜单。
 
-`dock-tui.ts` 打开 `/model`、`/thinking`、`/tools` 或持续模式选择器时记住 `runtimeGeneration`（常驻助手只允许查看工具，不允许逐个开关）。`stillInSession` 检查选择是否仍属当前会话，换代后提示重开菜单。`persistent.set` 带原 `expectedRuntimeGeneration`；模型、档位、工具和 `/persistent` 按目标 Work 的 `supportsSessionTarget` 带同一限制。已发出的旧请求由 Host 拒绝，不向新会话重发。收到 `session.replaced` 后，`refreshReplacementProjection` 重读会话、设置和命令，重建补全列表。
+`dock-tui.ts` 打开 `/model`、`/thinking`、`/tools` 或持续模式选择器时记住 `runtimeGeneration`（助手只允许查看工具，不允许逐个开关）。`stillInSession` 检查选择是否仍属当前会话，换代后提示重开菜单。`persistent.set` 带原 `expectedRuntimeGeneration`；模型、档位、工具和 `/persistent` 按目标 Work 的 `supportsSessionTarget` 带同一限制。已发出的旧请求由 Host 拒绝，不向新会话重发。收到 `session.replaced` 后，`refreshReplacementProjection` 重读会话、设置和命令，重建补全列表。
 
 ## Conversation
 

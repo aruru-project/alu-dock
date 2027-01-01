@@ -26,7 +26,7 @@ Alu Dock 是你自己的电脑与工作站上的 **Agent 工作港口**。启动
 
 **不只是断开后继续运行，更重要的是：多个入口看到并操作同一份工作，不会因为换入口另开一份副本。** 下文把这份独立托管的工作叫 **Work**。
 
-**[pi-dock](https://github.com/aruru-project/pi/tree/dock/engine) 是 Alu Dock 自主维护的 Agent 引擎。** 编码 Work 与常驻助手共用引擎，各自在独立进程中运行。普通 Work 不会因此获得阿露的身份、记忆或私人工具。Alu Dock 面向本机单用户，也能连接你自己的多台机器。
+**[pi-dock](https://github.com/aruru-project/pi/tree/dock/engine) 是 Alu Dock 自主维护的 Agent 引擎。** 编码 Work 与[助手 Work](docs/local-install.md#个人助手) 共用引擎，各自在独立进程中运行。普通 Work 不会因此获得阿露的身份、记忆或私人工具。Alu Dock 面向本机单用户，也能连接你自己的多台机器。
 
 <p align="center">
   <a href="./assets/readme/client-overview.webp">

@@ -25,7 +25,7 @@ Managed Host 启动时：
 2. 加载 durable catalog；
 3. 对上一次 Host 遗留状态做保守恢复；
 4. 进入 ready；
-5. Main 自动确保唯一常驻助手已打开；CLI 对本机可重新打开的普通 Work 做一次恢复尝试，失败保留可见状态，由用户处理。SubHost 不创建助手。之后新开或重新打开普通 Work 沿显式 create、continue、adopt 或 reopen 入口。
+5. Main 自动保持默认助手常驻；CLI 对本机可重新打开的其他顶层 Work（含带标签的助手）各做一次恢复尝试，失败保留可见状态，由用户处理。SubHost 不创建助手。Main 改为 SubHost 时不接续原助手注册或子树，会话文件保留。之后新开或重新打开普通 Work 沿显式 create、continue、adopt 或 reopen 入口。
 
 恢复 Worker 不等于重放任务：startup 不自动恢复或重放旧 prompt、Queue、interaction、Promise 或 tool effect；助手也不会仅因为 Host 重启就自行开始一轮回复。
 
